@@ -1,0 +1,62 @@
+# dataset
+dataset: "/home/data/C-GQA"
+split: "train"  # train, val, test
+tiny: False  # a small subset of the dataset for debugging
+ow: False
+
+num_workers: 8
+
+# model
+pretrained: "/home/spfa/weights/clip_vit_base_patch32"
+
+dim: 512
+dim_ffn: 1024
+dropout: 0.1
+activation: "relu"  # "relu", "gelu", "glu", or "silu"
+n_heads: 8
+num_layers: 6
+num_query: 13
+
+# training
+B: 96
+epochs: 100
+lr: 1e-3
+weight_decay: 1e-4
+use_amp: False
+
+device: "cuda"  # "cuda" or "cpu"
+gpus: "0,1"  # list of GPU ids to use for training
+
+print_freq: 100
+save_freq: 10
+output_dir: "./output"
+resume:
+
+# loss
+auxiliary_loss: False
+
+use_orth: False
+use_recon: False
+use_invariance: False
+use_cls: True
+use_denoising: True
+use_proj_ot: False
+
+temperature: 0.07
+
+lambda_orth: 1.0
+lambda_recon: 1.0
+lambda_invariance: 1.0
+lambda_cls: 1.0
+lambda_dn: 1.0
+lambda_proj: 1.0
+
+ot_eps: 0.05
+ot_rho_row: 1.0
+ot_rho_col: 0.01
+ot_lambda_range: 1.0
+ot_sinkhorn_iter: 64
+
+# eval
+eval_freq: 10
+
