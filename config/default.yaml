@@ -4,7 +4,7 @@ split: "train"  # train, val, test
 tiny: False  # a small subset of the dataset for debugging
 ow: False
 
-num_workers: 8
+num_workers: 4
 
 # model
 pretrained: "/home/spfa/weights/clip_vit_base_patch32"
@@ -18,10 +18,12 @@ num_layers: 6
 num_query: 13
 
 # training
-B: 96
+B: 64
 epochs: 100
-lr: 1e-3
-weight_decay: 1e-4
+lr: 0.000003125
+weight_decay: 0.00001
+step_size: 5
+gamma: 0.5
 use_amp: False
 
 device: "cuda"  # "cuda" or "cpu"

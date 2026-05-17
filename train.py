@@ -37,10 +37,11 @@ def setup(rank, world_size):
 def setup_optimizer(model, cfg):
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = optim.AdamW(params, lr=float(cfg.lr), weight_decay=float(cfg.weight_decay))
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
     
     if cfg.use_amp: scaler = GradScaler()
     else:           scaler = None
-    return optimizer
+    return optimizer, scheduler
 
 
 def main(rank, world_size, cfg):
@@ -79,19 +80,43 @@ def main(rank, world_size, cfg):
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
     logger.start_timer(rank, "load model")
 
-    model = QuadDec(cfg).to(rank)
-    cls_vocab_emb = None
-    if cfg.use_cls:
-        logger.start_timer(rank, "vocab embedding")
-        cls_vocab_emb = build_and_sync_vocab_text_embeddings(
-            model.backbone,
-            train_dataset.vocabulary,
-            cfg.dim,
-            rank,
-            world_size,
-            B=cfg.B,
-        )
-        logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
+
+
+
+    attr2idx = train_sampler.dataset.vocabulary["attr"]["str2id"]
+    obj2idx = train_sampler.dataset.vocabulary["obj"]["str2id"]
+    pairs = train_sampler.dataset.vocabulary["pair"]["set"]
+
+    train_pairs = torch.tensor([(attr2idx[attr], obj2idx[obj])
+                                for attr, obj in pairs]).cuda()
+    
+    allattrs = train_sampler.dataset.vocabulary["attr"]["set"]
+    allobj = train_sampler.dataset.vocabulary["obj"]["set"]
+    classes = [cla.replace(".", " ").lower() for cla in allobj]
+    attributes = [attr.replace(".", " ").lower() for attr in allattrs]
+    offset = len(attributes)
+
+
+
+
+    model = QuadDec(
+        cfg,
+        attributes,
+        classes,
+        offset,
+    ).to(rank)
+    # cls_vocab_emb = None
+    # if cfg.use_cls:
+    #     logger.start_timer(rank, "vocab embedding")
+    #     cls_vocab_emb = build_and_sync_vocab_text_embeddings(
+    #         model.backbone,
+    #         train_dataset.vocabulary,
+    #         cfg.dim,
+    #         rank,
+    #         world_size,
+    #         B=cfg.B,
+    #     )
+    #     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
     fsdp_model = FSDP(
         model,
@@ -102,12 +127,12 @@ def main(rank, world_size, cfg):
         ignored_modules=(model.backbone,),
     )
     criterion = SetCriterion(cfg).to(rank)
-    if cfg.use_cls and cls_vocab_emb is not None:
-        t_a, t_o, t_c = cls_vocab_emb
-        criterion.set_cls_vocab_embeddings(t_a, t_o, t_c)
+    # if cfg.use_cls and cls_vocab_emb is not None:
+    #     t_a, t_o, t_c = cls_vocab_emb
+    #     criterion.set_cls_vocab_embeddings(t_a, t_o, t_c)
     logger.stop_timer(rank, "load model", "Model architecture initialized")
 
-    optimizer = setup_optimizer(fsdp_model, cfg)
+    optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
 
     start_epoch = 0
     history = defaultdict(list)
@@ -126,12 +151,21 @@ def main(rank, world_size, cfg):
             optim_state_dict=checkpoint["optimizer_state_dict"],
         )
         optimizer.load_state_dict(opt_state_dict)
+
+        # scheduler
+        if "scheduler_state_dict" in checkpoint:
+            scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
+
         start_epoch = checkpoint["epoch"] + 1
         history = checkpoint["loss"]
 
     if rank == 0: logger.info(f"Start training on {world_size} GPUs with FSDP...")
 
+
     for E in range(start_epoch, cfg.epochs):
+        fsdp_model.train()
+        fsdp_model.backbone.eval()
+
         train_dist_sampler.set_epoch(E)
         eval_dist_sampler.set_epoch(E)
 
@@ -143,7 +177,9 @@ def main(rank, world_size, cfg):
             E=E,
             rank=rank,
             cfg=cfg,
+            train_pairs=train_pairs,
         )
+        scheduler.step()
         if rank == 0:
             for k, v in avg_loss.items():
                 history[k].append(v)
@@ -173,6 +209,7 @@ def main(rank, world_size, cfg):
                     "epoch": E,
                     "model_state_dict": cpu_state,
                     "optimizer_state_dict": optimizer.state_dict(),
+                    "scheduler_state_dict": scheduler.state_dict(),
                     "loss": history,
                     "cfg": cfg,
                 }, checkpoint_path)

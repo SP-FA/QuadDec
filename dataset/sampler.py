@@ -20,7 +20,7 @@ class Sampler(Dataset):
         if data["image"] is None:
             img = Image.open(data["path"])
             img = self.transform(img)
-            # self.dataset.data_info[idx]["image"] = img
+            self.dataset.data_info[idx]["image"] = img
             return {
                 "path": data["path"],
                 "image": img,

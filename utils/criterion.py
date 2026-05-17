@@ -6,6 +6,7 @@ from typing import Dict, Literal, Optional, Tuple
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.nn.modules.loss import CrossEntropyLoss
 
 
 # ---------------------------------------------------------------------------
@@ -156,10 +157,11 @@ def classification_loss(
     Returns:
         loss: scalar
     """
-    la = F.cross_entropy(_vocab_logits(z_a, t_a, temperature), attr_label)
-    lo = F.cross_entropy(_vocab_logits(z_o, t_o, temperature), obj_label)
-    lc = F.cross_entropy(_vocab_logits(z_c, t_c, temperature), comp_label)
-    return lo + la + lc
+    ce = CrossEntropyLoss()
+    l_a = ce(_vocab_logits(z_a, t_a, temperature), attr_label)
+    l_o = ce(_vocab_logits(z_o, t_o, temperature), obj_label)
+    l_c = ce(_vocab_logits(z_c, t_c, temperature), comp_label)
+    return l_a, l_o, l_c
 
 
 def denoising_loss(
@@ -423,25 +425,48 @@ class SetCriterion(nn.Module):
         #     total = total + self.cfg.lambda_invariance * l_inv
 
         if self.cfg.use_cls:
-            if getattr(self, "cls_vocab_t_a", None) is None or self.cls_vocab_t_a.numel() == 0:
-                raise RuntimeError(
-                    "use_cls=True requires vocabulary CLIP embeddings: call "
-                    "criterion.set_cls_vocab_embeddings(...) once before the training loop "
-                    "(see train.py)."
-                )
             dev = z_o.device
-            l_cls = classification_loss(
+            l_a, l_o, l_c = classification_loss(
                 z_a, z_o, z_c,
-                self.cls_vocab_t_a.to(dev),
-                self.cls_vocab_t_o.to(dev),
-                self.cls_vocab_t_c.to(dev),
+                res["t_a"].to(dev),
+                res["t_o"].to(dev),
+                res["t_c"].to(dev),
                 batch["obj_label"].to(dev),
                 batch["attr_label"].to(dev),
                 batch["pair_label"].to(dev),
                 temperature=self.cfg.temperature,
             )
+            l_cls = l_a + l_o + l_c
+            loss_dict["loss_attr"] = l_a
+            loss_dict["loss_obj"] = l_o
+            loss_dict["loss_comp"] = l_c
             loss_dict["loss_cls"] = l_cls
             total = total + self.cfg.lambda_cls * l_cls
+
+            
+            # if getattr(self, "cls_vocab_t_a", None) is None or self.cls_vocab_t_a.numel() == 0:
+            #     raise RuntimeError(
+            #         "use_cls=True requires vocabulary CLIP embeddings: call "
+            #         "criterion.set_cls_vocab_embeddings(...) once before the training loop "
+            #         "(see train.py)."
+            #     )
+            # dev = z_o.device
+            # l_a, l_o, l_c = classification_loss(
+            #     z_a, z_o, z_c,
+            #     self.cls_vocab_t_a.to(dev),
+            #     self.cls_vocab_t_o.to(dev),
+            #     self.cls_vocab_t_c.to(dev),
+            #     batch["obj_label"].to(dev),
+            #     batch["attr_label"].to(dev),
+            #     batch["pair_label"].to(dev),
+            #     temperature=self.cfg.temperature,
+            # )
+            # l_cls = l_a + l_o + l_c
+            # loss_dict["loss_attr"] = l_a
+            # loss_dict["loss_obj"] = l_o
+            # loss_dict["loss_comp"] = l_c
+            # loss_dict["loss_cls"] = l_cls
+            # total = total + self.cfg.lambda_cls * l_cls
 
         # if self.cfg.use_denoising:
         #     out_dn = res.get("output_dn")
@@ -486,42 +511,50 @@ class SetCriterion(nn.Module):
             loss_dict = self.loss(res, batch, out)
             total_loss_dict.update(loss_dict)
 
-        if self.cfg.use_proj_ot:
-            t_a = res["t_a"]
-            t_o = res["t_o"]
-            t_c = res["t_c"]
-            feat = res["feat"]
-            proto = torch.stack([t_a, t_o, t_c], dim=1)  # [B, 3, C]
-            l_proj, l_ot, l_range, ot_q = projection_ot_loss(
-                feat,
-                proto,
-                eps=self.cfg.ot_eps,
-                rho_row=self.cfg.ot_rho_row,
-                rho_col=self.cfg.ot_rho_col,
-                lambda_range=self.cfg.ot_lambda_range,
-                temperature=self.cfg.temperature,
-                sinkhorn_iter=self.cfg.ot_sinkhorn_iter,
-            )
-            total_loss_dict["loss_ot"] = l_ot
-            total_loss_dict["loss_range"] = l_range
-            total_loss_dict["loss_proj"] = l_proj
-            # OT 列边际占比
-            total_loss_dict["ot_attr_frac"] = ot_q[:, 0].mean()
-            total_loss_dict["ot_obj_frac"] = ot_q[:, 1].mean()
-            total_loss_dict["ot_comp_frac"] = ot_q[:, 2].mean()
-            total_loss_dict["total_loss"] = total_loss_dict["total_loss"] + self.cfg.lambda_proj * l_proj
-        else:
-            if getattr(self, "cls_vocab_t_a", None) is None or self.cls_vocab_t_a.numel() == 0:
-                raise RuntimeError(
-                    "use_cls=True requires vocabulary CLIP embeddings: call "
-                    "criterion.set_cls_vocab_embeddings(...) once before the training loop "
-                    "(see train.py)."
-                )
-            dev = feat.device
-            feat = res["feat"]
-            t_c = self.cls_vocab_t_c.to(dev)
-            l_proj = F.cross_entropy(_vocab_logits(feat, t_c, self.cfg.temperature), batch["pair_label"].to(dev))
+        # if self.cfg.use_proj_ot:
+        #     t_a = res["t_a"]
+        #     t_o = res["t_o"]
+        #     t_c = res["t_c"]
+        #     feat = res["feat"]
+        #     proto = torch.stack([t_a, t_o, t_c], dim=1)  # [B, 3, C]
+        #     l_proj, l_ot, l_range, ot_q = projection_ot_loss(
+        #         feat,
+        #         proto,
+        #         eps=self.cfg.ot_eps,
+        #         rho_row=self.cfg.ot_rho_row,
+        #         rho_col=self.cfg.ot_rho_col,
+        #         lambda_range=self.cfg.ot_lambda_range,
+        #         temperature=self.cfg.temperature,
+        #         sinkhorn_iter=self.cfg.ot_sinkhorn_iter,
+        #     )
+        #     total_loss_dict["loss_ot"] = l_ot
+        #     total_loss_dict["loss_range"] = l_range
+        #     total_loss_dict["loss_proj"] = l_proj
+        #     # OT 列边际占比
+        #     total_loss_dict["ot_attr_frac"] = ot_q[:, 0].mean()
+        #     total_loss_dict["ot_obj_frac"] = ot_q[:, 1].mean()
+        #     total_loss_dict["ot_comp_frac"] = ot_q[:, 2].mean()
+        #     total_loss_dict["total_loss"] = total_loss_dict["total_loss"] + self.cfg.lambda_proj * l_proj
+        # else:
+        #     if getattr(self, "cls_vocab_t_a", None) is None or self.cls_vocab_t_a.numel() == 0:
+        #         raise RuntimeError(
+        #             "use_cls=True requires vocabulary CLIP embeddings: call "
+        #             "criterion.set_cls_vocab_embeddings(...) once before the training loop "
+        #             "(see train.py)."
+        #         )
+        #     feat = res["feat"]
+        #     dev = feat.device
+        #     _, N, _ = feat.shape
+
+        #     t_c = self.cls_vocab_t_c.to(dev)
+        #     logits = _vocab_logits(feat, t_c, self.cfg.temperature)
+        #     logits = logits.reshape(-1, logits.shape[-1])
+
+        #     target = batch["pair_label"].to(dev)
+        #     target = target.unsqueeze(1).expand(-1, N).reshape(-1)
+        #     ce = CrossEntropyLoss()
+        #     l_proj = ce(logits, target)
             
-            total_loss_dict["loss_proj"] = l_proj
-            total_loss_dict["total_loss"] = total_loss_dict["total_loss"] + self.cfg.lambda_proj * l_proj
+        #     total_loss_dict["loss_proj"] = l_proj
+        #     total_loss_dict["total_loss"] = total_loss_dict["total_loss"] + self.cfg.lambda_proj * l_proj
         return total_loss_dict
