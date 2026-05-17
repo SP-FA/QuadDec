@@ -17,7 +17,6 @@ def train_one_epoch(
     rank,
     E,
     cfg,
-    **kwargs,
 ):
     model.train()
     criterion.train()
@@ -28,7 +27,7 @@ def train_one_epoch(
     for i, batch in enumerate(data_loader):
         logger1.start_timer(rank, "batch time")
         with autocast(device_type="cuda", enabled=cfg.use_amp):
-            res = model(batch, kwargs["train_pairs"])
+            res = model(batch)
             loss_dict = criterion(res, batch)
         
         # 处理 loss

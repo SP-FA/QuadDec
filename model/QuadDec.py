@@ -4,20 +4,15 @@ import torch.nn.functional as F
 
 from model import CLIP, DETREncoder, DETRDecoder, CLIP2
 from model.FFN import PredictHead
+from dataset.base_dataset import BaseDataset
 
 
 class QuadDec(nn.Module):
-    def __init__(
-        self, 
-        cfg,
-        attributes,
-        classes,
-        offset,
-    ):
+    def __init__(self, cfg):
         super().__init__()
         self.auxiliary = cfg.auxiliary_loss
         # self.backbone = CLIP(cfg.pretrained)
-        self.backbone = CLIP2(attributes=attributes, classes=classes, offset=offset)
+        self.backbone = CLIP2(cfg.clip_arch)
 
         # self.encoder = DETREncoder(
         #     cfg.dim,
@@ -40,25 +35,23 @@ class QuadDec(nn.Module):
         self.pred_o = PredictHead(cfg.dim)
         self.pred_c = PredictHead(cfg.dim)
     
-    def forward(self, batch, idx):
-        # image = batch["image"]
-        # comp = batch["comp"]
-        # attr = batch["attr"]
-        # obj = batch["obj"]
+    def forward(self, batch):
+        image = batch["image"].to(next(self.parameters()).device)
 
         # image_cls, image_feat, comp_cls, _ = self.backbone.encode_pair(comp, image)
         # attr_cls, _ = self.backbone.encode_text(attr)
         # obj_cls, _ = self.backbone.encode_text(obj)
 
-        image_cls, attr_cls, obj_cls, comp_cls = self.backbone(batch, idx)
-        image_cls = image_cls.unsqueeze(1)
+        img_cls, img_feat = self.backbone.encode_image(image.type(self.backbone.dtype))
+        img_cls = img_cls.unsqueeze(1)
 
-        a = self.pred_a(image_cls)
-        o = self.pred_o(image_cls)
+        a = self.pred_a(img_cls)
+        o = self.pred_o(img_cls)
+        c = self.pred_c(img_cls)
 
         a = a / a.norm(p=2, dim=-1, keepdim=True)
         o = o / o.norm(p=2, dim=-1, keepdim=True)
-        c = image_cls / image_cls.norm(p=2, dim=-1, keepdim=True)
+        c = c / c.norm(p=2, dim=-1, keepdim=True)
         output = torch.cat([a, o, c], dim=1)
 
         # feat = self.encoder(image_feat)
@@ -82,9 +75,6 @@ class QuadDec(nn.Module):
         #     c = self.pred_c(output[:, 2, :].unsqueeze(1))
         #     output = torch.cat([a, o, c], dim=1)
         return {
-            "t_a": attr_cls,
-            "t_o": obj_cls,
-            "t_c": comp_cls,
-            "feat": None,
+            "feat": img_feat,
             "output": output,
         }

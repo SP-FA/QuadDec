@@ -80,44 +80,7 @@ def main(rank, world_size, cfg):
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
     logger.start_timer(rank, "load model")
 
-
-
-
-    attr2idx = train_sampler.dataset.vocabulary["attr"]["str2id"]
-    obj2idx = train_sampler.dataset.vocabulary["obj"]["str2id"]
-    pairs = train_sampler.dataset.vocabulary["pair"]["set"]
-
-    train_pairs = torch.tensor([(attr2idx[attr], obj2idx[obj])
-                                for attr, obj in pairs]).cuda()
-    
-    allattrs = train_sampler.dataset.vocabulary["attr"]["set"]
-    allobj = train_sampler.dataset.vocabulary["obj"]["set"]
-    classes = [cla.replace(".", " ").lower() for cla in allobj]
-    attributes = [attr.replace(".", " ").lower() for attr in allattrs]
-    offset = len(attributes)
-
-
-
-
-    model = QuadDec(
-        cfg,
-        attributes,
-        classes,
-        offset,
-    ).to(rank)
-    # cls_vocab_emb = None
-    # if cfg.use_cls:
-    #     logger.start_timer(rank, "vocab embedding")
-    #     cls_vocab_emb = build_and_sync_vocab_text_embeddings(
-    #         model.backbone,
-    #         train_dataset.vocabulary,
-    #         cfg.dim,
-    #         rank,
-    #         world_size,
-    #         B=cfg.B,
-    #     )
-    #     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
-
+    model = QuadDec(cfg).to(rank)
     fsdp_model = FSDP(
         model,
         device_id=rank,
@@ -126,12 +89,22 @@ def main(rank, world_size, cfg):
         sync_module_states=True,
         ignored_modules=(model.backbone,),
     )
-    criterion = SetCriterion(cfg).to(rank)
-    # if cfg.use_cls and cls_vocab_emb is not None:
-    #     t_a, t_o, t_c = cls_vocab_emb
-    #     criterion.set_cls_vocab_embeddings(t_a, t_o, t_c)
     logger.stop_timer(rank, "load model", "Model architecture initialized")
+    logger.start_timer(rank, "vocab embedding")
+    cls_vocab_emb = build_and_sync_vocab_text_embeddings(
+        model.backbone,
+        train_dataset.vocabulary,
+        cfg.dim,
+        rank,
+        world_size,
+    )
+    logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
+    criterion = SetCriterion(cfg).to(rank)
+    if cfg.use_cls and cls_vocab_emb is not None:
+        t_a, t_o, t_c = cls_vocab_emb
+        criterion.set_cls_vocab_embeddings(t_a, t_o, t_c)
+    
     optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
 
     start_epoch = 0
@@ -163,9 +136,6 @@ def main(rank, world_size, cfg):
 
 
     for E in range(start_epoch, cfg.epochs):
-        fsdp_model.train()
-        fsdp_model.backbone.eval()
-
         train_dist_sampler.set_epoch(E)
         eval_dist_sampler.set_epoch(E)
 
@@ -177,7 +147,6 @@ def main(rank, world_size, cfg):
             E=E,
             rank=rank,
             cfg=cfg,
-            train_pairs=train_pairs,
         )
         scheduler.step()
         if rank == 0:

@@ -8,6 +8,7 @@ num_workers: 4
 
 # model
 pretrained: "/home/spfa/weights/clip_vit_base_patch32"
+clip_arch: "ViT-B/32"
 
 dim: 512
 dim_ffn: 1024

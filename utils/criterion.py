@@ -129,14 +129,10 @@ def _vocab_logits(
 
 
 def classification_loss(
-    z_a: torch.Tensor,
-    z_o: torch.Tensor,
-    z_c: torch.Tensor,
-    t_a: torch.Tensor,
-    t_o: torch.Tensor,
-    t_c: torch.Tensor,
-    obj_label: torch.Tensor,
+    z_a, z_o, z_c: torch.Tensor,
+    t_a, t_o, t_c: torch.Tensor,
     attr_label: torch.Tensor,
+    obj_label: torch.Tensor,
     comp_label: torch.Tensor,
     temperature: float = 0.07,
 ) -> torch.Tensor:
@@ -165,28 +161,20 @@ def classification_loss(
 
 
 def denoising_loss(
-    z_a_dn: torch.Tensor,
-    z_o_dn: torch.Tensor,
-    z_c_dn: torch.Tensor,
-    vocab_t_a: torch.Tensor,
-    vocab_t_o: torch.Tensor,
-    vocab_t_c: torch.Tensor,
-    obj_label: torch.Tensor,
+    z_a_dn, z_o_dn, z_c_dn: torch.Tensor,
+    t_a, t_o, t_c: torch.Tensor,
     attr_label: torch.Tensor,
-    pair_label: torch.Tensor,
+    obj_label: torch.Tensor,
+    comp_label: torch.Tensor,
     temperature: float = 0.07,
 ) -> torch.Tensor:
     """Same as classification_loss on denoised heads (full vocabulary CE)."""
     return classification_loss(
-        z_a_dn,
-        z_o_dn,
-        z_c_dn,
-        vocab_t_a,
-        vocab_t_o,
-        vocab_t_c,
-        obj_label,
+        z_a_dn, z_o_dn, z_c_dn,
+        t_a, t_o, t_c,
         attr_label,
-        pair_label,
+        obj_label,
+        comp_label,
         temperature=temperature,
     )
 
@@ -392,7 +380,7 @@ class SetCriterion(nn.Module):
         vocab_t_o: torch.Tensor,
         vocab_t_c: torch.Tensor,
     ) -> None:
-        """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training."""
+        """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
         self.register_buffer("cls_vocab_t_a", vocab_t_a, persistent=False)
         self.register_buffer("cls_vocab_t_o", vocab_t_o, persistent=False)
         self.register_buffer("cls_vocab_t_c", vocab_t_c, persistent=False)
@@ -401,7 +389,10 @@ class SetCriterion(nn.Module):
         loss_dict = {}
         total = out.new_zeros(())
         z_a, z_o, z_c = split_quad_components(out)
-        t_c = res["t_c"]
+
+        t_a = self.cls_vocab_t_a[batch["attr_label"]]
+        t_o = self.cls_vocab_t_o[batch["obj_label"]]
+        t_c = self.cls_vocab_t_c[batch["pair_label"]]
 
         if self.cfg.use_orth:
             l_orth = orthogonality_loss(out)
@@ -428,11 +419,11 @@ class SetCriterion(nn.Module):
             dev = z_o.device
             l_a, l_o, l_c = classification_loss(
                 z_a, z_o, z_c,
-                res["t_a"].to(dev),
-                res["t_o"].to(dev),
-                res["t_c"].to(dev),
-                batch["obj_label"].to(dev),
+                self.cls_vocab_t_a.to(dev),
+                self.cls_vocab_t_o.to(dev),
+                self.cls_vocab_t_c.to(dev),
                 batch["attr_label"].to(dev),
+                batch["obj_label"].to(dev),
                 batch["pair_label"].to(dev),
                 temperature=self.cfg.temperature,
             )
@@ -512,9 +503,6 @@ class SetCriterion(nn.Module):
             total_loss_dict.update(loss_dict)
 
         # if self.cfg.use_proj_ot:
-        #     t_a = res["t_a"]
-        #     t_o = res["t_o"]
-        #     t_c = res["t_c"]
         #     feat = res["feat"]
         #     proto = torch.stack([t_a, t_o, t_c], dim=1)  # [B, 3, C]
         #     l_proj, l_ot, l_range, ot_q = projection_ot_loss(

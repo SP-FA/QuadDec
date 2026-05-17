@@ -1,8 +1,9 @@
 """Encode dataset vocabulary strings with frozen CLIP text tower (once per run)."""
-
+import copy
 from typing import Any, Dict, List, Tuple
 
 import torch
+import torch.nn as nn
 import torch.distributed as dist
 
 
@@ -38,22 +39,37 @@ def encode_vocabulary_with_clip(
     clip: torch.nn.Module,
     vocabulary: Dict[str, Any],
     D: torch.device,
-    B: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    attrs: List[str] = vocabulary["attr"]["id2str"]
-    objs: List[str] = vocabulary["obj"]["id2str"]
-    pairs: List[Tuple[str, str]] = vocabulary["pair"]["id2str"]
-
-    texts_a = [_prompt_attr(a) for a in attrs]
-    texts_o = [_prompt_obj(o) for o in objs]
-    texts_c = [_prompt_pair(a, o) for a, o in pairs]
-
+    """
+    Returns:
+        t_a: 属性归一化后的 cls token, [K_a, C]
+        t_o: 对象归一化后的 cls token, [K_o, C]
+        t_c: 组合归一化后的 cls token, [K_c, C]
+    """
     clip.eval()
     clip.to(D)
 
-    t_a = _encode_text_list(clip, texts_a, D, B)
-    t_o = _encode_text_list(clip, texts_o, D, B)
-    t_c = _encode_text_list(clip, texts_c, D, B)
+    t_a = vocabulary["attr"]["id2str"]
+    t_o = vocabulary["obj"]["id2str"]
+    offset = len(t_a)
+
+    token_ids, soft_a_o, a_ctx, o_ctx, c_ctx = clip.construct_soft_prompt(t_a, t_o)
+    soft_a_o = nn.Parameter(soft_a_o)
+    a_ctx = nn.Parameter(a_ctx)
+    o_ctx = nn.Parameter(o_ctx)
+    c_ctx = nn.Parameter(c_ctx)
+
+    token_tensors = clip.construct_token_tensors(
+        vocabulary["id_pair"],
+        token_ids,
+        soft_a_o,
+        a_ctx, o_ctx, c_ctx,
+        t_o,
+        offset,
+    )
+    t_a = clip.encode_text(token_ids[1], token_tensors[1])
+    t_o = clip.encode_text(token_ids[2], token_tensors[2])
+    t_c = clip.encode_text(token_ids[0], token_tensors[0])
     return t_a, t_o, t_c
 
 
@@ -63,7 +79,6 @@ def build_and_sync_vocab_text_embeddings(
     dim: int,
     rank: int,
     world_size: int,
-    B: int,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
     Rank 0 encodes the full vocabulary with CLIP; all ranks receive the same tensors
@@ -79,9 +94,7 @@ def build_and_sync_vocab_text_embeddings(
     t_pair = torch.empty(np, dim, dtype=torch.float32, device=D)
 
     if rank == 0:
-        t_a, t_o, t_c = encode_vocabulary_with_clip(
-            clip, vocabulary, D=D, B=B
-        )
+        t_a, t_o, t_c = encode_vocabulary_with_clip(clip, vocabulary, D=D)
         t_attr.copy_(t_a)
         t_obj.copy_(t_o)
         t_pair.copy_(t_c)
@@ -90,5 +103,4 @@ def build_and_sync_vocab_text_embeddings(
         dist.broadcast(t_attr, src=0)
         dist.broadcast(t_obj, src=0)
         dist.broadcast(t_pair, src=0)
-
     return t_attr, t_obj, t_pair

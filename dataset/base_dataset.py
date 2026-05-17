@@ -2,6 +2,8 @@ import os
 import random
 from itertools import product
 
+import torch
+
 
 class BaseDataset:
     def __init__(self, root: str, split: str, ow: bool, tiny: bool):
@@ -39,6 +41,7 @@ class BaseDataset:
             "pair": {"set": set(), "str2id": {}, "id2str": []},
             "attr": {"set": set(), "str2id": {}, "id2str": []},
             "obj": {"set": set(), "str2id": {}, "id2str": []},
+            "id_pair": torch.tensor,
         }
         """
         train_path = os.path.join(self.root, f"annotation/train_pairs.txt")
@@ -64,6 +67,13 @@ class BaseDataset:
             sorted_items = sorted(self.vocabulary[key]["set"])
             self.vocabulary[key]["str2id"] = {item: idx for idx, item in enumerate(sorted_items)}
             self.vocabulary[key]["id2str"] = sorted_items
+
+        id_pair = torch.tensor([
+            (self.vocabulary["attr"]["str2id"][a], self.vocabulary["obj"]["str2id"][o]) 
+            for a, o in self.vocabulary["pair"]["id2str"]
+        ])
+        self.vocabulary["id_pair"] = id_pair
+
 
     def select_image(self, data_id: int) -> str:
         """Select an image for the given data_id
