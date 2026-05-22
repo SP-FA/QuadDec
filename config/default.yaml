@@ -15,7 +15,7 @@ dim_ffn: 1024
 dropout: 0.1
 activation: "relu"  # "relu", "gelu", "glu", or "silu"
 n_heads: 8
-num_layers: 6
+num_layers: 2
 num_query: 13
 
 # training
@@ -38,11 +38,11 @@ resume:
 # loss
 auxiliary_loss: False
 
-use_orth: False
-use_recon: False
+use_orth: True
+use_recon: True
 use_invariance: False
 use_cls: True
-use_denoising: True
+use_denoising: False
 use_proj_ot: False
 
 temperature: 0.07
@@ -61,5 +61,10 @@ ot_lambda_range: 1.0
 ot_sinkhorn_iter: 64
 
 # eval
-eval_freq: 10
+eval_freq: 1  # training 阶段多少个 epcoh eval 一次
 
+a_infer_weight: 1.0
+o_infer_weight: 1.0
+c_infer_weight: 1.0
+
+checkpoint: "./output/checkpoint/checkpoint_epoch_39.pth"

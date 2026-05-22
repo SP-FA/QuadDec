@@ -16,12 +16,13 @@ from torch.distributed.fsdp import (
 if torch.__version__ >= "2.4.0": from torch.amp import GradScaler
 else:                            from torch.cuda.amp import GradScaler
 
-from model import QuadDec
+from model import QuadDec, QuadDec4Text
 from utils import load_yaml, get_logger, plot_loss_history
 from utils.engine import train_one_epoch, evaluate
-from utils.criterion import SetCriterion
+from utils.criterion import SetCriterion, SetCriterion4Text
+from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
-from dataset import CGQADataset, MITStatesDataset, UTZapposDataset, Sampler
+from dataset import C_GQA_loader, MIT_states_loader, UT_Zappos_loader, Sampler
 
 logger = get_logger(__name__, "./log", "main.log")
 
@@ -44,11 +45,40 @@ def setup_optimizer(model, cfg):
     return optimizer, scheduler
 
 
+def save_model(
+    E, rank, model,
+    optimizer, scheduler,
+    history,
+    best_metric,
+    name,
+    cfg,
+):
+    save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+    with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
+        cpu_state = model.state_dict()
+
+    if rank == 0:
+        ow = "open_world" if cfg.ow else "close_world"
+        dataset_name = cfg.dataset.split("/")[-1]
+        checkpoint_path = os.path.join(cfg.output_dir, f"checkpoint/{dataset_name}/{ow}/{name}")
+        os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
+        torch.save({
+            "epoch": E,
+            "model_state_dict": cpu_state,
+            "optimizer_state_dict": optimizer.state_dict(),
+            "scheduler_state_dict": scheduler.state_dict(),
+            "loss": history,
+            "best_metric": best_metric,
+            "cfg": cfg,
+        }, checkpoint_path)
+        logger.info(f"Model saved to {checkpoint_path}")
+
+
 def main(rank, world_size, cfg):
     setup(rank, world_size)
 
     logger.start_timer(rank, "load data")
-    train_dataset = CGQADataset(cfg.dataset, cfg.split, cfg.ow, cfg.tiny)
+    train_dataset = C_GQA_loader("train", cfg.dataset, cfg.split, cfg.ow, cfg.tiny)
     train_sampler = Sampler(train_dataset)
     train_dist_sampler = DistributedSampler(train_sampler, num_replicas=world_size, rank=rank, shuffle=True)
     train_dataloader = DataLoader(
@@ -64,7 +94,7 @@ def main(rank, world_size, cfg):
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load data")
 
-    eval_dataset = CGQADataset(cfg.dataset, "val", cfg.ow, cfg.tiny)
+    eval_dataset = C_GQA_loader("eval", cfg.dataset, "val", cfg.ow, cfg.tiny)
     eval_sampler = Sampler(eval_dataset)
     eval_dist_sampler = DistributedSampler(eval_sampler, num_replicas=world_size, rank=rank, shuffle=False)
     eval_dataloader = DataLoader(
@@ -79,8 +109,28 @@ def main(rank, world_size, cfg):
     )
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
     logger.start_timer(rank, "load model")
-
     model = QuadDec(cfg).to(rank)
+    # model = QuadDec4Text(cfg).to(rank)
+
+    logger.start_timer(rank, "vocab embedding")
+    train_vocab_emb = build_and_sync_vocab_text_embeddings(
+        model.backbone,
+        train_dataset.vocabulary,
+        cfg.dim,
+        rank,
+        world_size,
+    )
+    eval_vocab_emb = build_and_sync_vocab_text_embeddings(
+        model.backbone,
+        eval_dataset.vocabulary,
+        cfg.dim,
+        rank,
+        world_size,
+    )
+
+    model.set_cls_vocab_embeddings(train_vocab_emb)
+    logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
+
     fsdp_model = FSDP(
         model,
         device_id=rank,
@@ -90,28 +140,22 @@ def main(rank, world_size, cfg):
         ignored_modules=(model.backbone,),
     )
     logger.stop_timer(rank, "load model", "Model architecture initialized")
-    logger.start_timer(rank, "vocab embedding")
-    cls_vocab_emb = build_and_sync_vocab_text_embeddings(
-        model.backbone,
-        train_dataset.vocabulary,
-        cfg.dim,
-        rank,
-        world_size,
-    )
-    logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
     criterion = SetCriterion(cfg).to(rank)
-    if cfg.use_cls and cls_vocab_emb is not None:
-        t_a, t_o, t_c = cls_vocab_emb
-        criterion.set_cls_vocab_embeddings(t_a, t_o, t_c)
+    # criterion = SetCriterion4Text(cfg).to(rank)
+    criterion.set_cls_vocab_embeddings(train_vocab_emb)
     
     optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
 
+    evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
+    evaluator.set_cls_vocab_embeddings(eval_vocab_emb)
+
     start_epoch = 0
     history = defaultdict(list)
+    best_metric = {}
     if cfg.resume:
         if rank == 0: logger.info(f"Loading checkpoint from {cfg.resume}")
-        checkpoint = torch.load(cfg.resume, map_location="cpu")
+        checkpoint = torch.load(cfg.resume, map_location="cpu", weights_only=False)
 
         # model
         with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
@@ -131,9 +175,9 @@ def main(rank, world_size, cfg):
 
         start_epoch = checkpoint["epoch"] + 1
         history = checkpoint["loss"]
+        best_metric = checkpoint["best_metric"]
 
     if rank == 0: logger.info(f"Start training on {world_size} GPUs with FSDP...")
-
 
     for E in range(start_epoch, cfg.epochs):
         train_dist_sampler.set_epoch(E)
@@ -153,36 +197,42 @@ def main(rank, world_size, cfg):
             for k, v in avg_loss.items():
                 history[k].append(v)
         
-        # if (E + 1) % cfg.eval_freq == 0 or (E + 1) == cfg.epochs:
-        #     avg_val_loss = evaluate(
-        #         model=fsdp_model,
-        #         criterion=criterion,
-        #         data_loader = eval_dataloader,
-        #         rank=rank,
-        #         cfg=cfg,
-        #     )
-        #     if rank == 0:
-        #         for k, v in avg_val_loss.items():
-        #             k = f"val_{k}"
-        #             history[k].append(v)
-        
-        if (E + 1) % cfg.save_freq == 0 or (E + 1) == cfg.epochs:
-            save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-            with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT, save_policy):
-                cpu_state = fsdp_model.state_dict()
-            
+        if (E + 1) % cfg.eval_freq == 0 or (E + 1) == cfg.epochs:
+            logger.info(f"Evaluating...")
+            avg_val_loss, stats = evaluate(
+                model=fsdp_model,
+                criterion=criterion,
+                evaluator=evaluator,
+                data_loader = eval_dataloader,
+                rank=rank,
+                cfg=cfg,
+            )
             if rank == 0:
-                checkpoint_path = os.path.join(cfg.output_dir, f"checkpoint/checkpoint_epoch_{E}.pth")
-                os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
-                torch.save({
-                    "epoch": E,
-                    "model_state_dict": cpu_state,
-                    "optimizer_state_dict": optimizer.state_dict(),
-                    "scheduler_state_dict": scheduler.state_dict(),
-                    "loss": history,
-                    "cfg": cfg,
-                }, checkpoint_path)
-                logger.info(f"Model saved to {checkpoint_path}")
+                for k, v in avg_val_loss.items():
+                    history[f"val_{k}"].append(v)
+            
+            # 保存最佳模型
+            for k, v in best_metric.items():
+                if stats[k] > v:
+                    best_metric[k] = stats[k]
+                    save_model(
+                        E, rank, fsdp_model,
+                        optimizer, scheduler,
+                        history,
+                        best_metric,
+                        f"checkpoint_best_{k}.pth",
+                        cfg,
+                    )
+        if (E + 1) % cfg.save_freq == 0 or (E + 1) == cfg.epochs:
+            save_model(
+                E, rank, fsdp_model,
+                optimizer, scheduler,
+                history,
+                best_metric,
+                f"checkpoint_epoch_{E}.pth",
+                cfg,
+            )
+                    
     if len(history) > 0 and rank == 0:
         plot_loss_history(history, cfg.output_dir)
         plot_loss_history(history, cfg.output_dir, is_eval=True)

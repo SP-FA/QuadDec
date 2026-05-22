@@ -1,9 +1,10 @@
 import yaml
 import copy
-import argparse
 from easydict import EasyDict
 
+import torch
 from torch import nn
+import torch.nn.functional as F
 from torchvision.transforms import (
     CenterCrop, Compose, InterpolationMode,
     Normalize, RandomHorizontalFlip,
@@ -61,3 +62,17 @@ def load_yaml(path):
 def clone_layers(module, N):
     return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
 
+
+def vocab_logits(
+    z: torch.Tensor,
+    vocab_emb: torch.Tensor,
+    temperature: float,
+) -> torch.Tensor:
+    """
+    Args:
+        z: [B, C]
+        vocab_emb: [K, C] (CLIP text cls, L2-normalized)
+        temperature
+    """
+    z = F.normalize(z.float(), dim=-1, eps=1e-8)
+    return (z @ vocab_emb.t()) / float(temperature)

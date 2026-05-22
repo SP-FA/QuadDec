@@ -8,6 +8,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 from torch.nn.modules.loss import CrossEntropyLoss
 
+from utils import vocab_logits
+
 
 # ---------------------------------------------------------------------------
 # 一、正交性损失（可选）
@@ -15,7 +17,6 @@ from torch.nn.modules.loss import CrossEntropyLoss
 
 def orthogonality_loss(
     x: torch.Tensor,
-    eps: float = 1e-8,
 ) -> torch.Tensor:
     """正交性损失 L_orth（可选）
     
@@ -25,11 +26,12 @@ def orthogonality_loss(
     Returns:
         loss: [B]
     """
-    _, N, C = x.shape
-    v = F.normalize(x, p=2, dim=-1, eps=eps)
-    g = torch.bmm(v, v.transpose(1, 2))
-    eye = torch.eye(N, device=g.device, dtype=g.dtype).unsqueeze(0).expand_as(g)
-    return (g - eye).pow(2).sum(dim=(1, 2)).mean()
+    B, N, C = x.shape
+    v = F.normalize(x, p=2, dim=-1, eps=1e-8)
+    gram = torch.bmm(v, v.transpose(1, 2))
+    mask = 1 - torch.eye(N, device=x.device, dtype=x.dtype).expand(B, N, N)
+    mask[:, 3:, 3:] = 0  # delta 内部区域 = 0，不约束正交
+    return (gram * mask).pow(2).sum(dim=(1, 2)).mean()
 
 
 # ---------------------------------------------------------------------------
@@ -37,21 +39,21 @@ def orthogonality_loss(
 # ---------------------------------------------------------------------------
 
 def reconstruction_loss(
-    z_a: torch.Tensor,
-    z_o: torch.Tensor,
-    z_c: torch.Tensor,
-    t_c: torch.Tensor,
+    out: torch.tensor,
+    v_c: torch.tensor,
 ) -> torch.Tensor:
     """重构损失
 
     Args:
-        z_a, z_o, z_c, t_ij: [B, C]
+        out: [B, N, C]
+        v_c: [B, C]
 
     Returns:
         loss: [B]
     """
-    recon = z_o + z_a + z_c
-    return (recon - t_c).pow(2).sum(dim=-1).mean()
+    recon = out.sum(dim=1)
+    recon = F.normalize(recon, dim=-1, eps=1e-8)
+    return (recon - v_c).pow(2).sum(dim=-1).mean()
 
 
 def _var_within_group_mean_over_dims(z: torch.Tensor) -> torch.Tensor:
@@ -111,25 +113,8 @@ def invariance_loss(
 # ---------------------------------------------------------------------------
 # 三 / 四、分类与降噪
 # ---------------------------------------------------------------------------
-
-def _vocab_logits(
-    z: torch.Tensor,
-    vocab_emb: torch.Tensor,
-    temperature: float,
-) -> torch.Tensor:
-    """
-    Args:
-        z: [B,C]
-        vocab_emb: [K,C] (CLIP text cls, L2-normalized)
-        temperature
-    """
-    z_n = F.normalize(z.float(), dim=-1, eps=1e-8)
-    w = vocab_emb.float()
-    return (z_n @ w.t()) / float(temperature)
-
-
 def classification_loss(
-    z_a, z_o, z_c: torch.Tensor,
+    out: torch.Tensor,
     t_a, t_o, t_c: torch.Tensor,
     attr_label: torch.Tensor,
     obj_label: torch.Tensor,
@@ -144,7 +129,7 @@ def classification_loss(
     then sum of three cross-entropy terms (attr / obj / comp)
 
     Args:
-        z_a, z_o, z_c: [B, C]
+        out: [B, N, C]
         vocab_t_a: [Ka, C]
         vocab_t_o: [Ko, C]
         vocab_t_c: [Kp, C]
@@ -153,10 +138,18 @@ def classification_loss(
     Returns:
         loss: scalar
     """
+    a = out[:, 0, :]
+    o = out[:, 1, :]
+    epsilon = out[:, 2, :]
+
+    z_a = a
+    z_o = o
+    z_c = a + o + epsilon
+
     ce = CrossEntropyLoss()
-    l_a = ce(_vocab_logits(z_a, t_a, temperature), attr_label)
-    l_o = ce(_vocab_logits(z_o, t_o, temperature), obj_label)
-    l_c = ce(_vocab_logits(z_c, t_c, temperature), comp_label)
+    l_a = ce(vocab_logits(z_a, t_a, temperature), attr_label)
+    l_o = ce(vocab_logits(z_o, t_o, temperature), obj_label)
+    l_c = ce(vocab_logits(z_c, t_c, temperature), comp_label)
     return l_a, l_o, l_c
 
 
@@ -169,8 +162,9 @@ def denoising_loss(
     temperature: float = 0.07,
 ) -> torch.Tensor:
     """Same as classification_loss on denoised heads (full vocabulary CE)."""
+    dn = torch.cat([z_a_dn, z_o_dn, z_c_dn], dim=1)
     return classification_loss(
-        z_a_dn, z_o_dn, z_c_dn,
+        dn,
         t_a, t_o, t_c,
         attr_label,
         obj_label,
@@ -261,7 +255,6 @@ def sinkhorn_unbalanced(
 def ot_transport_loss(
     T: torch.Tensor,
     cost: torch.Tensor,
-    temperature: int,
 ) -> torch.Tensor:
     """最优传输损失
     
@@ -321,7 +314,6 @@ def projection_ot_loss(
     rho_row: float,
     rho_col: float,
     lambda_range: float,
-    temperature: int,
     sinkhorn_iter: int = 64,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """
@@ -346,27 +338,11 @@ def projection_ot_loss(
     
     cost = cosine_cost(feat, proto)
     T = sinkhorn_unbalanced(cost, mu, nu, eps, rho_row, rho_col, max_iter=sinkhorn_iter)
-    l_ot = ot_transport_loss(T, cost, temperature)
+    l_ot = ot_transport_loss(T, cost)
     l_range = prototype_range_penalty(T)
     l_proj = l_ot + float(lambda_range) * l_range
     q = prototype_mass_fractions(T)
     return l_proj, l_ot, l_range, q
-
-
-def split_quad_components(output: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """
-    Args:
-        output: [B, K, C]
-
-    Returns:
-        z_a: [B, C]
-        z_o: [B, C]
-        z_c: [B, C]
-    """
-    z_a = output[:, 0, :]
-    z_o = output[:, 1, :]
-    z_c = output[:, 2, :]
-    return z_a, z_o, z_c
 
 
 class SetCriterion(nn.Module):
@@ -374,24 +350,17 @@ class SetCriterion(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-    def set_cls_vocab_embeddings(
-        self,
-        vocab_t_a: torch.Tensor,
-        vocab_t_o: torch.Tensor,
-        vocab_t_c: torch.Tensor,
-    ) -> None:
+    def set_cls_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
         """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
-        self.register_buffer("cls_vocab_t_a", vocab_t_a, persistent=False)
-        self.register_buffer("cls_vocab_t_o", vocab_t_o, persistent=False)
-        self.register_buffer("cls_vocab_t_c", vocab_t_c, persistent=False)
+        t_a, t_o, t_c = vocab_embed
+        self.register_buffer("cls_vocab_t_a", t_a, persistent=False)
+        self.register_buffer("cls_vocab_t_o", t_o, persistent=False)
+        self.register_buffer("cls_vocab_t_c", t_c, persistent=False)
     
     def loss(self, res, batch, out):
         loss_dict = {}
         total = out.new_zeros(())
-        z_a, z_o, z_c = split_quad_components(out)
 
-        t_a = self.cls_vocab_t_a[batch["attr_label"]]
-        t_o = self.cls_vocab_t_o[batch["obj_label"]]
         t_c = self.cls_vocab_t_c[batch["pair_label"]]
 
         if self.cfg.use_orth:
@@ -400,7 +369,7 @@ class SetCriterion(nn.Module):
             total = total + self.cfg.lambda_orth * l_orth
 
         if self.cfg.use_recon:
-            l_rec = reconstruction_loss(z_a, z_o, z_c, t_c)
+            l_rec = reconstruction_loss(out, t_c)
             loss_dict["loss_recon"] = l_rec
             total = total + self.cfg.lambda_recon * l_rec
 
@@ -416,12 +385,12 @@ class SetCriterion(nn.Module):
         #     total = total + self.cfg.lambda_invariance * l_inv
 
         if self.cfg.use_cls:
-            dev = z_o.device
+            dev = out.device
             l_a, l_o, l_c = classification_loss(
-                z_a, z_o, z_c,
-                self.cls_vocab_t_a.to(dev),
-                self.cls_vocab_t_o.to(dev),
-                self.cls_vocab_t_c.to(dev),
+                out,
+                self.cls_vocab_t_a,
+                self.cls_vocab_t_o,
+                self.cls_vocab_t_c,
                 batch["attr_label"].to(dev),
                 batch["obj_label"].to(dev),
                 batch["pair_label"].to(dev),
@@ -433,31 +402,6 @@ class SetCriterion(nn.Module):
             loss_dict["loss_comp"] = l_c
             loss_dict["loss_cls"] = l_cls
             total = total + self.cfg.lambda_cls * l_cls
-
-            
-            # if getattr(self, "cls_vocab_t_a", None) is None or self.cls_vocab_t_a.numel() == 0:
-            #     raise RuntimeError(
-            #         "use_cls=True requires vocabulary CLIP embeddings: call "
-            #         "criterion.set_cls_vocab_embeddings(...) once before the training loop "
-            #         "(see train.py)."
-            #     )
-            # dev = z_o.device
-            # l_a, l_o, l_c = classification_loss(
-            #     z_a, z_o, z_c,
-            #     self.cls_vocab_t_a.to(dev),
-            #     self.cls_vocab_t_o.to(dev),
-            #     self.cls_vocab_t_c.to(dev),
-            #     batch["obj_label"].to(dev),
-            #     batch["attr_label"].to(dev),
-            #     batch["pair_label"].to(dev),
-            #     temperature=self.cfg.temperature,
-            # )
-            # l_cls = l_a + l_o + l_c
-            # loss_dict["loss_attr"] = l_a
-            # loss_dict["loss_obj"] = l_o
-            # loss_dict["loss_comp"] = l_c
-            # loss_dict["loss_cls"] = l_cls
-            # total = total + self.cfg.lambda_cls * l_cls
 
         # if self.cfg.use_denoising:
         #     out_dn = res.get("output_dn")
@@ -487,6 +431,10 @@ class SetCriterion(nn.Module):
         res: Dict[str, torch.Tensor],
         batch: Dict[str, torch.Tensor],
     ) -> Dict[str, torch.Tensor]:
+        t_a = self.cls_vocab_t_a[batch["attr_label"]]
+        t_o = self.cls_vocab_t_o[batch["obj_label"]]
+        t_c = self.cls_vocab_t_c[batch["pair_label"]]
+
         total_loss_dict = {}
         if self.cfg.auxiliary_loss is False:
             out = res["output"]
@@ -502,47 +450,111 @@ class SetCriterion(nn.Module):
             loss_dict = self.loss(res, batch, out)
             total_loss_dict.update(loss_dict)
 
-        # if self.cfg.use_proj_ot:
-        #     feat = res["feat"]
-        #     proto = torch.stack([t_a, t_o, t_c], dim=1)  # [B, 3, C]
-        #     l_proj, l_ot, l_range, ot_q = projection_ot_loss(
-        #         feat,
-        #         proto,
-        #         eps=self.cfg.ot_eps,
-        #         rho_row=self.cfg.ot_rho_row,
-        #         rho_col=self.cfg.ot_rho_col,
-        #         lambda_range=self.cfg.ot_lambda_range,
-        #         temperature=self.cfg.temperature,
-        #         sinkhorn_iter=self.cfg.ot_sinkhorn_iter,
-        #     )
-        #     total_loss_dict["loss_ot"] = l_ot
-        #     total_loss_dict["loss_range"] = l_range
-        #     total_loss_dict["loss_proj"] = l_proj
-        #     # OT 列边际占比
-        #     total_loss_dict["ot_attr_frac"] = ot_q[:, 0].mean()
-        #     total_loss_dict["ot_obj_frac"] = ot_q[:, 1].mean()
-        #     total_loss_dict["ot_comp_frac"] = ot_q[:, 2].mean()
-        #     total_loss_dict["total_loss"] = total_loss_dict["total_loss"] + self.cfg.lambda_proj * l_proj
-        # else:
-        #     if getattr(self, "cls_vocab_t_a", None) is None or self.cls_vocab_t_a.numel() == 0:
-        #         raise RuntimeError(
-        #             "use_cls=True requires vocabulary CLIP embeddings: call "
-        #             "criterion.set_cls_vocab_embeddings(...) once before the training loop "
-        #             "(see train.py)."
-        #         )
-        #     feat = res["feat"]
-        #     dev = feat.device
-        #     _, N, _ = feat.shape
+        if self.cfg.use_proj_ot:
+            feat = res["feat"]
+            proto = torch.stack([t_a, t_o, t_c], dim=1)  # [B, 3, C]
+            l_proj, l_ot, l_range, ot_q = projection_ot_loss(
+                feat,
+                proto,
+                eps=self.cfg.ot_eps,
+                rho_row=self.cfg.ot_rho_row,
+                rho_col=self.cfg.ot_rho_col,
+                lambda_range=self.cfg.ot_lambda_range,
+                temperature=self.cfg.temperature,
+                sinkhorn_iter=self.cfg.ot_sinkhorn_iter,
+            )
+            total_loss_dict["loss_ot"] = l_ot
+            total_loss_dict["loss_range"] = l_range
+            total_loss_dict["loss_proj"] = l_proj
+            # OT 列边际占比
+            total_loss_dict["ot_attr_frac"] = ot_q[:, 0].mean()
+            total_loss_dict["ot_obj_frac"] = ot_q[:, 1].mean()
+            total_loss_dict["ot_comp_frac"] = ot_q[:, 2].mean()
+            total_loss_dict["total_loss"] = total_loss_dict["total_loss"] + self.cfg.lambda_proj * l_proj
+        else:
+            if getattr(self, "cls_vocab_t_a", None) is None or self.cls_vocab_t_a.numel() == 0:
+                raise RuntimeError(
+                    "use_cls=True requires vocabulary CLIP embeddings: call "
+                    "criterion.set_cls_vocab_embeddings(...) once before the training loop "
+                    "(see train.py)."
+                )
+            feat = res["feat"]
+            dev = feat.device
+            _, N, _ = feat.shape
 
-        #     t_c = self.cls_vocab_t_c.to(dev)
-        #     logits = _vocab_logits(feat, t_c, self.cfg.temperature)
-        #     logits = logits.reshape(-1, logits.shape[-1])
+            logits = vocab_logits(feat, self.cls_vocab_t_c, self.cfg.temperature)
 
-        #     target = batch["pair_label"].to(dev)
-        #     target = target.unsqueeze(1).expand(-1, N).reshape(-1)
-        #     ce = CrossEntropyLoss()
-        #     l_proj = ce(logits, target)
+            target = batch["pair_label"].to(dev)
+            target = target.unsqueeze(1).expand(-1, N)
+
+            l_proj = F.cross_entropy(
+                logits.permute(0, 2, 1), 
+                target, 
+                reduction='none'
+            )  # [B, N]
+            l_proj = l_proj.sum(dim=1).mean()  # 每个样本内部 patch 求和，再 batch 平均
             
-        #     total_loss_dict["loss_proj"] = l_proj
-        #     total_loss_dict["total_loss"] = total_loss_dict["total_loss"] + self.cfg.lambda_proj * l_proj
+            total_loss_dict["loss_proj"] = l_proj
+            total_loss_dict["total_loss"] = total_loss_dict["total_loss"] + self.cfg.lambda_proj * l_proj
         return total_loss_dict
+
+
+class SetCriterion4Text(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.cfg = cfg
+
+    def set_cls_vocab_embeddings(
+        self,
+        vocab_t_a: torch.Tensor,
+        vocab_t_o: torch.Tensor,
+        vocab_t_c: torch.Tensor,
+    ) -> None:
+        """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
+        self.register_buffer("cls_vocab_t_a", vocab_t_a, persistent=False)
+        self.register_buffer("cls_vocab_t_o", vocab_t_o, persistent=False)
+        self.register_buffer("cls_vocab_t_c", vocab_t_c, persistent=False)
+
+    def orthogonal_loss(self, x, y):
+        x = F.normalize(x, dim=-1)
+        y = F.normalize(y, dim=-1)
+        return (x * y).sum(dim=-1).pow(2).mean()
+
+    def magnitude_loss(self, main_feat, other_feat):
+        main_norm = torch.norm(main_feat, dim=-1)
+        other_norm = torch.norm(other_feat, dim=-1)
+        return F.relu(other_norm - main_norm + 1e-3).mean()
+    
+    def forward(self, res, batch):
+        a = res["a"]
+        o = res["o"]
+        delta = res["delta"]
+        epsilon = res["epsilon"]
+
+        t_a = self.cls_vocab_t_a[batch["attr_label"]]
+        t_o = self.cls_vocab_t_o[batch["obj_label" ]]
+        t_c = self.cls_vocab_t_c[batch["pair_label"]]
+
+        t_a_hat = a + delta
+        t_o_hat = o + delta
+        t_c_hat = a + o + delta + epsilon
+
+        # 重构损失
+        loss_recon_a = F.mse_loss(t_a_hat, t_a)
+        loss_recon_o = F.mse_loss(t_o_hat, t_o)
+        loss_recon_c = F.mse_loss(t_c_hat, t_c)
+        
+        # 正交损失
+        loss_orth = (self.orthogonal_loss(a, o) + self.orthogonal_loss(a, delta) + self.orthogonal_loss(a, epsilon) +
+                    self.orthogonal_loss(o, delta) + self.orthogonal_loss(o, epsilon) + self.orthogonal_loss(delta, epsilon))
+        
+        # delta主导损失
+        # loss_dominant = self.magnitude_loss(delta, a) + self.magnitude_loss(delta, o) + self.magnitude_loss(delta, epsilon)
+
+        return {
+            "loss_recon_a": loss_recon_a,
+            "loss_recon_o": loss_recon_o,
+            "loss_recon_c": loss_recon_c,
+            "loss_orth": loss_orth,
+            "total_loss": loss_recon_a + loss_recon_o + loss_recon_c + loss_orth,
+        }

@@ -45,13 +45,6 @@ class PredictHead(nn.Module):
         self.linear2 = nn.Linear(dim, dim)
         self.relu = nn.ReLU()
         self.norm = nn.LayerNorm(dim)
-
-        # CLIP 的嵌入向量是 L2 归一化的，这一步让预测头的初始输出方差和 CLIP 保持一致
-        # 方差 = 1/512 = 0.00195
-        # 所以 std = sqrt(0.00195) = 0.044
-        # 设小一点利于收敛
-        nn.init.normal_(self.linear2.weight, mean=0.0, std=0.01)
-        nn.init.constant_(self.linear2.bias, 0.0)
     
     def forward(self, x):
         x = self.relu(self.linear1(x))
