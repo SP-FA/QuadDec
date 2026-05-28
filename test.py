@@ -1,3 +1,4 @@
+import copy
 import os
 from collections import defaultdict
 
@@ -22,7 +23,7 @@ from utils.engine import evaluate
 from utils.criterion import SetCriterion, SetCriterion4Text
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
-from dataset import C_GQA_loader, MIT_states_loader, UT_Zappos_loader, Sampler
+from dataset import CGQADataset, MITStatesDataset, UTZapposDataset  # , Sampler
 
 logger = get_logger(__name__, "./log", "main.log")
 
@@ -39,57 +40,50 @@ def main(rank, world_size, cfg):
     setup(rank, world_size)
 
     logger.start_timer(rank, "load data")
-    train_dataset = C_GQA_loader("train", cfg.dataset, cfg.split, cfg.ow, cfg.tiny)
-    train_sampler = Sampler(train_dataset)
-    train_dist_sampler = DistributedSampler(train_sampler, num_replicas=world_size, rank=rank, shuffle=True)
+    train_dataset = CGQADataset(cfg.dataset, cfg.split, cfg.ow)
+    train_dataset.train()
+
+    eval_dataset = copy.deepcopy(train_dataset)
+    eval_dataset.eval()
+
+    train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
     train_dataloader = DataLoader(
-        train_sampler,
+        train_dataset,
         batch_size=cfg.B // world_size,
-        sampler=train_dist_sampler,
+        sampler=train_sampler,
         num_workers=cfg.num_workers // world_size,
-        collate_fn=train_sampler.collate_fn,
+        collate_fn=train_dataset.collate_fn,
+        shuffle=False,
+        pin_memory=True,
+        drop_last=False,
+    )
+
+    eval_sampler = DistributedSampler(eval_dataset, num_replicas=world_size, rank=rank, shuffle=False)
+    eval_dataloader = DataLoader(
+        eval_dataset,
+        batch_size=cfg.B // world_size,
+        sampler=eval_sampler,
+        num_workers=cfg.num_workers // world_size,
+        collate_fn=eval_dataset.collate_fn,
         shuffle=False,
         pin_memory=True,
         drop_last=False,
     )
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
-    logger.start_timer(rank, "load data")
-
-    eval_dataset = C_GQA_loader("eval", cfg.dataset, "val", cfg.ow, cfg.tiny)
-    eval_sampler = Sampler(eval_dataset)
-    eval_dist_sampler = DistributedSampler(eval_sampler, num_replicas=world_size, rank=rank, shuffle=False)
-    eval_dataloader = DataLoader(
-        eval_sampler,
-        batch_size=cfg.B // world_size,
-        sampler=eval_dist_sampler,
-        num_workers=cfg.num_workers // world_size,
-        collate_fn=eval_sampler.collate_fn,
-        shuffle=False,
-        pin_memory=True,
-        drop_last=False,
-    )
-    logger.stop_timer(rank, "load data", "Eval Dataset initialized")
     logger.start_timer(rank, "load model")
     model = QuadDec(cfg).to(rank)
     # model = QuadDec4Text(cfg).to(rank)
 
     logger.start_timer(rank, "vocab embedding")
-    train_vocab_emb = build_and_sync_vocab_text_embeddings(
+    build_and_sync_vocab_text_embeddings(
         model.backbone,
-        train_dataset.vocabulary,
-        cfg.dim,
-        rank,
-        world_size,
-    )
-    eval_vocab_emb = build_and_sync_vocab_text_embeddings(
-        model.backbone,
-        eval_dataset.vocabulary,
+        train_dataset,
         cfg.dim,
         rank,
         world_size,
     )
 
-    model.set_cls_vocab_embeddings(train_vocab_emb)
+    model.set_cls_vocab_embeddings(train_dataset.vocab_embed["train"])
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
     fsdp_model = FSDP(
@@ -104,10 +98,10 @@ def main(rank, world_size, cfg):
 
     criterion = SetCriterion(cfg).to(rank)
     # criterion = SetCriterion4Text(cfg).to(rank)
-    criterion.set_cls_vocab_embeddings(eval_vocab_emb)
+    criterion.set_cls_vocab_embeddings(eval_dataset.vocab_embed["train"])
 
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
-    evaluator.set_cls_vocab_embeddings(eval_vocab_emb)
+    evaluator.set_cls_vocab_embeddings(eval_dataset.vocab_embed["eval"])
 
     if rank == 0: logger.info(f"Loading checkpoint from {cfg.checkpoint}")
     checkpoint = torch.load(cfg.checkpoint, map_location="cpu", weights_only=False)
@@ -118,11 +112,10 @@ def main(rank, world_size, cfg):
     
     if rank == 0:
         logger.info(f"Evaluating...")
-    avg_val_loss, stats = evaluate(
+    stats = evaluate(
         model=fsdp_model,
-        criterion=criterion,
         evaluator=evaluator,
-        data_loader = eval_dataloader,
+        data_loader=eval_dataloader,
         rank=rank,
         cfg=cfg,
     )

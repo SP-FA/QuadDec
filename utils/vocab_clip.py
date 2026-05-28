@@ -2,6 +2,8 @@
 import copy
 from typing import Any, Dict, List, Tuple
 
+from dataset.base_dataset import BaseDataset
+
 import torch
 import torch.nn as nn
 import torch.distributed as dist
@@ -41,7 +43,7 @@ def encode_vocabulary_with_clip(
     D: torch.device,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """
-    Returns:
+    Returns: 
         t_a: 属性归一化后的 cls token, [K_a, C]
         t_o: 对象归一化后的 cls token, [K_o, C]
         t_c: 组合归一化后的 cls token, [K_c, C]
@@ -75,7 +77,7 @@ def encode_vocabulary_with_clip(
 
 def build_and_sync_vocab_text_embeddings(
     clip: torch.nn.Module,
-    vocabulary: Dict[str, Any],
+    dataset: BaseDataset,
     dim: int,
     rank: int,
     world_size: int,
@@ -85,22 +87,24 @@ def build_and_sync_vocab_text_embeddings(
     via broadcast (avoids world_size redundant encodings)
     """
     D = torch.device(f"cuda:{rank}")
+    vocabulary = dataset.vocab
     na = len(vocabulary["attr"]["id2str"])
     no = len(vocabulary["obj" ]["id2str"])
     np = len(vocabulary["pair"]["id2str"])
 
-    t_attr = torch.empty(na, dim, dtype=torch.float32, device=D)
-    t_obj  = torch.empty(no, dim, dtype=torch.float32, device=D)
-    t_pair = torch.empty(np, dim, dtype=torch.float32, device=D)
+    t_a = torch.empty(na, dim, dtype=torch.float32, device=D)
+    t_o  = torch.empty(no, dim, dtype=torch.float32, device=D)
+    t_c = torch.empty(np, dim, dtype=torch.float32, device=D)
 
     if rank == 0:
         t_a, t_o, t_c = encode_vocabulary_with_clip(clip, vocabulary, D=D)
-        t_attr.copy_(t_a)
-        t_obj.copy_(t_o)
-        t_pair.copy_(t_c)
+        t_a.copy_(t_a)
+        t_o.copy_(t_o)
+        t_c.copy_(t_c)
 
     if world_size > 1 and dist.is_available() and dist.is_initialized():
-        dist.broadcast(t_attr, src=0)
-        dist.broadcast(t_obj, src=0)
-        dist.broadcast(t_pair, src=0)
-    return t_attr, t_obj, t_pair
+        dist.broadcast(t_a, src=0)
+        dist.broadcast(t_o, src=0)
+        dist.broadcast(t_c, src=0)
+    
+    dataset.set_vocab_embeddings(t_a, t_o, t_c)

@@ -87,23 +87,16 @@ def train_one_epoch(
 
 def evaluate(
     model,
-    criterion,
     evaluator,
     data_loader,
     rank,
     cfg,
 ):
     model.eval()
-    criterion.eval()
-
     num_batches = len(data_loader)
-    epoch_loss_meters = {}
     if rank == 0:
         all_logits = []
         all_gt = {
-            "a": [],
-            "o": [],
-            "c": [],
             "a_label": [],
             "o_label": [],
             "c_label": [],
@@ -114,65 +107,108 @@ def evaluate(
         logger2.start_timer(rank, "batch time")
         with torch.no_grad():
             res = model(batch)
-            loss_dict = criterion(res, batch)
             logits = evaluator.final_logits(res)
 
-            if rank == 0:
-                all_logits.append([logits])
-                all_gt["a"].append(batch["attr"])
-                all_gt["o"].append(batch["obj"])
-                all_gt["c"].append(batch["comp"])
-                all_gt["a_label"].append(batch["attr_label"])
-                all_gt["o_label"].append(batch["obj_label"])
-                all_gt["c_label"].append(batch["pair_label"])
+            # gather logits + labels from all GPUs
+            local_bs = logits.shape[0]
+            bs_tensor = torch.tensor(
+                [local_bs],
+                device=logits.device,
+                dtype=torch.long,
+            )
 
-            loss_names = sorted(loss_dict.keys())
-            all_losses_tensor = torch.stack([loss_dict[k].detach() for k in loss_names])
+            gathered_bs = [
+                torch.zeros_like(bs_tensor)
+                for _ in range(dist.get_world_size())
+            ]
+            dist.all_gather(gathered_bs, bs_tensor)
+            gathered_bs = [x.item() for x in gathered_bs]
+            max_bs = max(gathered_bs)
+
+            def pad_tensor(x):
+                if x.shape[0] == max_bs: return x
+                pad_shape = (max_bs - x.shape[0], *x.shape[1:])
+                padding = torch.zeros(
+                    pad_shape,
+                    dtype=x.dtype,
+                    device=x.device,
+                )
+                return torch.cat([x, padding], dim=0)
+
+            logits_pad = pad_tensor(logits)
+            attr_pad = pad_tensor(batch["attr_label"])
+            obj_pad = pad_tensor(batch["obj_label"])
+            pair_pad = pad_tensor(batch["pair_label"])
+
+            gathered_logits = [
+                torch.zeros_like(logits_pad)
+                for _ in range(dist.get_world_size())
+            ]
+            gathered_attr = [
+                torch.zeros_like(attr_pad)
+                for _ in range(dist.get_world_size())
+            ]
+            gathered_obj = [
+                torch.zeros_like(obj_pad)
+                for _ in range(dist.get_world_size())
+            ]
+            gathered_pair = [
+                torch.zeros_like(pair_pad)
+                for _ in range(dist.get_world_size())
+            ]
+            dist.all_gather(gathered_logits, logits_pad)
+            dist.all_gather(gathered_attr, attr_pad)
+            dist.all_gather(gathered_obj, obj_pad)
+            dist.all_gather(gathered_pair, pair_pad)
+
+            # remove padding
+            if rank == 0:
+                logits_list = []
+                attr_list = []
+                obj_list = []
+                pair_list = []
+
+                for j in range(dist.get_world_size()):
+                    bs = gathered_bs[j]
+
+                    logits_list.append(gathered_logits[j][:bs])
+                    attr_list.append(gathered_attr[j][:bs])
+                    obj_list.append(gathered_obj[j][:bs])
+                    pair_list.append(gathered_pair[j][:bs])
+
+                all_logits.append(torch.cat(logits_list))
+                all_gt["a_label"].append(torch.cat(attr_list))
+                all_gt["o_label"].append(torch.cat(obj_list))
+                all_gt["c_label"].append(torch.cat(pair_list))
+
             dist.all_reduce(all_losses_tensor, op=dist.ReduceOp.SUM)
             all_losses_tensor /= dist.get_world_size()
-            reduced_loss_dict = {name: all_losses_tensor[i].item() for i, name in enumerate(loss_names)}
 
         elapsed = logger2.stop_timer(rank, "batch time")
         if rank == 0:
-            if not epoch_loss_meters:
-                epoch_loss_meters["total_loss"] = 0.0
-                for k in loss_dict.keys():
-                    epoch_loss_meters[k] = 0.0
-            
-            for k, v in reduced_loss_dict.items():
-                epoch_loss_meters[k] += v
-            
-            logger1.info(
-                f"[{i}/{num_batches - 1}] "
-                f"batch time: {elapsed:.3f}s "
-            )
-    all_logits = torch.cat(all_logits, dim=0)
+            if i % cfg.print_freq == 0 or i == num_batches - 1:
+                logger2.info(
+                    f"[{i}/{num_batches - 1}] "
+                    f"batch time: {elapsed:.3f}s "
+                )
     elapsed = logger2.stop_timer(rank, "eval time")
     
-    avg_loss = 0
     if rank == 0:
+        all_logits = torch.cat(all_logits, dim=0)
         all_gt["a_label"] = torch.cat(all_gt["a_label"]).to(all_logits.device)
         all_gt["o_label"] = torch.cat(all_gt["o_label"]).to(all_logits.device)
         all_gt["c_label"] = torch.cat(all_gt["c_label"]).to(all_logits.device)
 
         stats = evaluator(all_logits, all_gt)
 
-        result = ""
-        for key in ["best_seen", "best_unseen", "best_hm", "AUC", "attr_acc", "obj_acc"]:
-            result = result + key + "  " + str(round(stats[key], 4)) + "| "
-        logger2.info(result)
-
-        logger2.info({
-            "AUC": stats['AUC'], 
-            "HM": stats['best_hm'], 
-            'Seen': stats['best_seen'],
-            'Unseen': stats['best_unseen'],
-        })
-
-        avg_loss = {k: v / num_batches for k, v in epoch_loss_meters.items()}
         logger2.info(
             f"--- Evaluation ---\n"
-            f"    Avg Loss: {avg_loss['total_loss']:.4f}\n"
             f"    Eval time: {elapsed:.3f}"
+            f"    AUC: {stats['AUC']}"
+            f"    HM: {stats['best_hm']}"
+            f"    Seen: {stats['best_seen']}"
+            f"    Unseen: {stats['best_unseen']}"
         )
-    return avg_loss, stats
+    else:
+        stats = None
+    return stats
