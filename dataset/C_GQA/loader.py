@@ -1,64 +1,30 @@
 import os
+import re
 
-from dataset.base_dataset import BaseDataset  # , BaseEvalDataset
+import torch
+
+from dataset.base_dataset import DatasetLoader
 
 
-class CGQADataset(BaseDataset):
-    def __init__(self, root: str, split: str, ow: bool=False):
-        super().__init__(root, split, ow)
+class CGQADataset(DatasetLoader):
+    def __init__(self, root, split, ow=False, from_instance=None):
+        super().__init__(root, split, ow, from_instance)
 
     def load_data_info(self):
-        imgs = os.listdir(self.img_path)
-        for img in imgs:
-            matched = False
-            for split in ["train", "test", "val"]:
-                for pair in self.vocab[f"{split}_pair"]["set"]:
-                    a, o = pair
-                    suffix = a + "-" + o
-                    if suffix not in img: continue
-                    self.data_info[split].append({
-                        "path": os.path.join(self.img_path, img),
-                        "image": None,
-                        "attr": a,
-                        "obj": o,
-                    })
-                    matched = True
-                    break
-                if matched: break
+        metas = torch.load(os.path.join(self.root, "annotation/metadata_compositional-split-natural.t7"))
+        for meta in metas:
+            a = re.sub(r"\.", " ", meta["attr"]).lower()
+            o = re.sub(r"\.", " ", meta["obj" ]).lower()
+            split = meta["set"]
+            if split not in ["train", "test", "val"]: continue
+            if (a, o) not in self.vocab["all_pair"]["set"]: continue
+            
+            img_name = meta["image"]
+            img_path = os.path.join(self.img_path, img_name)
 
-    # def load_data_info(self):
-    #     img_lst = os.listdir(self.img_path)
-    #     for img_name in img_lst:
-    #         img_path = os.path.join(self.img_path, img_name)
-
-    #         img_name = img_name[:-4].split("-")
-    #         attr = re.sub(r"\.", " ", img_name[-2]).lower()
-    #         obj = re.sub(r"\.", " ", img_name[-1]).lower()
-
-    #         if attr not in self.vocabulary["attr"]["set"]: continue
-    #         if  obj not in self.vocabulary["obj" ]["set"]: continue
-    #         if (attr, obj) not in self.vocabulary["pair"]["set"]: continue
-    #         self.data_info.append({
-    #             "path": img_path,
-    #             "image": None,
-    #             "attr": attr,
-    #             "obj": obj,
-    #         })
-    #     if self.tiny:
-    #         self.data_info = self.data_info[:100]
-
-
-# class CGQATrainDataset(CGQADataset, BaseDataset):
-#     def __init__(self, root, split, ow=False, tiny=False):
-#         super().__init__(root, split, ow, tiny)
-
-
-# class CGQAEvalDataset(CGQADataset, BaseEvalDataset):
-#     def __init__(self, root, split, ow=False, tiny=False):
-#         super().__init__(root, split, ow, tiny)
-
-
-# def C_GQA_loader(type: str, root, split, ow, tiny) -> BaseDataset:
-#     if type == "train":  return CGQATrainDataset(root, split, ow, tiny)
-#     elif type == "eval": return CGQAEvalDataset(root, split, ow, tiny)
-#     else:                raise TypeError(f"Unsupported dataset type: {type}")
+            self.data_info[split].append({
+                "path": img_path,
+                "image": None,
+                "attr": a,
+                "obj": o,
+            })

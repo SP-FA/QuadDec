@@ -1,4 +1,5 @@
 import os
+import copy
 from collections import defaultdict
 
 import torch
@@ -22,7 +23,7 @@ from utils.engine import train_one_epoch, evaluate
 from utils.criterion import SetCriterion, SetCriterion4Text
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
-from dataset import C_GQA_loader, MIT_states_loader, UT_Zappos_loader, Sampler
+from dataset import make_dataset  # C_GQA_loader, MIT_states_loader, UT_Zappos_loader, Sampler
 
 logger = get_logger(__name__, "./log", "main.log")
 
@@ -78,15 +79,25 @@ def main(rank, world_size, cfg):
     setup(rank, world_size)
 
     logger.start_timer(rank, "load data")
-    train_dataset = C_GQA_loader("train", cfg.dataset, cfg.split, cfg.ow, cfg.tiny)
-    train_sampler = Sampler(train_dataset)
-    train_dist_sampler = DistributedSampler(train_sampler, num_replicas=world_size, rank=rank, shuffle=True)
+    train_dataset, eval_dataset = make_dataset("C_GQA", cfg.dataset, cfg.train_split, cfg.eval_split, cfg.ow)
+    
+    if rank == 0:
+        logger.info(
+            f"train composition set size: {len(eval_dataset.vocab["train_pair"]["set"])}\n"
+            f"test  composition set size: {len(eval_dataset.vocab["test_pair" ]["set"])}\n"
+            f"val   composition set size: {len(eval_dataset.vocab["val_pair"  ]["set"])}\n"
+            f"eval  composition set size: {len(eval_dataset.vocab["eval_pair" ]["set"])}\n"
+            f"train data number: {len(eval_dataset.data_info["train"])}\n"
+            f"test  data number: {len(eval_dataset.data_info["test" ])}\n"
+            f"val   data number: {len(eval_dataset.data_info["val"  ])}\n"
+        )
+    train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
     train_dataloader = DataLoader(
-        train_sampler,
+        train_dataset,
         batch_size=cfg.B // world_size,
-        sampler=train_dist_sampler,
+        sampler=train_sampler,
         num_workers=cfg.num_workers // world_size,
-        collate_fn=train_sampler.collate_fn,
+        collate_fn=train_dataset.collate_fn,
         shuffle=False,
         pin_memory=True,
         drop_last=False,
@@ -94,15 +105,13 @@ def main(rank, world_size, cfg):
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load data")
 
-    eval_dataset = C_GQA_loader("eval", cfg.dataset, "val", cfg.ow, cfg.tiny)
-    eval_sampler = Sampler(eval_dataset)
-    eval_dist_sampler = DistributedSampler(eval_sampler, num_replicas=world_size, rank=rank, shuffle=False)
+    eval_sampler = DistributedSampler(eval_dataset, num_replicas=world_size, rank=rank, shuffle=False)
     eval_dataloader = DataLoader(
-        eval_sampler,
+        eval_dataset,
         batch_size=cfg.B // world_size,
-        sampler=eval_dist_sampler,
+        sampler=eval_sampler,
         num_workers=cfg.num_workers // world_size,
-        collate_fn=eval_sampler.collate_fn,
+        collate_fn=eval_dataset.collate_fn,
         shuffle=False,
         pin_memory=True,
         drop_last=False,
@@ -113,22 +122,16 @@ def main(rank, world_size, cfg):
     # model = QuadDec4Text(cfg).to(rank)
 
     logger.start_timer(rank, "vocab embedding")
-    train_vocab_emb = build_and_sync_vocab_text_embeddings(
+    t_a, t_o, t_c = build_and_sync_vocab_text_embeddings(
         model.backbone,
-        train_dataset.vocabulary,
+        eval_dataset,
         cfg.dim,
         rank,
         world_size,
     )
-    eval_vocab_emb = build_and_sync_vocab_text_embeddings(
-        model.backbone,
-        eval_dataset.vocabulary,
-        cfg.dim,
-        rank,
-        world_size,
-    )
-
-    model.set_cls_vocab_embeddings(train_vocab_emb)
+    train_dataset.set_vocab_embeddings(t_a, t_o, t_c)
+    eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
+    model.set_cls_vocab_embeddings(train_dataset.vocab_embed["train"])
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
     fsdp_model = FSDP(
@@ -143,12 +146,12 @@ def main(rank, world_size, cfg):
 
     criterion = SetCriterion(cfg).to(rank)
     # criterion = SetCriterion4Text(cfg).to(rank)
-    criterion.set_cls_vocab_embeddings(train_vocab_emb)
+    criterion.set_cls_vocab_embeddings(train_dataset.vocab_embed["train"])
     
     optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
 
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
-    evaluator.set_cls_vocab_embeddings(eval_vocab_emb)
+    evaluator.set_cls_vocab_embeddings(eval_dataset.vocab_embed["eval"])
 
     start_epoch = 0
     history = defaultdict(list)
@@ -180,8 +183,8 @@ def main(rank, world_size, cfg):
     if rank == 0: logger.info(f"Start training on {world_size} GPUs with FSDP...")
 
     for E in range(start_epoch, cfg.epochs):
-        train_dist_sampler.set_epoch(E)
-        eval_dist_sampler.set_epoch(E)
+        train_sampler.set_epoch(E)
+        eval_sampler.set_epoch(E)
 
         avg_loss = train_one_epoch(
             model=fsdp_model,
@@ -198,22 +201,22 @@ def main(rank, world_size, cfg):
                 history[k].append(v)
         
         if (E + 1) % cfg.eval_freq == 0 or (E + 1) == cfg.epochs:
-            logger.info(f"Evaluating...")
-            avg_val_loss, stats = evaluate(
+            if rank == 0:
+                logger.info(f"Evaluating...")
+            stats = evaluate(
                 model=fsdp_model,
-                criterion=criterion,
                 evaluator=evaluator,
                 data_loader = eval_dataloader,
                 rank=rank,
                 cfg=cfg,
             )
-            if rank == 0:
-                for k, v in avg_val_loss.items():
-                    history[f"val_{k}"].append(v)
-            
+
             # 保存最佳模型
-            for k, v in best_metric.items():
-                if stats[k] > v:
+            if not best_metric:
+                best_metric = copy.deepcopy(stats)
+            else:
+                for k, v in best_metric.items():
+                    if stats[k] <= v: continue
                     best_metric[k] = stats[k]
                     save_model(
                         E, rank, fsdp_model,
