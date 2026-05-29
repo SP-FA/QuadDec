@@ -62,7 +62,7 @@ def encode_vocabulary_with_clip(
     c_ctx = nn.Parameter(c_ctx)
 
     token_tensors = clip.construct_token_tensors(
-        vocabulary["id_pair"],
+        vocabulary["all_id_pair"],
         token_ids,
         soft_a_o,
         a_ctx, o_ctx, c_ctx,
@@ -90,7 +90,7 @@ def build_and_sync_vocab_text_embeddings(
     vocabulary = dataset.vocab
     na = len(vocabulary["attr"]["id2str"])
     no = len(vocabulary["obj" ]["id2str"])
-    np = len(vocabulary["pair"]["id2str"])
+    np = len(vocabulary["all_pair"]["id2str"])
 
     t_a = torch.empty(na, dim, dtype=torch.float32, device=D)
     t_o  = torch.empty(no, dim, dtype=torch.float32, device=D)
@@ -106,5 +106,4 @@ def build_and_sync_vocab_text_embeddings(
         dist.broadcast(t_a, src=0)
         dist.broadcast(t_o, src=0)
         dist.broadcast(t_c, src=0)
-    
-    dataset.set_vocab_embeddings(t_a, t_o, t_c)
+    return t_a, t_o, t_c

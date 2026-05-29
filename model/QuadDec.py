@@ -51,23 +51,23 @@ class QuadDec(nn.Module):
         feat = self.encoder(img_feat)
         feat_cls = F.normalize(feat, dim=-1, eps=1e-8)
 
-        intermediate = self.decoder(img_feat)
+        intermediate = self.decoder(feat)
         if self.auxiliary:
             output = []
             for i in intermediate:
-                a = self.pred_a(i[:, 0, :].unsqueeze(1))
-                o = self.pred_o(i[:, 1, :].unsqueeze(1))
-                epsilon = self.pred_epsilon(i[:, 2, :].unsqueeze(1))
+                a = self.pred_a(i[:, 0, :])
+                o = self.pred_o(i[:, 1, :])
+                epsilon = self.pred_epsilon(i[:, 2, :])
                 delta = self.pred_delta(i[:, 3:, :])
                 output.append(torch.cat([a, o, epsilon, delta], dim=1))
             output = torch.stack(output)
         else:
             output = intermediate[-1, :, :, :]
-            a = self.pred_a(output[:, 0, :].unsqueeze(1))
-            o = self.pred_o(output[:, 1, :].unsqueeze(1))
-            epsilon = self.pred_epsilon(output[:, 2, :].unsqueeze(1))
+            a = self.pred_a(output[:, 0, :])
+            o = self.pred_o(output[:, 1, :])
+            epsilon = self.pred_epsilon(output[:, 2, :])
             delta = self.pred_delta(output[:, 3:, :])
-            output = torch.cat([a, o, epsilon, delta], dim=1)
+            output = torch.cat([a, o, epsilon, delta], dim=1)  # [B, 4, C]
         return {
             "feat": feat_cls,
             "output": output,

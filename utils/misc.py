@@ -22,8 +22,8 @@ IMG_SIZE = 224
 def to_rgb(image): return image.convert("RGB")
 
 
-def transform_image(split):
-    if split == "test" or split == "val":
+def transform_image(mode):
+    if mode == "eval":
         return Compose([
             Resize(IMG_SIZE, interpolation=BICUBIC),
             CenterCrop(IMG_SIZE),

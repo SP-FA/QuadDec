@@ -141,10 +141,11 @@ def classification_loss(
     a = out[:, 0, :]
     o = out[:, 1, :]
     epsilon = out[:, 2, :]
+    delta = out[:, 3, :]
 
-    z_a = a
-    z_o = o
-    z_c = a + o + epsilon
+    z_a = a + delta
+    z_o = o + delta
+    z_c = a + o + epsilon + delta
 
     ce = CrossEntropyLoss()
     l_a = ce(vocab_logits(z_a, t_a, temperature), attr_label)

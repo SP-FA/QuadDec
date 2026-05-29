@@ -136,9 +136,9 @@ def evaluate(
                 return torch.cat([x, padding], dim=0)
 
             logits_pad = pad_tensor(logits)
-            attr_pad = pad_tensor(batch["attr_label"])
-            obj_pad = pad_tensor(batch["obj_label"])
-            pair_pad = pad_tensor(batch["pair_label"])
+            attr_pad = pad_tensor(batch["attr_label"]).to(logits.device)
+            obj_pad = pad_tensor(batch["obj_label"]).to(logits.device)
+            pair_pad = pad_tensor(batch["pair_label"]).to(logits.device)
 
             gathered_logits = [
                 torch.zeros_like(logits_pad)
@@ -181,9 +181,6 @@ def evaluate(
                 all_gt["o_label"].append(torch.cat(obj_list))
                 all_gt["c_label"].append(torch.cat(pair_list))
 
-            dist.all_reduce(all_losses_tensor, op=dist.ReduceOp.SUM)
-            all_losses_tensor /= dist.get_world_size()
-
         elapsed = logger2.stop_timer(rank, "batch time")
         if rank == 0:
             if i % cfg.print_freq == 0 or i == num_batches - 1:
@@ -203,11 +200,11 @@ def evaluate(
 
         logger2.info(
             f"--- Evaluation ---\n"
-            f"    Eval time: {elapsed:.3f}"
-            f"    AUC: {stats['AUC']}"
-            f"    HM: {stats['best_hm']}"
-            f"    Seen: {stats['best_seen']}"
-            f"    Unseen: {stats['best_unseen']}"
+            f"    Eval time: {elapsed:.3f}\n"
+            f"    AUC: {stats['AUC']:.4f}\n"
+            f"    HM: {stats['best_hm']:.4f}\n"
+            f"    Seen: {stats['best_seen']:.4f}\n"
+            f"    Unseen: {stats['best_unseen']:.4f}"
         )
     else:
         stats = None

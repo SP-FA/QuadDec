@@ -38,7 +38,7 @@ def plot_loss_history(history, output_dir, is_eval=False):
     plt.figure(figsize=(12, 8))
     for key, values in history.items():
         if not valid_key(key): continue
-        if "giou" not in key: continue
+        # if "giou" not in key: continue
         plt.plot(values, label=key)
     
     plt.title('Component Losses')
@@ -47,35 +47,6 @@ def plot_loss_history(history, output_dir, is_eval=False):
     plt.yscale('log')  # 因为不同 loss 量级可能不同，用对数坐标可能更清晰
     plt.grid(True, which="both", ls="-")
     plt.legend()
-    plt.savefig(os.path.join(output_dir, prefix + "loss_curve_giou_.png"))
+    plt.savefig(os.path.join(output_dir, prefix + "loss_curve_component.png"))
     plt.close()
 
-    plt.figure(figsize=(12, 8))
-    for key, values in history.items():
-        if not valid_key(key): continue
-        if "bbox" not in key: continue
-        plt.plot(values, label=key)
-    
-    plt.title('Component Losses')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.yscale('log')  # 因为不同 loss 量级可能不同，用对数坐标可能更清晰
-    plt.grid(True, which="both", ls="-")
-    plt.legend()
-    plt.savefig(os.path.join(output_dir, prefix + "loss_curve_bbox_.png"))
-    plt.close()
-
-    plt.figure(figsize=(12, 8))
-    for key, values in history.items():
-        if not valid_key(key): continue
-        if "ce" not in key: continue
-        plt.plot(values, label=key)
-    
-    plt.title('Component Losses')
-    plt.xlabel('Epoch')
-    plt.ylabel('Loss')
-    plt.yscale('log')  # 因为不同 loss 量级可能不同，用对数坐标可能更清晰
-    plt.grid(True, which="both", ls="-")
-    plt.legend()
-    plt.savefig(os.path.join(output_dir, prefix + "loss_curve_ce_.png"))
-    plt.close()

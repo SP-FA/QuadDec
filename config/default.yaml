@@ -1,6 +1,7 @@
 # dataset
 dataset: "/home/data/C-GQA"
-split: "train"  # train, val, test
+train_split: "train"  # train, val, test
+eval_split: "val"
 tiny: False  # a small subset of the dataset for debugging
 ow: False
 
@@ -61,7 +62,7 @@ ot_lambda_range: 1.0
 ot_sinkhorn_iter: 64
 
 # eval
-eval_freq: 1  # training 阶段多少个 epcoh eval 一次
+eval_freq: 10  # training 阶段多少个 epcoh eval 一次
 
 a_infer_weight: 1.0
 o_infer_weight: 1.0
