@@ -83,10 +83,10 @@ def main(rank, world_size, cfg):
     
     if rank == 0:
         logger.info(
-            f"train composition set size: {len(eval_dataset.vocab["train_pair"]["set"])}\n"
-            f"test  composition set size: {len(eval_dataset.vocab["test_pair" ]["set"])}\n"
-            f"val   composition set size: {len(eval_dataset.vocab["val_pair"  ]["set"])}\n"
-            f"eval  composition set size: {len(eval_dataset.vocab["eval_pair" ]["set"])}\n"
+            f"train all set size: {len(eval_dataset.vocab["train_pair"]["set"])}\n"
+            f"test  all set size: {len(eval_dataset.vocab["test_pair" ]["set"])}\n"
+            f"val   all set size: {len(eval_dataset.vocab["val_pair"  ]["set"])}\n"
+            f"all   all set size: {len(eval_dataset.vocab["all_pair" ]["set"])}\n"
             f"train data number: {len(eval_dataset.data_info["train"])}\n"
             f"test  data number: {len(eval_dataset.data_info["test" ])}\n"
             f"val   data number: {len(eval_dataset.data_info["val"  ])}\n"
@@ -131,7 +131,7 @@ def main(rank, world_size, cfg):
     )
     train_dataset.set_vocab_embeddings(t_a, t_o, t_c)
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
-    model.set_cls_vocab_embeddings(train_dataset.vocab_embed["train"])
+    model.set_vocab_embeddings(train_dataset.vocab_embed["train"])
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
     fsdp_model = FSDP(
@@ -146,12 +146,12 @@ def main(rank, world_size, cfg):
 
     criterion = SetCriterion(cfg).to(rank)
     # criterion = SetCriterion4Text(cfg).to(rank)
-    criterion.set_cls_vocab_embeddings(train_dataset.vocab_embed["train"])
+    criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
     
     optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
 
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
-    evaluator.set_cls_vocab_embeddings(eval_dataset.vocab_embed["eval"])
+    evaluator.set_vocab_embeddings(eval_dataset.vocab_embed["all"])
 
     start_epoch = 0
     history = defaultdict(list)

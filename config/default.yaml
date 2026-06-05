@@ -21,7 +21,7 @@ num_query: 13
 
 # training
 B: 64
-epochs: 100
+epochs: 60
 lr: 0.000003125
 weight_decay: 0.00001
 step_size: 5
@@ -39,7 +39,7 @@ resume:
 # loss
 auxiliary_loss: False
 
-use_orth: True
+use_orth: False
 use_recon: True
 use_invariance: False
 use_cls: True
@@ -62,7 +62,7 @@ ot_lambda_range: 1.0
 ot_sinkhorn_iter: 64
 
 # eval
-eval_freq: 10  # training 阶段多少个 epcoh eval 一次
+eval_freq: 5  # training 阶段多少个 epcoh eval 一次
 
 a_infer_weight: 1.0
 o_infer_weight: 1.0

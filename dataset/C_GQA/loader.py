@@ -7,8 +7,8 @@ from dataset.base_dataset import DatasetLoader
 
 
 class CGQADataset(DatasetLoader):
-    def __init__(self, root, split, ow=False, from_instance=None):
-        super().__init__(root, split, ow, from_instance)
+    def __init__(self, root, split, ow=False):
+        super().__init__(root, split, ow)
 
     def load_data_info(self):
         metas = torch.load(os.path.join(self.root, "annotation/metadata_compositional-split-natural.t7"))

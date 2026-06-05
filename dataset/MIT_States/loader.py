@@ -3,10 +3,10 @@ import re
 
 import torch
 
-from dataset.base_dataset import BaseDataset
+from dataset.base_dataset import DatasetLoader
 
 
-class MITStatesDataset(BaseDataset):
+class MITStatesDataset(DatasetLoader):
     def __init__(self, root: str, split: str, ow: bool=False):
         super().__init__(root, split, ow)
     

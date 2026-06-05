@@ -18,10 +18,11 @@ class SetEvaluator(nn.Module):
         self.data = dataset
         self.temperature = cfg.temperature
 
-        self.register_buffer("id_pair", dataset.vocab[f"eval_id_pair"])
+        self.register_buffer("all_id_pair", dataset.vocab["all_id_pair"])
         self.register_buffer("seen_mask", dataset.seen_mask)
-    
-    def set_cls_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
+        self.register_buffer("close_mask", dataset.close_mask)
+
+    def set_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
         """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
         t_a, t_o, t_c = vocab_embed
         self.register_buffer("cls_vocab_t_a", t_a, persistent=False)
@@ -50,8 +51,8 @@ class SetEvaluator(nn.Module):
         pred_o = F.softmax(logits_o, dim=-1)
 
         for i in range(logits_c.shape[-1]):
-            id_a = self.id_pair[i, 0]
-            id_o = self.id_pair[i, 1]
+            id_a = self.all_id_pair[i, 0]
+            id_o = self.all_id_pair[i, 1]
 
             weighted_pred_a = 1 if not self.cfg.a_infer_weight else pred_a[:, id_a] * self.cfg.a_infer_weight
             weighted_pred_o = 1 if not self.cfg.o_infer_weight else pred_o[:, id_o] * self.cfg.o_infer_weight
@@ -75,20 +76,22 @@ class SetEvaluator(nn.Module):
             """
             _, pair_pred = _logits.topk(topk, dim=1)
             pair_pred = pair_pred.contiguous().view(-1)
-            attr_pred = self.id_pair[pair_pred][:, 0].view(-1, topk)
-            obj_pred  = self.id_pair[pair_pred][:, 1].view(-1, topk)
+            attr_pred = self.all_id_pair[pair_pred][:, 0].view(-1, topk)
+            obj_pred  = self.all_id_pair[pair_pred][:, 1].view(-1, topk)
             return (attr_pred, obj_pred)
 
         results = {}
-        logits = logits.clone()
-        unbiased_score = logits.clone()
+        orig_logits = logits.clone()
         mask = self.seen_mask.repeat(logits.shape[0], 1)  # Repeat mask along pairs dimension
         logits[~mask] += bias  # Add bias to test pairs
 
-        closed_scores = logits.clone()
-        closed_unbiased_score = unbiased_score.clone()
-        results.update({"biased": get_pred_from_logits(closed_scores, topk)})
-        results.update({"unbiased": get_pred_from_logits(closed_unbiased_score, topk)})
+        mask = self.close_mask.repeat(logits.shape[0], 1)
+        closed_logits = logits.clone()
+        closed_logits[~mask] = -1e10  # Add bias to non-close pairs
+        closed_orig_logits = orig_logits.clone()
+        closed_orig_logits[~mask] = -1e10
+        results.update({"biased": get_pred_from_logits(closed_logits, topk)})
+        results.update({"unbiased": get_pred_from_logits(closed_orig_logits, topk)})
         return results
     
     def score_model(self, logits, bias=0.0, topk=1):
@@ -104,22 +107,26 @@ class SetEvaluator(nn.Module):
             }
         """
         orig_score = logits.clone()
-        result = self.generate_predictions(logits, bias, topk)
-        result["score"] = orig_score
-        return result
+        res = self.generate_predictions(logits.clone(), bias, topk)
+        res["score"] = orig_score
+        return res
     
-    def score_fast_model(self, scores, bias=0.0, topk=1):
+    def score_fast_model(self, logits, bias=0.0, topk=1):
         '''
         Wrapper function to call generate_predictions for manifold models
         '''
-        mask = self.seen_mask.repeat(scores.shape[0], 1)
-        scores[~mask] += bias  # Add bias to test pairs
+        mask = self.seen_mask.repeat(logits.shape[0], 1)
+        logits[~mask] += bias  # Add bias to test pairs
 
-        _, pair_pred = scores.topk(topk, dim=1)
+        mask = self.close_mask.repeat(logits.shape[0], 1)
+        closed_logits = logits.clone()
+        closed_logits[~mask] = -1e10  # Add bias to non-close
+
+        _, pair_pred = closed_logits.topk(topk, dim=1)
 
         pair_pred = pair_pred.contiguous().view(-1)
-        attr_pred = self.id_pair[pair_pred][:, 0].view(-1, topk)
-        obj_pred = self.id_pair[pair_pred][:, 1].view(-1, topk)
+        attr_pred = self.all_id_pair[pair_pred][:, 0].view(-1, topk)
+        obj_pred = self.all_id_pair[pair_pred][:, 1].view(-1, topk)
         return {
             'biased': (attr_pred, obj_pred),
         }
@@ -135,10 +142,10 @@ class SetEvaluator(nn.Module):
         o_label = all_gt["o_label"]
         c_label = all_gt["c_label"]
 
-        eval_pair = [self.data.vocab["eval_pair"]["id2str"][idx] for idx in c_label]
+        pairs = [self.data.vocab["all_pair"]["id2str"][idx] for idx in c_label]
         seen_ind, unseen_ind = [], []
         for i in range(len(c_label)):
-            pair = eval_pair[i]
+            pair = pairs[i]
             if pair in self.data.vocab["train_pair"]["set"]: seen_ind.append(i)
             else:                                          unseen_ind.append(i)
 
@@ -148,23 +155,31 @@ class SetEvaluator(nn.Module):
         def _process(_scores):
             # Top k pair accuracy
             # Attribute, object and pair
-            attr_match = (
-                a_label.unsqueeze(1).repeat(1, topk) == _scores[0][:, :topk]
-            )
-            obj_match = (
-                o_label.unsqueeze(1).repeat(1, topk) == _scores[1][:, :topk]
-            )
+            attr_match = (a_label.unsqueeze(1).repeat(1, topk) == _scores[0][:, :topk])
+            obj_match = (o_label.unsqueeze(1).repeat(1, topk) == _scores[1][:, :topk])
 
             # Match of object pair
             match = (attr_match * obj_match).any(1).float()
+            attr_match = attr_match.any(1).float()
+            obj_match = obj_match.any(1).float()
             # Match of seen and unseen pairs
             seen_match = match[seen_ind]
             unseen_match = match[unseen_ind]
 
             return seen_match, unseen_match
 
+        def _add_to_dict(_scores, type_name, stats):
+            base = [
+                "_seen_match",
+                "_unseen_match",
+            ]
+            for val, name in zip(_scores, base):
+                stats[type_name + name] = val
+
         stats = dict()
-        seen_match_tensor, unseen_match_tensor = _process(predictions["unbiased"])
+        closed_scores = _process(predictions["biased"])
+
+        _add_to_dict(closed_scores, "biased", stats)
 
         # Calculating AUC
         scores = predictions["score"]
@@ -179,7 +194,7 @@ class SetEvaluator(nn.Module):
         unseen_score_diff = max_seen_scores - correct_scores
 
         # Getting matched classes at max bias for diff
-        unseen_matches = unseen_match_tensor.bool()
+        unseen_matches = stats["biased_unseen_match"].bool()
         correct_unseen_score_diff = unseen_score_diff[unseen_matches] - 1e-4
 
         # sorting these diffs
@@ -190,24 +205,22 @@ class SetEvaluator(nn.Module):
         # Getting list
         biaslist = correct_unseen_score_diff[::bias_skip]
 
-        seen_match_max = seen_match_tensor.mean().item()
-        unseen_match_max = unseen_match_tensor.mean().item()
+        seen_match_max = float(stats["biased_seen_match"].mean())
+        unseen_match_max = float(stats["biased_unseen_match"].mean())
         seen_accuracy, unseen_accuracy = [], []
 
         for bias in biaslist:
-            scores = logits.clone()
-            results = self.score_fast_model(scores, bias=bias, topk=topk)
+            results = self.score_fast_model(logits.clone(), bias=bias, topk=topk)
             results = results['biased']  # we only need biased
 
-            seen_match, unseen_match = _process(results)
-            seen_accuracy.append(seen_match.mean().item())
-            unseen_accuracy.append(unseen_match.mean().item())
+            results = _process(results)
+            seen_accuracy.append(float(results[0].mean()))
+            unseen_accuracy.append(float(results[1].mean()))
 
         seen_accuracy.append(seen_match_max)
         unseen_accuracy.append(unseen_match_max)
-        seen_accuracy, unseen_accuracy = np.array(seen_accuracy), np.array(
-            unseen_accuracy
-        )
+        seen_accuracy = np.array(seen_accuracy)
+        unseen_accuracy = np.array(unseen_accuracy)
         area = _trapz(seen_accuracy, unseen_accuracy)
 
         try:
@@ -215,12 +228,12 @@ class SetEvaluator(nn.Module):
         except BaseException:
             harmonic_mean = 0
 
-        max_hm = np.max(harmonic_mean)
-        stats["best_unseen"] = np.max(unseen_accuracy)
-        stats["best_seen"] = np.max(seen_accuracy)
-        stats["AUC"] = area
-        stats["best_hm"] = max_hm
-        return stats
+        return {
+            "Unseen": np.max(unseen_accuracy),
+            "Seen": np.max(seen_accuracy),
+            "HM": np.max(harmonic_mean),
+            "AUC": area,
+        }
 
     def forward(self, logits, all_gt):
         """
@@ -233,15 +246,15 @@ class SetEvaluator(nn.Module):
             }
         """
         pred_res = self.score_model(logits, bias=1e3, topk=1)
-        # a_acc = float(torch.mean(
-        #     (pred_res['unbiased'][0].squeeze(-1) == all_gt["a_label"]).float()
-        # ))
-        # o_acc = float(torch.mean(
-        #     (pred_res['unbiased'][1].squeeze(-1) == all_gt["o_label"]).float()
-        # ))
+        a_acc = float(torch.mean(
+            (pred_res['unbiased'][0].squeeze(-1) == all_gt["a_label"]).float()
+        ))
+        o_acc = float(torch.mean(
+            (pred_res['unbiased'][1].squeeze(-1) == all_gt["o_label"]).float()
+        ))
         res = self.evaluate_predictions(pred_res, all_gt, logits, 1)
-        # res["a_acc"] = a_acc
-        # res["o_acc"] = o_acc
+        res["a_acc"] = a_acc
+        res["o_acc"] = o_acc
         return res
 
 

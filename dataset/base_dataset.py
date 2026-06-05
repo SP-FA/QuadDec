@@ -17,16 +17,12 @@ class BaseDataset(Dataset):
         split (str): The split of the dataset, one of "train", "val", "test"
         ow (bool): Whether to use open-world setting
     """
-    def __init__(self, root: str, split: str, ow: bool, from_instance=None):
+    def __init__(self, root: str, split: str, ow: bool):
         self.root = root
         self.split = split
         self.ow = ow
         self.anno_path = os.path.join(root, f"annotation/{split}_pairs.txt")
         self.img_path = os.path.join(root, f"images")
-        
-        if from_instance:
-            self.copy_from_instance(from_instance)
-            return
 
         self.vocab = {
             "attr": {"set": set(), "str2id": {}, "id2str": []},
@@ -81,11 +77,6 @@ class BaseDataset(Dataset):
     def set_vocab_embeddings(self, vocab):
         raise NotImplementedError
 
-    def copy_from_instance(self, instance):
-        self.vocab = copy.deepcopy(instance.vocab)
-        self.data_info = copy.deepcopy(instance.data_info)
-        self.vocab_embed = copy.deepcopy(instance.vocab_embed)
-
     def __len__(self):
         raise NotImplementedError
     
@@ -97,8 +88,8 @@ class BaseDataset(Dataset):
 
 
 class DatasetLoader(BaseDataset):
-    def __init__(self, root, split, ow=False, from_instance=None):
-        super().__init__(root, split, ow, from_instance)
+    def __init__(self, root, split, ow=False):
+        super().__init__(root, split, ow)
     
     def load_vocabulary(self):
         for split in ["train", "test", "val"]:
@@ -128,7 +119,7 @@ class DatasetLoader(BaseDataset):
                 self.vocab[f"{self.split}_pair"]["set"]
             )
         
-        for key in ["attr", "obj", "all_pair", "train_pair", "eval_pair"]:
+        for key in ["attr", "obj", "all_pair", "train_pair"]:
             sorted_items = sorted(self.vocab[key]["set"])
             self.vocab[key]["str2id"] = {item: idx for idx, item in enumerate(sorted_items)}
             self.vocab[key]["id2str"] = sorted_items
@@ -142,8 +133,8 @@ class DatasetLoader(BaseDataset):
 
 
 class DatasetSampler(BaseDataset):
-    def __init__(self, root, split, ow, from_instance):
-        super().__init__(root, split, ow, from_instance)
+    def __init__(self, root, split, ow):
+        super().__init__(root, split, ow)
     
     def __len__(self):
         return len(self.data_info[self.split])
@@ -165,8 +156,8 @@ class DatasetSampler(BaseDataset):
 
 
 class BaseTrainDataset(DatasetSampler):
-    def __init__(self, root, split, ow, from_instance):
-        super().__init__(root, split, ow, from_instance)
+    def __init__(self, root, split, ow):
+        super().__init__(root, split, ow)
         self.transform = transform_image("train")
     
     def set_vocab_embeddings(self, t_a, t_o, t_c):
@@ -199,10 +190,26 @@ class BaseTrainDataset(DatasetSampler):
 
 
 class BaseEvalDataset(DatasetSampler):
-    def __init__(self, root, split, ow, from_instance):
-        super().__init__(root, split, ow, from_instance)
+    def __init__(self, root, split, ow):
+        super().__init__(root, split, ow)
         self.transform = transform_image("eval")
-    
+                
+        pairs = sorted(self.vocab["all_pair"]["set"])
+        if self.ow:
+            self.close_mask = torch.tensor(
+                [1 for _ in pairs],
+                dtype=torch.bool
+            )
+        else:
+            self.close_mask = torch.tensor(
+                [1 if p in self.vocab["eval_pair"]["set"] else 0 for p in pairs],
+                dtype=torch.bool
+            )
+        self.seen_mask = torch.tensor(
+            [1 if p in self.vocab["train_pair"]["set"] else 0 for p in pairs],
+            dtype=torch.bool
+        )
+
     def set_vocab_embeddings(self, t_a, t_o, t_c):
         """将属性、对象、组合的 word embedding 按照训练集、测试集的方式划分
         其中，训练集的 embedding 仅包含训练集，
@@ -216,21 +223,13 @@ class BaseEvalDataset(DatasetSampler):
             t_c: [K_c, C]
         """
         self.vocab_embed["all"] = [t_a, t_o, t_c]
+
         train_pair = sorted(self.vocab["train_pair"]["set"])
-        eval_pair = sorted(self.vocab["eval_pair"]["set"])
-
-        for pairs, mode in [(train_pair, "train"), (eval_pair, "eval")]:
-            new_t_c = []
-            for pair in pairs:
-                pair_id = self.vocab["all_pair"]["str2id"][pair]
-                new_t_c.append(t_c[pair_id])
-            self.vocab_embed[mode] = [t_a, t_o, torch.stack(new_t_c)]
-
-        eval_pairs = sorted(self.vocab["eval_pair"]["set"])
-        self.seen_mask = torch.tensor(
-            [1 if p in self.vocab["train_pair"]["set"] else 0 for p in eval_pairs],
-            dtype=torch.bool
-        )
+        new_t_c = []
+        for pair in train_pair:
+            pair_id = self.vocab["all_pair"]["str2id"][pair]
+            new_t_c.append(t_c[pair_id])
+        self.vocab_embed["train"] = [t_a, t_o, torch.stack(new_t_c)]
     
     def collate_fn(self, datas):
         obj_label = torch.tensor(
@@ -242,7 +241,7 @@ class BaseEvalDataset(DatasetSampler):
             dtype=torch.long,
         )
         pair_label = torch.tensor(
-            [self.vocab["eval_pair"]["str2id"][(d["attr"], d["obj"])] for d in datas],
+            [self.vocab["all_pair"]["str2id"][(d["attr"], d["obj"])] for d in datas],
             dtype=torch.long,
         )
         return {

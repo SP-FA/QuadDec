@@ -36,7 +36,7 @@ class QuadDec(nn.Module):
         self.pred_epsilon = PredictHead(cfg.dim)
         self.pred_delta = PredictHead(cfg.dim)
 
-    def set_cls_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
+    def set_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
         """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
         t_a, t_o, t_c = vocab_embed
         self.register_buffer("cls_vocab_t_a", t_a, persistent=False)
@@ -110,7 +110,7 @@ class QuadDec4Text(nn.Module):
         self.backbone = CLIP2(cfg.clip_arch)
         self.head = FeatureDisentangleNet(512)
 
-    def set_cls_vocab_embeddings(
+    def set_vocab_embeddings(
         self,
         vocab_t_a: torch.Tensor,
         vocab_t_o: torch.Tensor,

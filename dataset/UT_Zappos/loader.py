@@ -4,10 +4,10 @@ import re
 
 import torch
 
-from dataset.base_dataset import BaseDataset
+from dataset.base_dataset import DatasetLoader
 
 
-class UTZapposDataset(BaseDataset):
+class UTZapposDataset(DatasetLoader):
     def __init__(self, root: str, split: str, ow: bool=False):
         super().__init__(root, split, ow)
 

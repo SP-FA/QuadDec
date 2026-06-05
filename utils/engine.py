@@ -34,14 +34,9 @@ def train_one_epoch(
         # 处理 loss
         for k, v in loss_dict.items():
             if "total_loss" in k: v.backward()
-            optimizer.step()
-        
-        if dist.is_initialized():
-            for p in criterion.parameters():
-                if p.requires_grad:
-                    dist.all_reduce(p.data, op=dist.ReduceOp.SUM)
-                    p.data /= dist.get_world_size()
-        
+        optimizer.step()
+        optimizer.zero_grad()
+
         with torch.no_grad():
             loss_names = sorted(loss_dict.keys())
             all_losses_tensor = torch.stack([loss_dict[k].detach() for k in loss_names])
@@ -197,14 +192,15 @@ def evaluate(
         all_gt["c_label"] = torch.cat(all_gt["c_label"]).to(all_logits.device)
 
         stats = evaluator(all_logits, all_gt)
-
         logger2.info(
             f"--- Evaluation ---\n"
             f"    Eval time: {elapsed:.3f}\n"
             f"    AUC: {stats['AUC']:.4f}\n"
-            f"    HM: {stats['best_hm']:.4f}\n"
-            f"    Seen: {stats['best_seen']:.4f}\n"
-            f"    Unseen: {stats['best_unseen']:.4f}"
+            f"    HM: {stats['HM']:.4f}\n"
+            f"    Seen: {stats['Seen']:.4f}\n"
+            f"    Unseen: {stats['Unseen']:.4f}\n"
+            f"    Attr Acc: {stats['a_acc']:.4f}\n"
+            f"    Obj Acc: {stats['o_acc']:.4f}"
         )
     else:
         stats = None

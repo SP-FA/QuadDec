@@ -351,7 +351,7 @@ class SetCriterion(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-    def set_cls_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
+    def set_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
         """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
         t_a, t_o, t_c = vocab_embed
         self.register_buffer("cls_vocab_t_a", t_a, persistent=False)
@@ -442,7 +442,7 @@ class SetCriterion(nn.Module):
             total_loss_dict = self.loss(res, batch, out)
         else:
             L = res["output"].shape[0]
-            for i in range(len(L) - 1):
+            for i in range(L - 1):
                 out = res["output"][i]
                 loss_dict = self.loss(res, batch, out)
                 for k, v in loss_dict.items():
@@ -461,7 +461,6 @@ class SetCriterion(nn.Module):
                 rho_row=self.cfg.ot_rho_row,
                 rho_col=self.cfg.ot_rho_col,
                 lambda_range=self.cfg.ot_lambda_range,
-                temperature=self.cfg.temperature,
                 sinkhorn_iter=self.cfg.ot_sinkhorn_iter,
             )
             total_loss_dict["loss_ot"] = l_ot
@@ -476,7 +475,7 @@ class SetCriterion(nn.Module):
             if getattr(self, "cls_vocab_t_a", None) is None or self.cls_vocab_t_a.numel() == 0:
                 raise RuntimeError(
                     "use_cls=True requires vocabulary CLIP embeddings: call "
-                    "criterion.set_cls_vocab_embeddings(...) once before the training loop "
+                    "criterion.set_vocab_embeddings(...) once before the training loop "
                     "(see train.py)."
                 )
             feat = res["feat"]
@@ -505,7 +504,7 @@ class SetCriterion4Text(nn.Module):
         super().__init__()
         self.cfg = cfg
 
-    def set_cls_vocab_embeddings(
+    def set_vocab_embeddings(
         self,
         vocab_t_a: torch.Tensor,
         vocab_t_o: torch.Tensor,
