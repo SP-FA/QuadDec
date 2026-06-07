@@ -29,7 +29,7 @@ def train_one_epoch(
         logger1.start_timer(rank, "batch time")
         with autocast(device_type="cuda", enabled=cfg.use_amp):
             res = model(batch)
-            loss_dict = criterion(res, batch)
+            loss_dict = criterion(res, batch, model)
         
         # 处理 loss
         for k, v in loss_dict.items():
@@ -102,7 +102,7 @@ def evaluate(
         logger2.start_timer(rank, "batch time")
         with torch.no_grad():
             res = model(batch)
-            logits = evaluator.final_logits(res)
+            logits = evaluator.final_logits(res, model)
 
             # gather logits + labels from all GPUs
             local_bs = logits.shape[0]

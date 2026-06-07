@@ -75,6 +75,34 @@ class PredictHead(nn.Module):
         return x
 
 
+class FeatureDisentangleNet(nn.Module):
+    def __init__(self, dim):
+        super().__init__()
+        # 共享编码器：输入是三个向量拼接
+        self.encoder = nn.Sequential(
+            nn.Linear(3 * dim, dim),
+            nn.LayerNorm(dim),
+            nn.ReLU(),
+            nn.Linear(dim, dim)
+        )
+        # 四个解耦头
+        self.a_head = nn.Linear(dim, dim)
+        self.o_head = nn.Linear(dim, dim)
+        self.delta_head = nn.Linear(dim, dim)
+        self.eps_head = nn.Linear(dim, dim)
+
+    def forward(self, t_a, t_o, t_c):
+        # 输入拼接
+        x = torch.cat([t_a, t_o, t_c], dim=-1)
+        shared_feat = self.encoder(x)
+        # 解耦四个特征
+        a = self.a_head(shared_feat)
+        o = self.o_head(shared_feat)
+        delta = self.delta_head(shared_feat)
+        epsilon = self.eps_head(shared_feat)
+        return a, o, delta, epsilon
+    
+
 def _get_activation(activation):
     if   activation == "relu": return F.relu
     elif activation == "gelu": return F.gelu

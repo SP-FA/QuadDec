@@ -118,6 +118,7 @@ class CLIP2(nn.Module):
         self, 
         clip_arch="ViT-B/32", 
         context_length=8,
+        layer_indices=None,
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
@@ -126,6 +127,14 @@ class CLIP2(nn.Module):
         self.text_encoder = CustomTextEncoder(self.clip, self.tokenizer, self.dtype)
 
         self.prompt_template = ["a photo of x x", "a photo of x", "a photo of x"]
+
+        # 需要提取特征的 transformer 层索引
+        # 默认 [-1] 即最后一层（向后兼容）
+        # 例如 [4, 8, -1] 表示提取第 4、8 和最后一层的特征
+        if layer_indices is None:
+            layer_indices = [-1]
+        self.layer_indices = layer_indices
+        self.num_layers = len(list(self.clip.visual.transformer.resblocks))
         
         for p in self.parameters():
             p.requires_grad = False
@@ -148,14 +157,35 @@ class CLIP2(nn.Module):
         x = self.clip.visual.ln_pre(x)
 
         x = x.permute(1, 0, 2)  # NLD -> LND
-        x = self.clip.visual.transformer(x)
-        x = x.permute(1, 0, 2)  # LND -> NLD
 
+        # 逐层前向，收集指定层的 patch tokens
+        patch_tokens_list = []
+        for i, block in enumerate(self.clip.visual.transformer.resblocks):
+            x = block(x)
+            if i in self.layer_indices or i - self.num_layers in self.layer_indices:
+                # 取出 patch tokens（去掉 cls_token），恢复为 NLD
+                x_nld = x.permute(1, 0, 2)  # LND -> NLD
+                x_nld = self.clip.visual.ln_post(x_nld)
+                if self.clip.visual.proj is not None:
+                    x_nld = x_nld @ self.clip.visual.proj
+                patch_tokens_list.append(x_nld[:, 1:, :])  # [B, N_patches, dim]
+
+        x = x.permute(1, 0, 2)  # LND -> NLD
         x = self.clip.visual.ln_post(x)
 
         if self.clip.visual.proj is not None:
             x = x @ self.clip.visual.proj
-        return x[:, 0, :], x[:, 1:, :]
+
+        if len(patch_tokens_list) == 0:
+            # 如果给定的 layer_indices 都是负数且绝对值超出 num_layers，回退到最后一层
+            patch_feats = x[:, 1:, :]
+        elif len(patch_tokens_list) == 1:
+            patch_feats = patch_tokens_list[0]
+        else:
+            # 多尺度特征拼接：沿空间维度拼接 [B, num_layers * N_patches, dim]
+            patch_feats = torch.cat(patch_tokens_list, dim=1)
+
+        return x[:, 0, :], patch_feats
 
     def encode_text(self, token_ids, token_tensors=None):
         t, _ = self.text_encoder(token_ids, token_tensors, True)

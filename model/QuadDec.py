@@ -1,27 +1,28 @@
 import torch
 from torch import nn
 import torch.nn.functional as F
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
 from model import CLIP, DETREncoder, DETRDecoder, CLIP2
 from model.FFN import PredictHead
 from dataset.base_dataset import BaseDataset
 
 
-class QuadDec(nn.Module):
+class QuadDec4Img(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.auxiliary = cfg.auxiliary_loss
         # self.backbone = CLIP(cfg.pretrained)
-        self.backbone = CLIP2(cfg.clip_arch)
+        self.backbone = CLIP2(cfg.clip_arch, layer_indices=cfg.get("layer_indices", [-1]))
 
-        self.encoder = DETREncoder(
-            cfg.dim,
-            cfg.dim_ffn,
-            cfg.dropout,
-            cfg.activation,
-            cfg.n_heads,
-            cfg.num_layers,
-        )
+        # self.encoder = DETREncoder(
+        #     cfg.dim,
+        #     cfg.dim_ffn,
+        #     cfg.dropout,
+        #     cfg.activation,
+        #     cfg.n_heads,
+        #     cfg.num_layers,
+        # )
         self.decoder = DETRDecoder(
             cfg.dim,
             cfg.dim_ffn,
@@ -39,19 +40,19 @@ class QuadDec(nn.Module):
     def set_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
         """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
         t_a, t_o, t_c = vocab_embed
-        self.register_buffer("cls_vocab_t_a", t_a, persistent=False)
-        self.register_buffer("cls_vocab_t_o", t_o, persistent=False)
-        self.register_buffer("cls_vocab_t_c", t_c, persistent=False)
+        self.register_buffer("vocab_t_a", t_a, persistent=False)
+        self.register_buffer("vocab_t_o", t_o, persistent=False)
+        self.register_buffer("vocab_t_c", t_c, persistent=False)
     
     def forward(self, batch):
         image = batch["image"].to(next(self.parameters()).device)
         img_cls, img_feat = self.backbone.encode_image(image.type(self.backbone.dtype))
         img_cls = img_cls.unsqueeze(1)
 
-        feat = self.encoder(img_feat)
-        feat_cls = F.normalize(feat, dim=-1, eps=1e-8)
+        # feat = self.encoder(img_feat)
+        # feat_cls = F.normalize(feat, dim=-1, eps=1e-8)
 
-        intermediate = self.decoder(feat)
+        intermediate = self.decoder(img_feat)
         if self.auxiliary:
             output = []
             for i in intermediate:
@@ -69,75 +70,117 @@ class QuadDec(nn.Module):
             delta = self.pred_delta(output[:, 3:, :])
             output = torch.cat([a, o, epsilon, delta], dim=1)  # [B, 4, C]
         return {
-            "feat": feat_cls,
+            # "feat": feat_cls,
             "output": output,
         }
 
 
-class FeatureDisentangleNet(nn.Module):
-    def __init__(self, dim):
-        super().__init__()
-        # 共享编码器：输入是三个向量拼接
-        self.encoder = nn.Sequential(
-            nn.Linear(3 * dim, dim),
-            nn.LayerNorm(dim),
-            nn.ReLU(),
-            nn.Linear(dim, dim)
-        )
-        # 四个解耦头
-        self.a_head = nn.Linear(dim, dim)
-        self.o_head = nn.Linear(dim, dim)
-        self.delta_head = nn.Linear(dim, dim)
-        self.eps_head = nn.Linear(dim, dim)
-
-    def forward(self, t_a, t_o, t_c):
-        # 输入拼接
-        x = torch.cat([t_a, t_o, t_c], dim=-1)
-        shared_feat = self.encoder(x)
-        # 解耦四个特征
-        a = self.a_head(shared_feat)
-        o = self.o_head(shared_feat)
-        delta = self.delta_head(shared_feat)
-        epsilon = self.eps_head(shared_feat)
-        return a, o, delta, epsilon
-    
-
 class QuadDec4Text(nn.Module):
     def __init__(self, cfg):
         super().__init__()
+        self.B = cfg.B
         self.auxiliary = cfg.auxiliary_loss
         # self.backbone = CLIP(cfg.pretrained)
-        self.backbone = CLIP2(cfg.clip_arch)
-        self.head = FeatureDisentangleNet(512)
+        # self.backbone = CLIP2(cfg.clip_arch)
 
-    def set_vocab_embeddings(
-        self,
-        vocab_t_a: torch.Tensor,
-        vocab_t_o: torch.Tensor,
-        vocab_t_c: torch.Tensor,
-    ) -> None:
+        self.decoder = DETRDecoder(
+            cfg.dim,
+            cfg.dim_ffn,
+            cfg.dropout,
+            cfg.activation,
+            cfg.n_heads,
+            cfg.num_layers,
+            cfg.num_query,
+        )
+        self.pred_a = PredictHead(cfg.dim)
+        self.pred_o = PredictHead(cfg.dim)
+        self.pred_epsilon = PredictHead(cfg.dim)
+        self.pred_delta = PredictHead(cfg.dim)
+
+    def set_vocab_embeddings(self, vocab_embed) -> None:
         """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
-        self.register_buffer("cls_vocab_t_a", vocab_t_a, persistent=False)
-        self.register_buffer("cls_vocab_t_o", vocab_t_o, persistent=False)
-        self.register_buffer("cls_vocab_t_c", vocab_t_c, persistent=False)
+        t_a, t_o, t_c = vocab_embed
+        self.register_buffer("vocab_t_a", t_a, persistent=False)
+        self.register_buffer("vocab_t_o", t_o, persistent=False)
+        self.register_buffer("vocab_t_c", t_c, persistent=False)
     
     def forward(self, batch):
-        # image = batch["image"].to(next(self.parameters()).device)
-        # img_cls, img_feat = self.backbone.encode_image(image.type(self.backbone.dtype))
-        # img_cls = img_cls.unsqueeze(1)
-
-        t_a = self.cls_vocab_t_a[batch["attr_label"]]  # [B, C]
-        t_o = self.cls_vocab_t_o[batch["obj_label" ]]
-        t_c = self.cls_vocab_t_c[batch["pair_label"]]
+        t_c = self.vocab_t_c[batch["pair_label"]]  # [B, C]
+        t_c = t_c.unsqueeze(1)  # [B, 1, C]
+        intermediate = self.decoder(t_c)
+        if self.auxiliary:
+            output = []
+            for i in intermediate:
+                a = self.pred_a(i[:, 0, :])
+                o = self.pred_o(i[:, 1, :])
+                epsilon = self.pred_epsilon(i[:, 2, :])
+                delta = self.pred_delta(i[:, 3:, :])
+                output.append(torch.cat([a, o, epsilon, delta], dim=1))
+            output = torch.stack(output)
+        else:
+            output = intermediate[-1, :, :, :]
+            a = self.pred_a(output[:, 0, :])
+            o = self.pred_o(output[:, 1, :])
+            epsilon = self.pred_epsilon(output[:, 2, :])
+            delta = self.pred_delta(output[:, 3:, :])
+            output = torch.cat([a, o, epsilon, delta], dim=1)  # [B, 4, C]
 
         # 解耦文本特征
         # t_a = a + delta
         # t_o = o + delta
         # t_c = a + o + delta + epsilon
-        a, o, delta, epsilon = self.head(t_a, t_o, t_c)
         return {
-            "a": a,
-            "o": o,
-            "delta": delta,
-            "epsilon": epsilon,
+            "output": output,
         }
+    
+    def infer_delta(self, vocab_t_c):
+        """Inference with only delta, for evaluation
+        
+        Args:
+            vocab_t_c: [K_c, C], text embeddings for pairs
+
+        Returns:
+            all_output: [K_c, C], 所有的 delta_t
+        """
+        K_c = vocab_t_c.shape[0]
+        all_pairs = torch.arange(K_c, device=self.vocab_t_c.device)
+        
+        all_output = []
+        with torch.no_grad():
+            for b_start in range(0, K_c, self.B):
+                b_end = min(b_start + self.B, K_c)
+                batch_pairs = all_pairs[b_start:b_end]
+                batch_t_c = vocab_t_c[batch_pairs]  # [B, C]
+                batch_t_c = batch_t_c.unsqueeze(1)  # [B, 1, C]
+                intermediate = self.decoder(batch_t_c)
+                output = intermediate[-1, :, 3, :]
+                delta = self.pred_delta(output)
+                all_output.append(delta.squeeze(1))
+        all_output = torch.cat(all_output, dim=0)  # [K_c, C]
+        return all_output
+
+
+class QuadDec(nn.Module):
+    def __init__(self, cfg):
+        super().__init__()
+        self.text = QuadDec4Text(cfg)
+        self.image = QuadDec4Img(cfg)
+        self.backbone = self.image.backbone
+    
+    def set_vocab_embeddings(self, vocab_embed):
+        self.text.set_vocab_embeddings(vocab_embed)
+        self.image.set_vocab_embeddings(vocab_embed)
+    
+    def forward(self, batch, delta_only=False):
+        if delta_only:
+            return self.text.infer_delta(batch)
+        if self.training:
+            res_t = self.text(batch)
+        else:
+            res_t = {"output": None}
+        res_v = self.image(batch)
+        return {
+            "output_t": res_t["output"],
+            "output_v": res_v["output"],
+        }
+  

@@ -40,20 +40,19 @@ def orthogonality_loss(
 
 def reconstruction_loss(
     out: torch.tensor,
-    v_c: torch.tensor,
+    target: torch.tensor,
 ) -> torch.Tensor:
     """重构损失
 
     Args:
         out: [B, N, C]
-        v_c: [B, C]
+        target: [B, C]
 
     Returns:
         loss: [B]
     """
-    recon = out.sum(dim=1)
-    recon = F.normalize(recon, dim=-1, eps=1e-8)
-    return (recon - v_c).pow(2).sum(dim=-1).mean()
+    out = F.normalize(out, dim=-1, eps=1e-8)
+    return (out - target).pow(2).sum(dim=-1).mean()
 
 
 def _var_within_group_mean_over_dims(z: torch.Tensor) -> torch.Tensor:
@@ -115,6 +114,7 @@ def invariance_loss(
 # ---------------------------------------------------------------------------
 def classification_loss(
     out: torch.Tensor,
+    model: nn.Module,
     t_a, t_o, t_c: torch.Tensor,
     attr_label: torch.Tensor,
     obj_label: torch.Tensor,
@@ -141,11 +141,13 @@ def classification_loss(
     a = out[:, 0, :]
     o = out[:, 1, :]
     epsilon = out[:, 2, :]
-    delta = out[:, 3, :]
+    
+    all_delta = model(t_c, delta_only=True)
+    delta_t = all_delta.mean(dim=0, keepdim=True)
 
-    z_a = a + delta
-    z_o = o + delta
-    z_c = a + o + epsilon + delta
+    z_a = a + delta_t
+    z_o = o + delta_t
+    z_c = a + o + epsilon + delta_t
 
     ce = CrossEntropyLoss()
     l_a = ce(vocab_logits(z_a, t_a, temperature), attr_label)
@@ -154,24 +156,24 @@ def classification_loss(
     return l_a, l_o, l_c
 
 
-def denoising_loss(
-    z_a_dn, z_o_dn, z_c_dn: torch.Tensor,
-    t_a, t_o, t_c: torch.Tensor,
-    attr_label: torch.Tensor,
-    obj_label: torch.Tensor,
-    comp_label: torch.Tensor,
-    temperature: float = 0.07,
-) -> torch.Tensor:
-    """Same as classification_loss on denoised heads (full vocabulary CE)."""
-    dn = torch.cat([z_a_dn, z_o_dn, z_c_dn], dim=1)
-    return classification_loss(
-        dn,
-        t_a, t_o, t_c,
-        attr_label,
-        obj_label,
-        comp_label,
-        temperature=temperature,
-    )
+# def denoising_loss(
+#     z_a_dn, z_o_dn, z_c_dn: torch.Tensor,
+#     t_a, t_o, t_c: torch.Tensor,
+#     attr_label: torch.Tensor,
+#     obj_label: torch.Tensor,
+#     comp_label: torch.Tensor,
+#     temperature: float = 0.07,
+# ) -> torch.Tensor:
+#     """Same as classification_loss on denoised heads (full vocabulary CE)."""
+#     dn = torch.cat([z_a_dn, z_o_dn, z_c_dn], dim=1)
+#     return classification_loss(
+#         dn,
+#         t_a, t_o, t_c,
+#         attr_label,
+#         obj_label,
+#         comp_label,
+#         temperature=temperature,
+#     )
 
 
 # ---------------------------------------------------------------------------
@@ -499,62 +501,95 @@ class SetCriterion(nn.Module):
         return total_loss_dict
 
 
-class SetCriterion4Text(nn.Module):
+def delta_loss(feature_batch, eps=1e-8):
+    """
+    Args:
+        feature_batch: [B, C]，输入 delta_t 或 delta_v
+        eps: 防止 log(0) 溢出
+    Return:
+        loss: 标量损失
+    """
+    B, _ = feature_batch.shape
+    if B == 1:
+        return torch.tensor(0.0, device=feature_batch.device)
+
+    feat = F.normalize(feature_batch, p=2, dim=-1, eps=eps)
+    center = feat.mean(dim=0, keepdim=True)
+    center = F.normalize(center, p=2, dim=-1, eps=eps)
+    cos_sim = (feat * center).sum(-1)
+    loss = (1.0 - cos_sim).mean()
+    return loss
+
+
+class SetCriterion2(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.cfg = cfg
 
-    def set_vocab_embeddings(
-        self,
-        vocab_t_a: torch.Tensor,
-        vocab_t_o: torch.Tensor,
-        vocab_t_c: torch.Tensor,
-    ) -> None:
+    def set_vocab_embeddings(self, vocab_embed) -> None:
         """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
-        self.register_buffer("cls_vocab_t_a", vocab_t_a, persistent=False)
-        self.register_buffer("cls_vocab_t_o", vocab_t_o, persistent=False)
-        self.register_buffer("cls_vocab_t_c", vocab_t_c, persistent=False)
-
-    def orthogonal_loss(self, x, y):
-        x = F.normalize(x, dim=-1)
-        y = F.normalize(y, dim=-1)
-        return (x * y).sum(dim=-1).pow(2).mean()
-
-    def magnitude_loss(self, main_feat, other_feat):
-        main_norm = torch.norm(main_feat, dim=-1)
-        other_norm = torch.norm(other_feat, dim=-1)
-        return F.relu(other_norm - main_norm + 1e-3).mean()
+        t_a, t_o, t_c = vocab_embed
+        self.register_buffer("vocab_t_a", t_a, persistent=False)
+        self.register_buffer("vocab_t_o", t_o, persistent=False)
+        self.register_buffer("vocab_t_c", t_c, persistent=False)
     
-    def forward(self, res, batch):
-        a = res["a"]
-        o = res["o"]
-        delta = res["delta"]
-        epsilon = res["epsilon"]
+    def forward(self, res, batch, model):
+        ####################### reconstruction loss #######################
+        a_t = res["output_t"][:, 0, :]
+        o_t = res["output_t"][:, 1, :]
+        epsilon_t = res["output_t"][:, 2, :]
+        delta_t = res["output_t"][:, 3, :]
+        D = a_t.device
 
-        t_a = self.cls_vocab_t_a[batch["attr_label"]]
-        t_o = self.cls_vocab_t_o[batch["obj_label" ]]
-        t_c = self.cls_vocab_t_c[batch["pair_label"]]
+        t_a = self.vocab_t_a[batch["attr_label"]]
+        t_o = self.vocab_t_o[batch["obj_label" ]]
+        t_c = self.vocab_t_c[batch["pair_label"]]
 
-        t_a_hat = a + delta
-        t_o_hat = o + delta
-        t_c_hat = a + o + delta + epsilon
+        # print(f"a_t shape: {a_t.shape}, o_t shape: {o_t.shape}, epsilon_t shape: {epsilon_t.shape}, delta_t shape: {delta_t.shape}")
+        # print(f"t_a shape: {t_a.shape}, t_o shape: {t_o.shape}, t_c shape: {t_c.shape}")
 
-        # 重构损失
-        loss_recon_a = F.mse_loss(t_a_hat, t_a)
-        loss_recon_o = F.mse_loss(t_o_hat, t_o)
-        loss_recon_c = F.mse_loss(t_c_hat, t_c)
+        loss_recon = reconstruction_loss(a_t + delta_t, t_a) \
+                   + reconstruction_loss(o_t + delta_t, t_o) \
+                   + reconstruction_loss(a_t + o_t + epsilon_t + delta_t, t_c)
+
+        ####################### L2 loss  #######################
+        a_v = res["output_v"][:, 0, :]
+        o_v = res["output_v"][:, 1, :]
+        epsilon_v = res["output_v"][:, 2, :]
+        delta_v = res["output_v"][:, 3, :]
+
+        loss_l2 = F.mse_loss(a_v, a_t) \
+                + F.mse_loss(o_v, o_t) \
+                + F.mse_loss(epsilon_v, epsilon_t)
         
-        # 正交损失
-        loss_orth = (self.orthogonal_loss(a, o) + self.orthogonal_loss(a, delta) + self.orthogonal_loss(a, epsilon) +
-                    self.orthogonal_loss(o, delta) + self.orthogonal_loss(o, epsilon) + self.orthogonal_loss(delta, epsilon))
+        ####################### cls loss #######################
+        attr_label = batch["attr_label"]
+        obj_label = batch["obj_label"]
+        pair_label = batch["pair_label"]
         
-        # delta主导损失
-        # loss_dominant = self.magnitude_loss(delta, a) + self.magnitude_loss(delta, o) + self.magnitude_loss(delta, epsilon)
+        l_a, l_o, l_c = classification_loss(
+            res["output_v"],
+            model,
+            self.vocab_t_a,
+            self.vocab_t_o,
+            self.vocab_t_c,
+            batch["attr_label"].to(D),
+            batch["obj_label"].to(D),
+            batch["pair_label"].to(D),
+            temperature=self.cfg.temperature,
+        )
+
+        ####################### delta loss #######################
+        loss_delta_t = delta_loss(delta_t)  
+        loss_delta_v = delta_loss(delta_v)     
 
         return {
-            "loss_recon_a": loss_recon_a,
-            "loss_recon_o": loss_recon_o,
-            "loss_recon_c": loss_recon_c,
-            "loss_orth": loss_orth,
-            "total_loss": loss_recon_a + loss_recon_o + loss_recon_c + loss_orth,
+            "loss_recon": loss_recon,
+            "loss_l2": loss_l2,
+            "loss_attr": l_a,
+            "loss_obj": l_o,
+            "loss_comp": l_c,
+            "loss_delta_t": loss_delta_t,
+            "loss_delta_v": loss_delta_v,
+            "total_loss": loss_recon + loss_l2 + (l_a + l_o + l_c) + (loss_delta_t + loss_delta_v),
         }

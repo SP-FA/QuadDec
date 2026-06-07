@@ -25,27 +25,28 @@ class SetEvaluator(nn.Module):
     def set_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
         """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
         t_a, t_o, t_c = vocab_embed
-        self.register_buffer("cls_vocab_t_a", t_a, persistent=False)
-        self.register_buffer("cls_vocab_t_o", t_o, persistent=False)
-        self.register_buffer("cls_vocab_t_c", t_c, persistent=False)
+        self.register_buffer("vocab_t_a", t_a, persistent=False)
+        self.register_buffer("vocab_t_o", t_o, persistent=False)
+        self.register_buffer("vocab_t_c", t_c, persistent=False)
 
-    def final_logits(self, res):
-        if self.cfg.auxiliary_loss:
-            output = res["output"][-1]
-        else:
-            output = res["output"]
-        a = output[:, 0, :]
-        o = output[:, 1, :]
-        epsilon = output[:, 2, :]
-        delta = output[:, 3, :]
+    def final_logits(self, res, model):
+        if self.cfg.auxiliary_loss: output_v = res["output_v"][-1]
+        else:                       output_v = res["output_v"]
 
-        z_a = a + delta
-        z_o = o + delta
-        z_c = a + o + epsilon + delta
-    
-        logits_a = vocab_logits(z_a, self.cls_vocab_t_a, self.temperature)  # [B, K_a]
-        logits_o = vocab_logits(z_o, self.cls_vocab_t_o, self.temperature)  # [B, K_o]
-        logits_c = vocab_logits(z_c, self.cls_vocab_t_c, self.temperature)  # [B, K_c]
+        a = output_v[:, 0, :]
+        o = output_v[:, 1, :]
+        epsilon = output_v[:, 2, :]
+
+        all_delta = model(self.vocab_t_c, delta_only=True)
+        delta_t = all_delta.mean(dim=0, keepdim=True)  # [1, C]
+
+        z_a = a + delta_t
+        z_o = o + delta_t
+        z_c = a + o + epsilon + delta_t
+
+        logits_a = vocab_logits(z_a, self.vocab_t_a, self.temperature)  # [B, K_a]
+        logits_o = vocab_logits(z_o, self.vocab_t_o, self.temperature)  # [B, K_o]
+        logits_c = vocab_logits(z_c, self.vocab_t_c, self.temperature)  # [B, K_c]
 
         pred_a = F.softmax(logits_a, dim=-1)
         pred_o = F.softmax(logits_o, dim=-1)
