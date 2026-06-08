@@ -62,9 +62,38 @@ class DETRDecoderBlock(nn.Module):
         x = self.self_attn(query, query, query, mask, normalized=True)[0]
         query = self.add_norm1(query, x)
 
-        x = self.cross_attn(query, feat, feat)[0]
-        query = self.add_norm2(query, x)
+        # 分离 query
+        q_a = query[:, 0:1, :]
+        q_o = query[:, 1:2, :]
+        q_e = query[:, 2:3, :]
+        q_d = query[:, 3: , :]
+
+        # o 和 a 的普通 cross-attention，同时获取注意力图
+        x_a, attn_a = self.cross_attn(q_a, feat, feat)
+        x_o, attn_o = self.cross_attn(q_o, feat, feat)
+
+        overlap = attn_a * attn_o
+        interest_weight = F.softmax(overlap, dim=-1)   # [B, h, 1, M]
+        # 对 head 维度平均，用于选 TopK
+        avg_interest = interest_weight.mean(dim=1)     # [B, 1, M]
+
+        # 取 TopK，得到 mask_e [B, 1, M]，其中 1 表示允许注意的 token
+        K = 16  # 超参数，按需调整
+        mask_e = topk_mask_from_weight(avg_interest, k=K)   # [B, 1, M]
+
+        # 互补：直接用 1 - interest_weight 再平均
+        comp_weight = 1.0 - interest_weight
+        avg_comp = comp_weight.mean(dim=1)
+
+        N_d = q_d.shape[1]
+        avg_comp_rep = avg_comp.repeat(1, N_d, 1)
+        mask_d = topk_mask_from_weight(avg_comp.repeat(1, q_d.shape[1], 1), k=K)  # [B, N_d, M]
         
+        x_e = self.cross_attn(q_e, feat, feat, mask=mask_e)
+        x_d = self.cross_attn(q_d, feat, feat, mask=mask_d)
+        
+        x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]
+        query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query
 
@@ -108,3 +137,14 @@ class DETRDecoder(nn.Module):
         intermediate = torch.stack(intermediate)
         return intermediate
 
+
+def topk_mask_from_weight(weight, k):
+    """
+    weight: [B, h, Nq, M]  (未归一化的权重或概率)
+    返回: mask [B, Nq, M]  (已处理 head 维度，取 mean 或 max 后选 topk)
+    """
+    # 获取 topk 索引
+    _, topk_idx = torch.topk(weight, k, dim=-1)   # [B, Nq, K]
+    mask = torch.zeros_like(weight)               # [B, Nq, M]
+    mask.scatter_(-1, topk_idx, 1.0)
+    return mask
