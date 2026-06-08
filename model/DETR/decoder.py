@@ -35,16 +35,29 @@ class DETRDecoderBlock(nn.Module):
         B, N, C = query.shape
 
         mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
+        # # a
+        # mask[:, 0 , 0 ] = True
+        # mask[:, 0 , 3:] = True
+        # # o
+        # mask[:, 1 , 1 ] = True
+        # mask[:, 1 , 3:] = True
+        # # epsilon
+        # mask[:, 2 , : ] = True
+        # # delta
+        # mask[:, 3:, 3:] = True
+
         # a
-        mask[:, 0 , 0 ] = True
-        mask[:, 0 , 3:] = True
+        mask[:, 0 , 0] = True
+        mask[:, 0 , 1] = True
         # o
-        mask[:, 1 , 1 ] = True
-        mask[:, 1 , 3:] = True
+        mask[:, 1 , 0] = True
+        mask[:, 1 , 1] = True
         # epsilon
-        mask[:, 2 , : ] = True
+        mask[:, 2 , 0] = True
+        mask[:, 2 , 1] = True
+        mask[:, 2 , 2] = True
         # delta
-        mask[:, 3:, 3:] = True
+        mask[:, 3:, :] = True
 
         x = self.self_attn(query, query, query, mask, normalized=True)[0]
         query = self.add_norm1(query, x)
