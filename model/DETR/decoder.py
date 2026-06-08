@@ -62,9 +62,28 @@ class DETRDecoderBlock(nn.Module):
         x = self.self_attn(query, query, query, mask, normalized=True)[0]
         query = self.add_norm1(query, x)
 
-        x = self.cross_attn(query, feat, feat)[0]
-        query = self.add_norm2(query, x)
+        # 分离 query
+        q_a = query[:, 0:1, :]
+        q_o = query[:, 1:2, :]
+        q_e = query[:, 2:3, :]
+        q_d = query[:, 3: , :]
+
+        # o 和 a 的普通 cross-attention，同时获取注意力图
+        x_a, attn_a = self.cross_attn(q_a, feat, feat)
+        x_o, attn_o = self.cross_attn(q_o, feat, feat)
+
+        overlap = attn_a * attn_o  # 逐元素乘
+        bias = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
         
+        # ε 使用受限注意力 (post-mul)
+        x_e = self.cross_attn(q_e, feat, feat, bias=bias)
+
+
+        bias_delta = 1.0 - bias
+        x_d = self.cross_attn(q_d, feat, feat, bias=bias_delta)
+
+        x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)
+        query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query
 
