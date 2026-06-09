@@ -79,6 +79,7 @@ class DETRDecoderBlock(nn.Module):
 
         # 取 TopK，得到 mask_e [B, 1, M]，其中 1 表示允许注意的 token
         K = 16  # 超参数，按需调整
+        K = min(K, feat.shape[1])
         mask_e = topk_mask_from_weight(avg_interest, k=K)   # [B, 1, M]
 
         # 互补：直接用 1 - interest_weight 再平均
@@ -89,8 +90,8 @@ class DETRDecoderBlock(nn.Module):
         avg_comp_rep = avg_comp.repeat(1, N_d, 1)
         mask_d = topk_mask_from_weight(avg_comp.repeat(1, q_d.shape[1], 1), k=K)  # [B, N_d, M]
         
-        x_e = self.cross_attn(q_e, feat, feat, mask=mask_e)
-        x_d = self.cross_attn(q_d, feat, feat, mask=mask_d)
+        x_e = self.cross_attn(q_e, feat, feat, mask=mask_e)[0]
+        x_d = self.cross_attn(q_d, feat, feat, mask=mask_d)[0]
         
         x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]
         query = self.add_norm2(query, x_cross)
