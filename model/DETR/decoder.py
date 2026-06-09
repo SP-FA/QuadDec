@@ -84,14 +84,14 @@ class DETRDecoderBlock(nn.Module):
         # TODO: 改成可学习的
         temp = 0.5
         bias = torch.log(overlap_attn.clamp(min=1e-6)) * temp  # [B, h, 1, M]
-        x_e = self.cross_attn(q_e, feat, bias)
+        x_e = self.cross_attn(q_e, feat, feat, bias=bias)[0]
 
         # 2.4 δ 关注被 o,a 忽略的区域
         # 互补注意力图 = 1 - max(attn_a, attn_o)  (取 max 表示凡是被任一个关注的都算“已被覆盖”)
         ignore_attn = 1.0 - torch.max(attn_a, attn_o)  # [B, num_heads, 1, M]
         ignore_attn = ignore_attn / (ignore_attn.sum(dim=-1, keepdim=True) + 1e-8)
         bias_delta = torch.log(ignore_attn.clamp(min=1e-6)) * temp
-        x_d = self.cross_attn(q_d, feat, bias_delta)
+        x_d = self.cross_attn(q_d, feat, feat, bias=bias_delta)[0]
 
         # ---- 3. 合并输出 ----
         x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]

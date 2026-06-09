@@ -67,7 +67,7 @@ class MultiHeadAttention(nn.Module):
             attn: 注意力权重 [B, n_heads, N, N]
         """
         B = q.shape[0]
-        q = self.Q(q).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)  # [B, n_heads, d_heads, N]
+        q = self.Q(q).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)  # [B, n_heads, N, d_heads]
         k = self.K(k).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)
         v = self.V(v).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)
         
