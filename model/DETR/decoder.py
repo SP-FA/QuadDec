@@ -76,11 +76,11 @@ class DETRDecoderBlock(nn.Module):
         bias = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
         
         # ε 使用受限注意力 (post-mul)
-        x_e = self.cross_attn(q_e, feat, feat, bias=bias)
+        x_e = self.cross_attn(q_e, feat, feat, bias=bias)[0]
 
 
         bias_delta = 1.0 - bias
-        x_d = self.cross_attn(q_d, feat, feat, bias=bias_delta)
+        x_d = self.cross_attn(q_d, feat, feat, bias=bias_delta)[0]
 
         x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)
         query = self.add_norm2(query, x_cross)
