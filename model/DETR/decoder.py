@@ -43,8 +43,6 @@ class DETRDecoderBlock(nn.Module):
         query = F.normalize(query, dim=-1)
         B, N, C = query.shape
 
-        mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
-
         a_start = 0
         a_end = self.a_q
         o_start = a_end
@@ -53,6 +51,8 @@ class DETRDecoderBlock(nn.Module):
         e_end = e_start + self.e_q
         d_start = e_end
         d_end = d_start + self.d_q
+
+        mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
 
         # a 组：可以看所有 a 和所有 o
         mask[:, a_start:a_end, a_start:a_end] = True
@@ -79,8 +79,13 @@ class DETRDecoderBlock(nn.Module):
         q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
 
         # 2.1 o 和 a：无限制地与全部 token 交互
-        x_a, attn_a = self.cross_attn(q_a, feat, feat)
-        x_o, attn_o = self.cross_attn(q_o, feat, feat)
+        q_ao = torch.cat([q_a, q_o], dim=1)
+        q_ed = torch.cat([q_e, q_d], dim=1)
+        # x_a, attn_a = self.cross_attn(q_a, feat, feat)
+        # x_o, attn_o = self.cross_attn(q_o, feat, feat)
+        x_ao, attn_ao = self.cross_attn(q_ao, feat, feat)
+        attn_a = attn_ao[:, :, a_start:a_end, :]
+        attn_o = attn_ao[:, :, o_start:o_end, :]
 
         # 2.2 构造重叠注意力图：用于限制 ε
         # 这里用逐 head 的最小值，表示“o 和 a 共同关注”的区域
@@ -104,11 +109,17 @@ class DETRDecoderBlock(nn.Module):
         ignore_attn = ignore_attn / (ignore_attn.sum(dim=-1, keepdim=True) + 1e-8)
         bias_d = torch.log(ignore_attn.clamp(min=1e-6)) * temp
 
-        x_e = self.cross_attn(q_e, feat, feat, bias=bias_e)[0]
-        x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
+        bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)   # [B, h, e_q, M]
+        bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)   # [B, h, d_q, M]
+        bias_ed = torch.cat([bias_e_full, bias_d_full], dim=2)
+
+        # x_e = self.cross_attn(q_e, feat, feat, bias=bias_e)[0]
+        # x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
+        x_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)[0]
 
         # ---- 3. 合并输出 ----
-        x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]
+        # x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]
+        x_cross = torch.cat([x_ao, x_ed], dim=1)
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query
