@@ -90,7 +90,7 @@ class QuadDec4Text(nn.Module):
             cfg.activation,
             cfg.n_heads,
             cfg.num_layers,
-            cfg.num_query,
+            cfg.a_query + cfg.o_query + cfg.epsilon_query + cfg.delta_query,
         )
         self.pred_a = PredictHead(cfg.dim)
         self.pred_o = PredictHead(cfg.dim)

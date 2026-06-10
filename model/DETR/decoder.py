@@ -15,8 +15,17 @@ class DETRDecoderBlock(nn.Module):
         dropout=0.1,
         activation="relu",
         n_heads=8,
+        a_query=10,
+        o_query=10,
+        epsilon_query=10,
+        delta_query=10,
     ):
         super().__init__()
+        self.a_q = a_query
+        self.o_q = o_query
+        self.e_q = epsilon_query
+        self.d_q = delta_query
+
         self.cross_attn = MultiHeadAttention(dim, n_heads, dropout)
         self.add_norm1 = AddNorm(dim, dropout)
 
@@ -35,37 +44,39 @@ class DETRDecoderBlock(nn.Module):
         B, N, C = query.shape
 
         mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
-        # # a
-        # mask[:, 0 , 0 ] = True
-        # mask[:, 0 , 3:] = True
-        # # o
-        # mask[:, 1 , 1 ] = True
-        # mask[:, 1 , 3:] = True
-        # # epsilon
-        # mask[:, 2 , : ] = True
-        # # delta
-        # mask[:, 3:, 3:] = True
 
-        # a
-        mask[:, 0 , 0] = True
-        mask[:, 0 , 1] = True
-        # o
-        mask[:, 1 , 0] = True
-        mask[:, 1 , 1] = True
-        # epsilon
-        mask[:, 2 , 0] = True
-        mask[:, 2 , 1] = True
-        mask[:, 2 , 2] = True
-        # delta
-        mask[:, 3:, :] = True
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
+
+        # a 组：可以看所有 a 和所有 o
+        mask[:, a_start:a_end, a_start:a_end] = True
+        mask[:, a_start:a_end, o_start:o_end] = True
+
+        # o 组：可以看所有 a 和所有 o
+        mask[:, o_start:o_end, a_start:a_end] = True
+        mask[:, o_start:o_end, o_start:o_end] = True
+
+        # epsilon 组：可以看所有 a、所有 o 以及所有 epsilon
+        mask[:, e_start:e_end, a_start:a_end] = True
+        mask[:, e_start:e_end, o_start:o_end] = True
+        mask[:, e_start:e_end, e_start:e_end] = True
+
+        # delta 组：可以看所有 token
+        mask[:, d_start:, :] = True
 
         x = self.self_attn(query, query, query, mask, normalized=True)[0]
         query = self.add_norm1(query, x)
 
-        q_a = query[:, 0:1, :]   # [B, 1, C]
-        q_o = query[:, 1:2, :]   # [B, 1, C]
-        q_e = query[:, 2:3, :]   # [B, 1, C]
-        q_d = query[:, 3: , :]   # [B, 10, C]
+        q_a = query[:, a_start:a_end, :]   # [B, a_q, C]
+        q_o = query[:, o_start:o_end, :]   # [B, o_q, C]
+        q_e = query[:, e_start:e_end, :]   # [B, e_q, C]
+        q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
 
         # 2.1 o 和 a：无限制地与全部 token 交互
         x_a, attn_a = self.cross_attn(q_a, feat, feat)
@@ -73,7 +84,9 @@ class DETRDecoderBlock(nn.Module):
 
         # 2.2 构造重叠注意力图：用于限制 ε
         # 这里用逐 head 的最小值，表示“o 和 a 共同关注”的区域
-        overlap_attn = torch.min(attn_a, attn_o)  # [B, num_heads, 1, M]
+        a_attn_pool = attn_a.mean(dim=2, keepdim=True)
+        o_attn_pool = attn_o.mean(dim=2, keepdim=True)
+        overlap_attn = torch.min(a_attn_pool, o_attn_pool)  # [B, num_heads, 1, M]
         # 重新归一化，使其成为概率分布
         overlap_attn = overlap_attn / (overlap_attn.sum(dim=-1, keepdim=True) + 1e-8)
 
@@ -83,15 +96,16 @@ class DETRDecoderBlock(nn.Module):
         # 计算偏置 bias，温度可调
         # TODO: 改成可学习的
         temp = 0.5
-        bias = torch.log(overlap_attn.clamp(min=1e-6)) * temp  # [B, h, 1, M]
-        x_e = self.cross_attn(q_e, feat, feat, bias=bias)[0]
+        bias_e = torch.log(overlap_attn.clamp(min=1e-6)) * temp  # [B, h, 1, M]
 
         # 2.4 δ 关注被 o,a 忽略的区域
         # 互补注意力图 = 1 - max(attn_a, attn_o)  (取 max 表示凡是被任一个关注的都算“已被覆盖”)
         ignore_attn = 1.0 - torch.max(attn_a, attn_o)  # [B, num_heads, 1, M]
         ignore_attn = ignore_attn / (ignore_attn.sum(dim=-1, keepdim=True) + 1e-8)
-        bias_delta = torch.log(ignore_attn.clamp(min=1e-6)) * temp
-        x_d = self.cross_attn(q_d, feat, feat, bias=bias_delta)[0]
+        bias_d = torch.log(ignore_attn.clamp(min=1e-6)) * temp
+
+        x_e = self.cross_attn(q_e, feat, feat, bias=bias_e)[0]
+        x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
 
         # ---- 3. 合并输出 ----
         x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]
@@ -109,9 +123,13 @@ class DETRDecoder(nn.Module):
         activation="relu",
         n_heads=8, 
         num_layers=6,
-        num_query=13,
+        a_query=10,
+        o_query=10,
+        epsilon_query=10,
+        delta_query=10,
     ):
         super().__init__()
+        num_query = a_query + o_query + epsilon_query + delta_query
         self.query = nn.Embedding(num_query, dim)
 
         decoder_layer = DETRDecoderBlock(
@@ -120,6 +138,10 @@ class DETRDecoder(nn.Module):
             dropout,
             activation,
             n_heads,
+            a_query,
+            o_query,
+            epsilon_query,
+            delta_query,
         )
         self.layers = clone_layers(decoder_layer, num_layers)
 
