@@ -11,6 +11,10 @@ from dataset.base_dataset import BaseDataset
 class QuadDec4Img(nn.Module):
     def __init__(self, cfg):
         super().__init__()
+        self.a_q = cfg.a_query
+        self.o_q = cfg.o_query
+        self.e_q = cfg.epsilon_query
+        self.d_q = cfg.delta_query
         self.auxiliary = cfg.auxiliary_loss
         # self.backbone = CLIP(cfg.pretrained)
         self.backbone = CLIP2(cfg.clip_arch, layer_indices=cfg.get("layer_indices", [-1]))
@@ -30,7 +34,8 @@ class QuadDec4Img(nn.Module):
             cfg.activation,
             cfg.n_heads,
             cfg.num_layers,
-            cfg.num_query,
+            self.a_q, self.o_q,
+            self.e_q, self.d_q,
         )
         self.pred_a = PredictHead(cfg.dim)
         self.pred_o = PredictHead(cfg.dim)
@@ -52,22 +57,32 @@ class QuadDec4Img(nn.Module):
         # feat = self.encoder(img_feat)
         # feat_cls = F.normalize(feat, dim=-1, eps=1e-8)
 
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
+
         intermediate = self.decoder(img_feat)
         if self.auxiliary:
             output = []
             for i in intermediate:
-                a = self.pred_a(i[:, 0, :])
-                o = self.pred_o(i[:, 1, :])
-                epsilon = self.pred_epsilon(i[:, 2, :])
-                delta = self.pred_delta(i[:, 3:, :])
+                a = self.pred_a(i[:, a_start:a_end, :])
+                o = self.pred_o(i[:, o_start:o_end, :])
+                epsilon = self.pred_epsilon(i[:, e_start:e_end, :])
+                delta = self.pred_delta(i[:, d_start:, :])
                 output.append(torch.cat([a, o, epsilon, delta], dim=1))
             output = torch.stack(output)
         else:
             output = intermediate[-1, :, :, :]
-            a = self.pred_a(output[:, 0, :])
-            o = self.pred_o(output[:, 1, :])
-            epsilon = self.pred_epsilon(output[:, 2, :])
-            delta = self.pred_delta(output[:, 3:, :])
+            
+            a = self.pred_a(output[:, a_start:a_end, :])
+            o = self.pred_o(output[:, o_start:o_end, :])
+            epsilon = self.pred_epsilon(output[:, e_start:e_end, :])
+            delta = self.pred_delta(output[:, d_start:, :])
             output = torch.cat([a, o, epsilon, delta], dim=1)  # [B, 4, C]
         return {
             # "feat": feat_cls,
@@ -79,6 +94,10 @@ class QuadDec4Text(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.B = cfg.B
+        self.a_q = cfg.a_query
+        self.o_q = cfg.o_query
+        self.e_q = cfg.epsilon_query
+        self.d_q = cfg.delta_query
         self.auxiliary = cfg.auxiliary_loss
         # self.backbone = CLIP(cfg.pretrained)
         # self.backbone = CLIP2(cfg.clip_arch)
@@ -90,7 +109,8 @@ class QuadDec4Text(nn.Module):
             cfg.activation,
             cfg.n_heads,
             cfg.num_layers,
-            cfg.a_query + cfg.o_query + cfg.epsilon_query + cfg.delta_query,
+            self.a_q, self.o_q,
+            self.e_q, self.d_q,
         )
         self.pred_a = PredictHead(cfg.dim)
         self.pred_o = PredictHead(cfg.dim)
@@ -107,22 +127,32 @@ class QuadDec4Text(nn.Module):
     def forward(self, batch):
         t_c = self.vocab_t_c[batch["pair_label"]]  # [B, C]
         t_c = t_c.unsqueeze(1)  # [B, 1, C]
+
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
+
         intermediate = self.decoder(t_c)
         if self.auxiliary:
             output = []
             for i in intermediate:
-                a = self.pred_a(i[:, 0, :])
-                o = self.pred_o(i[:, 1, :])
-                epsilon = self.pred_epsilon(i[:, 2, :])
-                delta = self.pred_delta(i[:, 3:, :])
+                a = self.pred_a(i[:, a_start:a_end, :])
+                o = self.pred_o(i[:, o_start:o_end, :])
+                epsilon = self.pred_epsilon(i[:, e_start:e_end, :])
+                delta = self.pred_delta(i[:, d_start:, :])
                 output.append(torch.cat([a, o, epsilon, delta], dim=1))
             output = torch.stack(output)
         else:
             output = intermediate[-1, :, :, :]
-            a = self.pred_a(output[:, 0, :])
-            o = self.pred_o(output[:, 1, :])
-            epsilon = self.pred_epsilon(output[:, 2, :])
-            delta = self.pred_delta(output[:, 3:, :])
+            a = self.pred_a(output[:, a_start:a_end, :])
+            o = self.pred_o(output[:, o_start:o_end, :])
+            epsilon = self.pred_epsilon(output[:, e_start:e_end, :])
+            delta = self.pred_delta(output[:, d_start:, :])
             output = torch.cat([a, o, epsilon, delta], dim=1)  # [B, 4, C]
 
         # 解耦文本特征
@@ -144,6 +174,15 @@ class QuadDec4Text(nn.Module):
         """
         K_c = vocab_t_c.shape[0]
         all_pairs = torch.arange(K_c, device=self.vocab_t_c.device)
+
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
         
         all_output = []
         with torch.no_grad():
@@ -153,7 +192,7 @@ class QuadDec4Text(nn.Module):
                 batch_t_c = vocab_t_c[batch_pairs]  # [B, C]
                 batch_t_c = batch_t_c.unsqueeze(1)  # [B, 1, C]
                 intermediate = self.decoder(batch_t_c)
-                output = intermediate[-1, :, 3, :]
+                output = intermediate[-1, :, d_start:, :]
                 delta = self.pred_delta(output)
                 all_output.append(delta.squeeze(1))
         all_output = torch.cat(all_output, dim=0)  # [K_c, C]
