@@ -4,7 +4,7 @@ import torch.nn.functional as F
 import math
 
 
-class Attention(nn.Module):
+class Attention_PreSoftmax(nn.Module):
     def __init__(self, dropout=0.1):
         super().__init__()
         self.dropout = nn.Dropout(dropout)

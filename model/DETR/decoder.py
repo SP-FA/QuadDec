@@ -7,7 +7,7 @@ from model.FFN import FeedForwardNetwork, AddNorm
 from model.attention import MultiHeadAttention
 
 
-class DETRDecoderBlock(nn.Module):
+class DETRDecoderBlock_PreSoftmax(nn.Module):
     def __init__(
         self,
         dim=512,
@@ -15,8 +15,17 @@ class DETRDecoderBlock(nn.Module):
         dropout=0.1,
         activation="relu",
         n_heads=8,
+        a_query=10,
+        o_query=10,
+        epsilon_query=10,
+        delta_query=10,
     ):
         super().__init__()
+        self.a_q = a_query
+        self.o_q = o_query
+        self.e_q = epsilon_query
+        self.d_q = delta_query
+
         self.cross_attn = MultiHeadAttention(dim, n_heads, dropout)
         self.add_norm1 = AddNorm(dim, dropout)
 
@@ -34,55 +43,65 @@ class DETRDecoderBlock(nn.Module):
         query = F.normalize(query, dim=-1)
         B, N, C = query.shape
 
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
+
         mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
-        # # a
-        # mask[:, 0 , 0 ] = True
-        # mask[:, 0 , 3:] = True
-        # # o
-        # mask[:, 1 , 1 ] = True
-        # mask[:, 1 , 3:] = True
-        # # epsilon
-        # mask[:, 2 , : ] = True
-        # # delta
-        # mask[:, 3:, 3:] = True
 
         # a
-        mask[:, 0 , 0] = True
-        mask[:, 0 , 1] = True
+        mask[:, a_start:a_end, a_start:a_end] = True
+        mask[:, a_start:a_end, o_start:o_end] = True
         # o
-        mask[:, 1 , 0] = True
-        mask[:, 1 , 1] = True
+        mask[:, o_start:o_end, a_start:a_end] = True
+        mask[:, o_start:o_end, o_start:o_end] = True
         # epsilon
-        mask[:, 2 , 0] = True
-        mask[:, 2 , 1] = True
-        mask[:, 2 , 2] = True
+        mask[:, e_start:e_end, a_start:a_end] = True
+        mask[:, e_start:e_end, o_start:o_end] = True
+        mask[:, e_start:e_end, e_start:e_end] = True
         # delta
-        mask[:, 3:, :] = True
+        mask[:, d_start:, :] = True
 
         x = self.self_attn(query, query, query, mask, normalized=True)[0]
         query = self.add_norm1(query, x)
 
         # 分离 query
-        q_a = query[:, 0:1, :]
-        q_o = query[:, 1:2, :]
-        q_e = query[:, 2:3, :]
-        q_d = query[:, 3: , :]
+        q_a = query[:, a_start:a_end, :]
+        q_o = query[:, o_start:o_end, :]
+        q_e = query[:, e_start:e_end, :]
+        q_d = query[:, d_start:d_end, :]
+
+        q_ao = torch.cat([q_a, q_o], dim=1)
+        q_ed = torch.cat([q_e, q_d], dim=1)
 
         # o 和 a 的普通 cross-attention，同时获取注意力图
-        x_a, attn_a = self.cross_attn(q_a, feat, feat)
-        x_o, attn_o = self.cross_attn(q_o, feat, feat)
+        # x_a, attn_a = self.cross_attn(q_a, feat, feat)
+        # x_o, attn_o = self.cross_attn(q_o, feat, feat)
+        x_ao, attn_ao = self.cross_attn(q_ao, feat, feat)
+        attn_a = attn_ao[:, :, a_start:a_end, :]
+        attn_o = attn_ao[:, :, o_start:o_end, :]
 
         overlap = attn_a * attn_o  # 逐元素乘
-        bias = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
+        bias_e = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
         
         # ε 使用受限注意力 (post-mul)
-        x_e = self.cross_attn(q_e, feat, feat, bias=bias)[0]
+        # x_e = self.cross_attn(q_e, feat, feat, bias=bias_e)[0]
 
 
-        bias_delta = 1.0 - bias
-        x_d = self.cross_attn(q_d, feat, feat, bias=bias_delta)[0]
+        bias_d = 1.0 - bias_e
+        # x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
+        bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)
+        bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)
+        bias_ed = torch.cat([bias_e_full, bias_d_full], dim=2)
+        x_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)[0]
 
-        x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)
+        # x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)
+        x_cross = torch.cat([x_ao, x_ed], dim=1)
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query
