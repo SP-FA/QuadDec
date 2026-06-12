@@ -4,7 +4,7 @@ import torch.nn.functional as F
 import math
 
 
-class Attention_PreSoftmax(nn.Module):
+class Attention(nn.Module):
     def __init__(self, dropout=0.1):
         super().__init__()
         self.dropout = nn.Dropout(dropout)
@@ -28,7 +28,7 @@ class Attention_PreSoftmax(nn.Module):
             scores = scores.masked_fill(mask == 0, -1e9)
         
         if bias is not None:
-            scores = scores * bias
+            scores = scores + bias
 
         attn = self.dropout(F.softmax(scores, dim=-1))
         output = torch.matmul(attn, v)
@@ -59,12 +59,15 @@ class MultiHeadAttention(nn.Module):
             k: [B, N, C]
             v: [B, N, C]
             mask: [B, N, N]
+            normalized: 是否使用归一化的点积注意力
+            bias: [B, n_heads, N, M] 或可广播形状，加到 softmax 前
+
         Returns:
             output: 注意力输出 [B, N, C]
             attn: 注意力权重 [B, n_heads, N, N]
         """
         B = q.shape[0]
-        q = self.Q(q).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)  # [B, n_heads, d_heads, N]
+        q = self.Q(q).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)  # [B, n_heads, N, d_heads]
         k = self.K(k).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)
         v = self.V(v).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)
         
@@ -76,3 +79,35 @@ class MultiHeadAttention(nn.Module):
         output = self.linear(output)
         output = self.dropout(output)
         return output, attn
+
+
+class Attention_PreSoftmax(nn.Module):
+    def __init__(self, dropout=0.1):
+        super().__init__()
+        self.dropout = nn.Dropout(dropout)
+        
+    def forward(self, q, k, v, mask=None, normalized=False, bias=None):
+        """
+        Args:
+            q: [B, n_heads, N, C]
+            k: [B, n_heads, N, C]
+            v: [B, n_heads, N, C]
+            mask: [B, 1, N, N] or [B, N, N]
+        Returns:
+            output: 注意力输出 [B, n_heads, N, C]
+            attn: 注意力权重 [B, n_heads, N, N]
+        """
+        _, _, C, _ = q.shape
+        if normalized: scores = torch.matmul(q, k.transpose(-2, -1))
+        else:          scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(C)
+        
+        if mask is not None:
+            scores = scores.masked_fill(mask == 0, -1e9)
+        
+        if bias is not None:
+            scores = scores * bias
+
+        attn = self.dropout(F.softmax(scores, dim=-1))
+        output = torch.matmul(attn, v)
+        return output, attn
+    

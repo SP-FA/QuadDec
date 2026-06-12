@@ -7,6 +7,172 @@ from model.FFN import FeedForwardNetwork, AddNorm
 from model.attention import MultiHeadAttention
 
 
+class DETRDecoderBlock(nn.Module):
+    def __init__(
+        self,
+        dim=512,
+        dim_ffn=1024,
+        dropout=0.1,
+        activation="relu",
+        n_heads=8,
+        a_query=10,
+        o_query=10,
+        epsilon_query=10,
+        delta_query=10,
+    ):
+        super().__init__()
+        self.a_q = a_query
+        self.o_q = o_query
+        self.e_q = epsilon_query
+        self.d_q = delta_query
+
+        self.cross_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.add_norm1 = AddNorm(dim, dropout)
+
+        self.self_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.add_norm2 = AddNorm(dim, dropout)
+
+        self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
+
+    def forward(self, feat, query, mask=None):
+        """
+        Args:
+            feat: [B, M, C], 特征图
+            query: [B, N, C] 可学习查询向量
+        """
+        query = F.normalize(query, dim=-1)
+        B, N, C = query.shape
+
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
+
+        mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
+
+        # a 组：可以看所有 a 和所有 o
+        mask[:, a_start:a_end, a_start:a_end] = True
+        mask[:, a_start:a_end, o_start:o_end] = True
+
+        # o 组：可以看所有 a 和所有 o
+        mask[:, o_start:o_end, a_start:a_end] = True
+        mask[:, o_start:o_end, o_start:o_end] = True
+
+        # epsilon 组：可以看所有 a、所有 o 以及所有 epsilon
+        mask[:, e_start:e_end, a_start:a_end] = True
+        mask[:, e_start:e_end, o_start:o_end] = True
+        mask[:, e_start:e_end, e_start:e_end] = True
+
+        # delta 组：可以看所有 token
+        mask[:, d_start:, :] = True
+
+        x = self.self_attn(query, query, query, mask, normalized=True)[0]
+        query = self.add_norm1(query, x)
+
+        q_a = query[:, a_start:a_end, :]   # [B, a_q, C]
+        q_o = query[:, o_start:o_end, :]   # [B, o_q, C]
+        q_e = query[:, e_start:e_end, :]   # [B, e_q, C]
+        q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
+
+        # 2.1 o 和 a：无限制地与全部 token 交互
+        q_ao = torch.cat([q_a, q_o], dim=1)
+        q_ed = torch.cat([q_e, q_d], dim=1)
+        # x_a, attn_a = self.cross_attn(q_a, feat, feat)
+        # x_o, attn_o = self.cross_attn(q_o, feat, feat)
+        x_ao, attn_ao = self.cross_attn(q_ao, feat, feat)
+        attn_a = attn_ao[:, :, a_start:a_end, :]
+        attn_o = attn_ao[:, :, o_start:o_end, :]
+
+        # 2.2 构造重叠注意力图：用于限制 ε
+        # 这里用逐 head 的最小值，表示“o 和 a 共同关注”的区域
+        a_attn_pool = attn_a.mean(dim=2, keepdim=True)
+        o_attn_pool = attn_o.mean(dim=2, keepdim=True)
+        overlap_attn = torch.min(a_attn_pool, o_attn_pool)  # [B, num_heads, 1, M]
+        # 重新归一化，使其成为概率分布
+        overlap_attn = overlap_attn / (overlap_attn.sum(dim=-1, keepdim=True) + 1e-8)
+
+        # 2.3 ε 的 cross-attention 被限制在重叠区域内
+        # 做法：计算原始 attn logits，加上 overlap_attn 的对数作为 bias
+        # 这样只能关注原本就重叠的区域，但保留了一些自由度
+        # 计算偏置 bias，温度可调
+        # TODO: 改成可学习的
+        temp = 0.5
+        bias_e = torch.log(overlap_attn.clamp(min=1e-6)) * temp  # [B, h, 1, M]
+
+        # 2.4 δ 关注被 o,a 忽略的区域
+        # 互补注意力图 = 1 - max(attn_a, attn_o)  (取 max 表示凡是被任一个关注的都算“已被覆盖”)
+        ignore_attn = 1.0 - torch.max(attn_a, attn_o)  # [B, num_heads, 1, M]
+        ignore_attn = ignore_attn / (ignore_attn.sum(dim=-1, keepdim=True) + 1e-8)
+        bias_d = torch.log(ignore_attn.clamp(min=1e-6)) * temp
+
+        bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)   # [B, h, e_q, M]
+        bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)   # [B, h, d_q, M]
+        bias_ed = torch.cat([bias_e_full, bias_d_full], dim=2)
+
+        # x_e = self.cross_attn(q_e, feat, feat, bias=bias_e)[0]
+        # x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
+        x_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)[0]
+
+        # ---- 3. 合并输出 ----
+        # x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]
+        x_cross = torch.cat([x_ao, x_ed], dim=1)
+        query = self.add_norm2(query, x_cross)
+        query = self.ffn(query)
+        return query
+
+
+class DETRDecoder(nn.Module):
+    def __init__(
+        self, 
+        dim=512,
+        dim_ffn=1024,
+        dropout=0.1,
+        activation="relu",
+        n_heads=8, 
+        num_layers=6,
+        a_query=10,
+        o_query=10,
+        epsilon_query=10,
+        delta_query=10,
+    ):
+        super().__init__()
+        num_query = a_query + o_query + epsilon_query + delta_query
+        self.query = nn.Embedding(num_query, dim)
+
+        decoder_layer = DETRDecoderBlock(
+            dim,
+            dim_ffn,
+            dropout,
+            activation,
+            n_heads,
+            a_query,
+            o_query,
+            epsilon_query,
+            delta_query,
+        )
+        self.layers = clone_layers(decoder_layer, num_layers)
+
+        dim = decoder_layer.cross_attn.dim
+        self.norm = nn.LayerNorm(dim)
+    
+    def forward(self, feat):
+        feat = feat.detach()
+        B = feat.shape[0]
+        x = self.query.weight
+        x = x.unsqueeze(0).expand(B, -1, -1)
+
+        intermediate = []
+        for layer in self.layers:
+            x = layer(feat, x)
+            intermediate.append(self.norm(x))
+        intermediate = torch.stack(intermediate)
+        return intermediate
+
+
 class DETRDecoderBlock_PreSoftmax(nn.Module):
     def __init__(
         self,
@@ -105,44 +271,3 @@ class DETRDecoderBlock_PreSoftmax(nn.Module):
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query
-
-
-class DETRDecoder(nn.Module):
-    def __init__(
-        self, 
-        dim=512,
-        dim_ffn=1024,
-        dropout=0.1,
-        activation="relu",
-        n_heads=8, 
-        num_layers=6,
-        num_query=13,
-    ):
-        super().__init__()
-        self.query = nn.Embedding(num_query, dim)
-
-        decoder_layer = DETRDecoderBlock(
-            dim,
-            dim_ffn,
-            dropout,
-            activation,
-            n_heads,
-        )
-        self.layers = clone_layers(decoder_layer, num_layers)
-
-        dim = decoder_layer.cross_attn.dim
-        self.norm = nn.LayerNorm(dim)
-    
-    def forward(self, feat):
-        feat = feat.detach()
-        B = feat.shape[0]
-        x = self.query.weight
-        x = x.unsqueeze(0).expand(B, -1, -1)
-
-        intermediate = []
-        for layer in self.layers:
-            x = layer(feat, x)
-            intermediate.append(self.norm(x))
-        intermediate = torch.stack(intermediate)
-        return intermediate
-
