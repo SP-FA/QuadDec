@@ -66,7 +66,6 @@ class PredictHead(nn.Module):
         x = self.relu(self.linear1(x))
         x = self.norm(x)
         x = self.linear2(x)
-        x = F.normalize(x, dim=-1)
 
         if N != 1:
             scores = self.pool(x)

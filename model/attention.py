@@ -9,7 +9,7 @@ class Attention(nn.Module):
         super().__init__()
         self.dropout = nn.Dropout(dropout)
         
-    def forward(self, q, k, v, mask=None, normalized=False):
+    def forward(self, q, k, v, mask=None, normalized=False, bias=None):
         """
         Args:
             q: [B, n_heads, N, C]
@@ -27,6 +27,9 @@ class Attention(nn.Module):
         if mask is not None:
             scores = scores.masked_fill(mask == 0, -1e9)
         
+        if bias is not None:
+            scores = scores + bias
+
         attn = self.dropout(F.softmax(scores, dim=-1))
         output = torch.matmul(attn, v)
         return output, attn
@@ -49,24 +52,27 @@ class MultiHeadAttention(nn.Module):
         self.linear = nn.Linear(dim, dim)
         self.dropout = nn.Dropout(dropout)
         
-    def forward(self, q, k, v, mask=None, normalized=False):
+    def forward(self, q, k, v, mask=None, normalized=False, bias=None):
         """
         Args:
             q: [B, N, C]
             k: [B, N, C]
             v: [B, N, C]
             mask: [B, N, N]
+            normalized: 是否使用归一化的点积注意力
+            bias: [B, n_heads, N, M] 或可广播形状，加到 softmax 前
+
         Returns:
             output: 注意力输出 [B, N, C]
             attn: 注意力权重 [B, n_heads, N, N]
         """
         B = q.shape[0]
-        q = self.Q(q).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)  # [B, n_heads, d_heads, N]
+        q = self.Q(q).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)  # [B, n_heads, N, d_heads]
         k = self.K(k).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)
         v = self.V(v).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)
         
         if mask is not None: mask = mask.unsqueeze(1)
-        output, attn = self.attention(q, k, v, mask, normalized)
+        output, attn = self.attention(q, k, v, mask, normalized, bias)
         
         output = output.transpose(1, 2).contiguous().view(B, -1, self.dim)  # [B, N, C]
         
