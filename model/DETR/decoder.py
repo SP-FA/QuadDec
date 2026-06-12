@@ -173,6 +173,109 @@ class DETRDecoder(nn.Module):
         return intermediate
 
 
+class DETRDecoderBlock_PostSoftmax(nn.Module):
+    def __init__(
+        self,
+        dim=512,
+        dim_ffn=1024,
+        dropout=0.1,
+        activation="relu",
+        n_heads=8,
+        a_query=10,
+        o_query=10,
+        epsilon_query=10,
+        delta_query=10,
+    ):
+        super().__init__()
+        self.a_q = a_query
+        self.o_q = o_query
+        self.e_q = epsilon_query
+        self.d_q = delta_query
+
+        self.cross_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.add_norm1 = AddNorm(dim, dropout)
+
+        self.self_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.add_norm2 = AddNorm(dim, dropout)
+
+        self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
+
+    def forward(self, feat, query, mask=None):
+        """
+        Args:
+            feat: [B, M, C], 特征图
+            query: [B, N, C] 可学习查询向量
+        """
+        query = F.normalize(query, dim=-1)
+        B, N, C = query.shape
+
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
+
+        mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
+
+        # a 组：可以看所有 a 和所有 o
+        mask[:, a_start:a_end, a_start:a_end] = True
+        mask[:, a_start:a_end, o_start:o_end] = True
+
+        # o 组：可以看所有 a 和所有 o
+        mask[:, o_start:o_end, a_start:a_end] = True
+        mask[:, o_start:o_end, o_start:o_end] = True
+
+        # epsilon 组：可以看所有 a、所有 o 以及所有 epsilon
+        mask[:, e_start:e_end, a_start:a_end] = True
+        mask[:, e_start:e_end, o_start:o_end] = True
+        mask[:, e_start:e_end, e_start:e_end] = True
+
+        x = self.self_attn(query, query, query, mask, normalized=True)[0]
+        query = self.add_norm1(query, x)
+
+        # 分离 query
+        q_a = query[:, a_start:a_end, :]   # [B, a_q, C]
+        q_o = query[:, o_start:o_end, :]   # [B, o_q, C]
+        q_e = query[:, e_start:e_end, :]   # [B, e_q, C]
+        q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
+
+        q_ao = torch.cat([q_a, q_o], dim=1)
+        q_ed = torch.cat([q_e, q_d], dim=1)
+
+        # o 和 a 的普通 cross-attention，同时获取注意力图
+        # x_a, attn_a = self.cross_attn(q_a, feat, feat)
+        # x_o, attn_o = self.cross_attn(q_o, feat, feat)
+        x_ao, attn_ao = self.cross_attn(q_ao, feat, feat)
+        attn_a = attn_ao[:, :, a_start:a_end, :]
+        attn_o = attn_ao[:, :, o_start:o_end, :]
+
+        a_attn_pool = attn_a.mean(dim=2, keepdim=True)
+        o_attn_pool = attn_o.mean(dim=2, keepdim=True)
+
+        overlap = attn_a * attn_o  # 逐元素乘
+        bias_e = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
+        
+        # ε 使用受限注意力 (post-mul)
+        # x_e = self.cross_attn(q_e, feat, feat, bias=bias_e)[0]
+
+        bias_d = 1.0 - bias_e
+        # x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
+
+        bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)   # [B, h, e_q, M]
+        bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)   # [B, h, d_q, M]
+        bias_ed = torch.cat([bias_e_full, bias_d_full], dim=2)
+        x_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)[0]
+
+        # x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)
+        x_cross = torch.cat([x_ao, x_ed], dim=1)
+        query = self.add_norm2(query, x_cross)
+        query = self.ffn(query)
+        return query
+
+
 class DETRDecoderBlock_PreSoftmax(nn.Module):
     def __init__(
         self,
