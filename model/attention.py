@@ -79,3 +79,35 @@ class MultiHeadAttention(nn.Module):
         output = self.linear(output)
         output = self.dropout(output)
         return output, attn
+
+
+class Attention_PreSoftmax(nn.Module):
+    def __init__(self, dropout=0.1):
+        super().__init__()
+        self.dropout = nn.Dropout(dropout)
+        
+    def forward(self, q, k, v, mask=None, normalized=False, bias=None):
+        """
+        Args:
+            q: [B, n_heads, N, C]
+            k: [B, n_heads, N, C]
+            v: [B, n_heads, N, C]
+            mask: [B, 1, N, N] or [B, N, N]
+        Returns:
+            output: 注意力输出 [B, n_heads, N, C]
+            attn: 注意力权重 [B, n_heads, N, N]
+        """
+        _, _, C, _ = q.shape
+        if normalized: scores = torch.matmul(q, k.transpose(-2, -1))
+        else:          scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(C)
+        
+        if mask is not None:
+            scores = scores.masked_fill(mask == 0, -1e9)
+        
+        if bias is not None:
+            scores = scores * bias
+
+        attn = self.dropout(F.softmax(scores, dim=-1))
+        output = torch.matmul(attn, v)
+        return output, attn
+    
