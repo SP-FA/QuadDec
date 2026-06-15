@@ -34,6 +34,14 @@ class DETRDecoderBlock(nn.Module):
 
         self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
 
+        # δ 影响投影：将 δ 查询的输出池化后投影，用于净化 a/o/ε
+        self.delta_project = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.LayerNorm(dim),
+            nn.ReLU(),
+            nn.Linear(dim, dim),
+        )
+
     def forward(self, feat, query, mask=None):
         """
         Args:
@@ -88,7 +96,7 @@ class DETRDecoderBlock(nn.Module):
         attn_o = attn_ao[:, :, o_start:o_end, :]
 
         # 2.2 构造重叠注意力图：用于限制 ε
-        # 这里用逐 head 的最小值，表示“o 和 a 共同关注”的区域
+        # 这里用逐 head 的最小值，表示"o 和 a 共同关注"的区域
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)
         o_attn_pool = attn_o.mean(dim=2, keepdim=True)
         overlap_attn = torch.min(a_attn_pool, o_attn_pool)  # [B, num_heads, 1, M]
@@ -104,7 +112,7 @@ class DETRDecoderBlock(nn.Module):
         bias_e = torch.log(overlap_attn.clamp(min=1e-6)) * temp  # [B, h, 1, M]
 
         # 2.4 δ 关注被 o,a 忽略的区域
-        # 互补注意力图 = 1 - max(attn_a, attn_o)  (取 max 表示凡是被任一个关注的都算“已被覆盖”)
+        # 互补注意力图 = 1 - max(attn_a, attn_o)  (取 max 表示凡是被任一个关注的都算"已被覆盖")
         ignore_attn = 1.0 - torch.max(attn_a, attn_o)  # [B, num_heads, 1, M]
         ignore_attn = ignore_attn / (ignore_attn.sum(dim=-1, keepdim=True) + 1e-8)
         bias_d = torch.log(ignore_attn.clamp(min=1e-6)) * temp
@@ -117,9 +125,21 @@ class DETRDecoderBlock(nn.Module):
         # x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
         x_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)[0]
 
-        # ---- 3. 合并输出 ----
-        # x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]
-        x_cross = torch.cat([x_ao, x_ed], dim=1)
+        # ---- 3. δ 残差减法：δ 查询提取的噪声从 a/o/ε 中显式减去 ----
+        # 分离 ε 和 δ 的 cross-attention 输出
+        x_e = x_ed[:, :self.e_q, :]    # [B, e_q, C]
+        x_d = x_ed[:, self.e_q:, :]    # [B, d_q, C]
+
+        # 将 δ 输出池化为影响向量，投影到特征空间
+        delta_influence = x_d.mean(dim=1)                # [B, C]
+        delta_influence = self.delta_project(delta_influence)  # [B, C]
+
+        # 从语义分量中减去 δ 捕获的噪声
+        x_ao = x_ao - delta_influence.unsqueeze(1)      # [B, a_q+o_q, C]
+        x_e  = x_e  - delta_influence.unsqueeze(1)      # [B, e_q, C]
+
+        # 合并：净化后的语义 + 原始 δ（δ 自身不做减法）
+        x_cross = torch.cat([x_ao, x_e, x_d], dim=1)    # [B, N, C]
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query
