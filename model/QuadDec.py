@@ -36,6 +36,8 @@ class QuadDec4Img(nn.Module):
             cfg.num_layers,
             self.a_q, self.o_q,
             self.e_q, self.d_q,
+            p_block_ao=cfg.get("p_block_ao", 0.0),
+            p_block_eps=cfg.get("p_block_eps", 0.0),
         )
         self.pred_a = PredictHead(cfg.dim)
         self.pred_o = PredictHead(cfg.dim)
@@ -111,6 +113,8 @@ class QuadDec4Text(nn.Module):
             cfg.num_layers,
             self.a_q, self.o_q,
             self.e_q, self.d_q,
+            p_block_ao=cfg.get("p_block_ao", 0.0),
+            p_block_eps=cfg.get("p_block_eps", 0.0),
         )
         self.pred_a = PredictHead(cfg.dim)
         self.pred_o = PredictHead(cfg.dim)
@@ -211,12 +215,13 @@ class QuadDec(nn.Module):
         self.image.set_vocab_embeddings(vocab_embed)
     
     def forward(self, batch, delta_only=False):
-        if delta_only:
-            return self.text.infer_delta(batch)
-        if self.training:
-            res_t = self.text(batch)
-        else:
-            res_t = {"output": None}
+        # if delta_only:
+            # return self.text.infer_delta(batch)
+        # if self.training:
+            # res_t = self.text(batch)
+        # else:
+            # res_t = {"output": None}
+        res_t = {"output": None}
         res_v = self.image(batch)
         return {
             "output_t": res_t["output"],

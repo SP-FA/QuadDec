@@ -22,10 +22,10 @@ dropout: 0.1
 activation: "relu"  # "relu", "gelu", "glu", or "silu"
 n_heads: 8
 num_layers: 2
-a_query: 10
-o_query: 10
-epsilon_query: 10
-delta_query: 10
+a_query: 50
+o_query: 50
+epsilon_query: 50
+delta_query: 50
 
 # training
 B: 64
@@ -43,6 +43,10 @@ print_freq: 100
 save_freq: 10
 output_dir: "./output"
 resume:
+
+# BMP-Net inspired probabilistic blocking (only during training)
+p_block_ao: 0.2   # probability of blocking a<->o attention (self + cross attn)
+p_block_eps: 0.2  # probability of blocking epsilon from seeing a/o in self-attn
 
 # loss
 auxiliary_loss: False
