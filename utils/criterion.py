@@ -96,33 +96,33 @@ class SetCriterion(nn.Module):
 
         ####################### reconstruction loss #######################
         a_t = res["output_t"][:, 0, :]
-        o_t = res["output_t"][:, 1, :]
-        epsilon_t = res["output_t"][:, 2, :]
-        delta_t = res["output_t"][:, 3, :]
+        # o_t = res["output_t"][:, 1, :]
+        # epsilon_t = res["output_t"][:, 2, :]
+        # delta_t = res["output_t"][:, 3, :]
         D = a_t.device
 
-        t_a = self.vocab_t_a[batch["attr_label"]]
-        t_o = self.vocab_t_o[batch["obj_label" ]]
-        t_c = self.vocab_t_c[batch["pair_label"]]
+        # t_a = self.vocab_t_a[batch["attr_label"]]
+        # t_o = self.vocab_t_o[batch["obj_label" ]]
+        # t_c = self.vocab_t_c[batch["pair_label"]]
 
-        loss_recon = reconstruction_loss(a_t + delta_t, t_a) \
-                   + reconstruction_loss(o_t + delta_t, t_o) \
-                   + reconstruction_loss(a_t + o_t + epsilon_t + delta_t, t_c)
+        # loss_recon = reconstruction_loss(a_t + delta_t, t_a) \
+        #            + reconstruction_loss(o_t + delta_t, t_o) \
+        #            + reconstruction_loss(a_t + o_t + epsilon_t + delta_t, t_c)
 
         ####################### L2 loss  #######################
-        a_v = res["output_v"][:, 0, :]
-        o_v = res["output_v"][:, 1, :]
-        epsilon_v = res["output_v"][:, 2, :]
-        delta_v = res["output_v"][:, 3, :]
+        # a_v = res["output_v"][:, 0, :]
+        # o_v = res["output_v"][:, 1, :]
+        # epsilon_v = res["output_v"][:, 2, :]
+        # delta_v = res["output_v"][:, 3, :]
 
-        loss_l2 = F.mse_loss(a_v, a_t) \
-                + F.mse_loss(o_v, o_t) \
-                + F.mse_loss(epsilon_v, epsilon_t)
+        # loss_l2 = F.mse_loss(a_v, a_t) \
+        #         + F.mse_loss(o_v, o_t) \
+        #         + F.mse_loss(epsilon_v, epsilon_t)
         
         ####################### cls loss #######################
-        attr_label = batch["attr_label"]
-        obj_label = batch["obj_label"]
-        pair_label = batch["pair_label"]
+        # attr_label = batch["attr_label"]
+        # obj_label = batch["obj_label"]
+        # pair_label = batch["pair_label"]
         
         l_a, l_o, l_c = classification_loss(
             res["output_v"],
@@ -137,10 +137,10 @@ class SetCriterion(nn.Module):
         )
 
         return {
-            "loss_recon": loss_recon,
-            "loss_l2": loss_l2,
+            # "loss_recon": loss_recon,
+            # "loss_l2": loss_l2,
             "loss_attr": l_a,
             "loss_obj": l_o,
             "loss_comp": l_c,
-            "total_loss": loss_recon + loss_l2 + (l_a + l_o + l_c),
+            "total_loss": l_a + l_o + l_c,  # loss_recon + loss_l2 + (l_a + l_o + l_c),
         }
