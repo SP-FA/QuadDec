@@ -20,7 +20,7 @@ else:                            from torch.cuda.amp import GradScaler
 from model import QuadDec
 from utils import load_yaml, get_logger, plot_loss_history
 from utils.engine import train_one_epoch, evaluate
-from utils.criterion import SetCriterion, SetCriterion2
+from utils.criterion import SetCriterion
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
 from dataset import make_dataset  # C_GQA_loader, MIT_states_loader, UT_Zappos_loader, Sampler
@@ -144,8 +144,8 @@ def main(rank, world_size, cfg):
     )
     logger.stop_timer(rank, "load model", "Model architecture initialized")
 
-    # criterion = SetCriterion(cfg).to(rank)
-    criterion = SetCriterion2(cfg).to(rank)
+    criterion = SetCriterion(cfg).to(rank)
+    # criterion = SetCriterion2(cfg).to(rank)
     criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
     
     optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
