@@ -1,5 +1,6 @@
 import os
 from typing import Union
+import math
 
 import torch
 from torch import nn
@@ -10,6 +11,72 @@ from utils import get_logger
 from clip_modules.clip_model import load_clip
 from clip_modules.tokenization_clip import SimpleTokenizer
 from clip_modules.common import CustomTextEncoder
+
+
+class Adapter(nn.Module):
+    # Reference: https://github.com/ShoufaChen/AdaptFormer
+    def __init__(self,
+                 d_model=None,
+                 bottleneck=None,
+                 dropout=0.0,
+                 init_option="lora",
+                 adapter_scalar="0.1",
+                 adapter_layernorm_option="none"):
+        super().__init__()
+        self.n_embd = d_model
+        self.down_size = bottleneck
+
+        self.adapter_layernorm_option = adapter_layernorm_option
+
+        self.adapter_layer_norm_before = None
+        if adapter_layernorm_option == "in" or adapter_layernorm_option == "out":
+            self.adapter_layer_norm_before = nn.LayerNorm(self.n_embd)
+
+        if adapter_scalar == "learnable_scalar":
+            self.scale = nn.Parameter(torch.ones(1))
+        else:
+            self.scale = float(adapter_scalar)
+
+        self.down_proj = nn.Linear(self.n_embd, self.down_size)
+        self.non_linear_func = nn.ReLU()
+        self.up_proj = nn.Linear(self.down_size, self.n_embd)
+
+        self.dropout = dropout
+        self.init_option = init_option
+
+        self._reset_parameters()
+
+    def _reset_parameters(self):
+        if self.init_option == "bert":
+            raise NotImplementedError
+        elif self.init_option == "lora":
+            with torch.no_grad():
+                nn.init.kaiming_uniform_(self.down_proj.weight, a=math.sqrt(5))
+                nn.init.zeros_(self.up_proj.weight)
+                nn.init.zeros_(self.down_proj.bias)
+                nn.init.zeros_(self.up_proj.bias)
+
+    def forward(self, x, add_residual=True, residual=None):
+        residual = x if residual is None else residual
+        if self.adapter_layernorm_option == 'in':
+            x = self.adapter_layer_norm_before(x)
+
+        down = self.down_proj(x)
+        down = self.non_linear_func(down)
+        down = nn.functional.dropout(down, p=self.dropout, training=self.training)
+        up = self.up_proj(down)
+
+        up = up * self.scale
+
+        if self.adapter_layernorm_option == 'out':
+            up = self.adapter_layer_norm_before(up)
+
+        if add_residual:
+            output = up + residual
+        else:
+            output = up
+
+        return output
 
 
 class CLIP(nn.Module):
@@ -119,6 +186,9 @@ class CLIP2(nn.Module):
         clip_arch="ViT-B/32", 
         context_length=8,
         layer_indices=None,
+        use_adapter=False,
+        adapter_dim=64,
+        adapter_dropout=0.1,
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
@@ -138,12 +208,25 @@ class CLIP2(nn.Module):
         
         for p in self.parameters():
             p.requires_grad = False
+
+        # Adapter 参数高效微调
+        self.use_adapter = use_adapter
+        if use_adapter:
+            adapter_num = 2 * self.num_layers  # MHA后 + FFN后，每层2个
+            self.additional_visual_params = nn.ModuleList([
+                Adapter(
+                    d_model=self.clip.visual.transformer.width,
+                    bottleneck=adapter_dim,
+                    dropout=adapter_dropout,
+                ) for _ in range(adapter_num)
+            ])
     
     def train(self, mode: bool=True):
         """
         覆盖父类的 train 方法。防止模型的 dropout 和 batchnorm 层在训练时行为不一致
         """
         self.clip.eval()
+        super().train(mode)
         return self
 
     def encode_image(self, x: torch.tensor):
@@ -161,7 +244,22 @@ class CLIP2(nn.Module):
         # 逐层前向，收集指定层的 patch tokens
         patch_tokens_list = []
         for i, block in enumerate(self.clip.visual.transformer.resblocks):
-            x = block(x)
+            if self.use_adapter:
+                # MHA + Adapter
+                adapt_x = self.additional_visual_params[i](x, add_residual=False)
+                residual = x
+                x = block.attention(block.ln_1(x))
+                x = x + adapt_x + residual
+
+                # FFN + Adapter
+                i_adapter = i + self.num_layers
+                adapt_x = self.additional_visual_params[i_adapter](x, add_residual=False)
+                residual = x
+                x = block.mlp(block.ln_2(x))
+                x = x + adapt_x + residual
+            else:
+                x = block(x)
+
             if i in self.layer_indices or i - self.num_layers in self.layer_indices:
                 # 取出 patch tokens（去掉 cls_token），恢复为 NLD
                 x_nld = x.permute(1, 0, 2)  # LND -> NLD

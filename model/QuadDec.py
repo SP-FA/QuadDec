@@ -17,7 +17,13 @@ class QuadDec4Img(nn.Module):
         self.d_q = cfg.delta_query
         self.auxiliary = cfg.auxiliary_loss
         # self.backbone = CLIP(cfg.pretrained)
-        self.backbone = CLIP2(cfg.clip_arch, layer_indices=cfg.get("layer_indices", [-1]))
+        self.backbone = CLIP2(
+            cfg.clip_arch,
+            layer_indices=cfg.get("layer_indices", [-1]),
+            use_adapter=cfg.get("use_adapter", False),
+            adapter_dim=cfg.get("adapter_dim", 64),
+            adapter_dropout=cfg.get("adapter_dropout", 0.1),
+        )
 
         # self.encoder = DETREncoder(
         #     cfg.dim,
