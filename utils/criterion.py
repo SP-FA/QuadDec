@@ -95,11 +95,11 @@ class SetCriterion(nn.Module):
         if self.cfg.auxiliary_loss: raise NotImplementedError
 
         ####################### reconstruction loss #######################
-        a_t = res["output_t"][:, 0, :]
+        # a_t = res["output_t"][:, 0, :]
         # o_t = res["output_t"][:, 1, :]
         # epsilon_t = res["output_t"][:, 2, :]
         # delta_t = res["output_t"][:, 3, :]
-        D = a_t.device
+        D = res["output_v"].device
 
         # t_a = self.vocab_t_a[batch["attr_label"]]
         # t_o = self.vocab_t_o[batch["obj_label" ]]
