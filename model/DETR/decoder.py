@@ -75,25 +75,21 @@ class DETRDecoderBlock(nn.Module):
         # ---- 1. self-attention mask ----
         mask_sa = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
 
+        # a 和 o 互相看不见，只关注自身
+        mask_sa[:, a_start:a_end, a_start:a_end] = True
+        mask_sa[:, o_start:o_end, o_start:o_end] = True
         if not block_ao:
             # a 组：可以看所有 a 和所有 o
-            mask_sa[:, a_start:a_end, a_start:a_end] = True
-            mask_sa[:, a_start:a_end, o_start:o_end] = True
             # o 组：可以看所有 a 和所有 o
+            mask_sa[:, a_start:a_end, o_start:o_end] = True
             mask_sa[:, o_start:o_end, a_start:a_end] = True
-            mask_sa[:, o_start:o_end, o_start:o_end] = True
-        else:
-            # a 和 o 互相看不见，只关注自身
-            mask_sa[:, a_start:a_end, a_start:a_end] = True
-            mask_sa[:, o_start:o_end, o_start:o_end] = True
 
+        # epsilon 永远可以看到自己
+        mask_sa[:, e_start:e_end, e_start:e_end] = True
         if not block_eps:
             # epsilon 组：可以看所有 a、所有 o 以及所有 epsilon
             mask_sa[:, e_start:e_end, a_start:a_end] = True
             mask_sa[:, e_start:e_end, o_start:o_end] = True
-        # epsilon 永远可以看到自己和 delta
-        mask_sa[:, e_start:e_end, e_start:e_end] = True
-        # mask_sa[:, e_start:e_end, d_start:] = True
 
         # delta 组：可以看所有 token
         mask_sa[:, d_start:, :] = True
@@ -107,17 +103,10 @@ class DETRDecoderBlock(nn.Module):
         q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
 
         # ---- 2. cross-attention for a and o ----
-        if not block_ao:
-            # 联合 cross-attention：a 和 o 共享注意力图
-            q_ao = torch.cat([q_a, q_o], dim=1)
-            x_ao, attn_ao = self.cross_attn(q_ao, feat, feat)
-            attn_a = attn_ao[:, :, :self.a_q, :]   # [B, h, a_q, M]
-            attn_o = attn_ao[:, :, self.a_q:, :]   # [B, h, o_q, M]
-        else:
-            # 独立 cross-attention：a 和 o 各自独立地从图像特征中提取信息
-            x_a, attn_a = self.cross_attn(q_a, feat, feat)  # [B, a_q, C]
-            x_o, attn_o = self.cross_attn(q_o, feat, feat)  # [B, o_q, C]
-            x_ao = torch.cat([x_a, x_o], dim=1)              # [B, a_q+o_q, C]
+        # 独立 cross-attention：a 和 o 各自独立地从图像特征中提取信息
+        x_a, attn_a = self.cross_attn(q_a, feat, feat)  # [B, a_q, C]
+        x_o, attn_o = self.cross_attn(q_o, feat, feat)  # [B, o_q, C]
+        x_ao = torch.cat([x_a, x_o], dim=1)              # [B, a_q+o_q, C]
 
         # ---- 3. bias computation for epsilon and delta ----
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)       # [B, num_heads, 1, M]
@@ -146,7 +135,7 @@ class DETRDecoderBlock(nn.Module):
         x_e = x_ed[:, :self.e_q, :]    # [B, e_q, C]
         x_d = x_ed[:, self.e_q:, :]    # [B, d_q, C]
 
-        delta_influence = x_d.mean(dim=1)                     # [B, C]
+        delta_influence = x_d.mean(dim=1)                      # [B, C]
         delta_influence = self.delta_project(delta_influence)  # [B, C]
 
         x_ao = x_ao - delta_influence.unsqueeze(1)             # [B, a_q+o_q, C]

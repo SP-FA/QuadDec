@@ -17,19 +17,15 @@ clip_arch: "ViT-B/32"
 layer_indices: [1, 2, 3, -3, -2, -1]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11]
 
 # adapter (parameter-efficient fine-tuning for CLIP visual encoder)
-use_adapter: true       # 是否启用 adapter 微调
-adapter_dim: 64          # adapter bottleneck 维度
-adapter_dropout: 0.1     # adapter 内部 dropout
-
-# partial fine-tuning: 解冻 ViT 的最后 K 层进行全参数微调
-# 0 = 使用 adapter（如果 use_adapter=true）或完全冻结
-# 建议值: 2~4（最后2~4层的 MHA + FFN 全部可训练）
-finetune_layers: 3      # 解冻最后 N 层 ViT transformer blocks
+use_adapter: true  # 是否启用 adapter 微调
+adapter_dim: 64  # adapter bottleneck 维度
+adapter_dropout: 0.1  # adapter 内部 dropout
 
 # LoRA (Low-Rank Adaptation): 对 ViT 注意力投影施加低秩增量
-use_lora: true          # 是否启用 LoRA 微调（与 adapter/finetune 互斥，优先级最高）
-lora_rank: 8            # LoRA 低秩维度（4~16 范围内效果较好）
-lora_alpha: 16.0        # LoRA 缩放因子（alpha / rank 为实际缩放比例）
+use_lora: false  # 是否启用 LoRA 微调（与 adapter/finetune 互斥，优先级最高）
+lora_rank: 8  # LoRA 低秩维度（4~16 范围内效果较好）
+lora_alpha: 16.0  # LoRA 缩放因子（alpha / rank 为实际缩放比例）
+
 dim: 512
 dim_ffn: 1024
 dropout: 0.1
@@ -59,8 +55,8 @@ output_dir: "./output"
 resume:
 
 # BMP-Net inspired probabilistic blocking (only during training)
-p_block_ao: 0.2   # probability of blocking a<->o attention (self + cross attn)
-p_block_eps: 0.2  # probability of blocking epsilon from seeing a/o in self-attn
+p_block_ao: 0.02   # probability of blocking a<->o attention (self + cross attn)
+p_block_eps: 0.02  # probability of blocking epsilon from seeing a/o in self-attn
 
 # loss
 auxiliary_loss: False
