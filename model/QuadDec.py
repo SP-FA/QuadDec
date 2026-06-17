@@ -24,6 +24,9 @@ class QuadDec4Img(nn.Module):
             adapter_dim=cfg.get("adapter_dim", 64),
             adapter_dropout=cfg.get("adapter_dropout", 0.1),
             finetune_layers=cfg.get("finetune_layers", 0),
+            use_lora=cfg.get("use_lora", False),
+            lora_rank=cfg.get("lora_rank", 8),
+            lora_alpha=cfg.get("lora_alpha", 16.0),
         )
 
         # self.encoder = DETREncoder(

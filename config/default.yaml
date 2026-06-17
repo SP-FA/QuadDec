@@ -26,6 +26,10 @@ adapter_dropout: 0.1     # adapter 内部 dropout
 # 建议值: 2~4（最后2~4层的 MHA + FFN 全部可训练）
 finetune_layers: 3      # 解冻最后 N 层 ViT transformer blocks
 
+# LoRA (Low-Rank Adaptation): 对 ViT 注意力投影施加低秩增量
+use_lora: true          # 是否启用 LoRA 微调（与 adapter/finetune 互斥，优先级最高）
+lora_rank: 8            # LoRA 低秩维度（4~16 范围内效果较好）
+lora_alpha: 16.0        # LoRA 缩放因子（alpha / rank 为实际缩放比例）
 dim: 512
 dim_ffn: 1024
 dropout: 0.1
