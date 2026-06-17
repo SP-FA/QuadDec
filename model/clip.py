@@ -1,8 +1,10 @@
 import os
 from typing import Union
+import math
 
 import torch
 from torch import nn
+import torch.nn.functional as F
 from transformers import CLIPProcessor, CLIPModel, BatchFeature
 
 from utils import get_logger
@@ -10,6 +12,99 @@ from utils import get_logger
 from clip_modules.clip_model import load_clip
 from clip_modules.tokenization_clip import SimpleTokenizer
 from clip_modules.common import CustomTextEncoder
+
+
+class Adapter(nn.Module):
+    # Reference: https://github.com/ShoufaChen/AdaptFormer
+    def __init__(self,
+                 d_model=None,
+                 bottleneck=None,
+                 dropout=0.0,
+                 init_option="lora",
+                 adapter_scalar="0.1",
+                 adapter_layernorm_option="none"):
+        super().__init__()
+        self.n_embd = d_model
+        self.down_size = bottleneck
+
+        self.adapter_layernorm_option = adapter_layernorm_option
+
+        self.adapter_layer_norm_before = None
+        if adapter_layernorm_option == "in" or adapter_layernorm_option == "out":
+            self.adapter_layer_norm_before = nn.LayerNorm(self.n_embd)
+
+        if adapter_scalar == "learnable_scalar":
+            self.scale = nn.Parameter(torch.ones(1))
+        else:
+            self.scale = float(adapter_scalar)
+
+        self.down_proj = nn.Linear(self.n_embd, self.down_size)
+        self.non_linear_func = nn.ReLU()
+        self.up_proj = nn.Linear(self.down_size, self.n_embd)
+
+        self.dropout = dropout
+        self.init_option = init_option
+
+        self._reset_parameters()
+
+    def _reset_parameters(self):
+        if self.init_option == "bert":
+            raise NotImplementedError
+        elif self.init_option == "lora":
+            with torch.no_grad():
+                nn.init.kaiming_uniform_(self.down_proj.weight, a=math.sqrt(5))
+                nn.init.zeros_(self.up_proj.weight)
+                nn.init.zeros_(self.down_proj.bias)
+                nn.init.zeros_(self.up_proj.bias)
+
+    def forward(self, x, add_residual=True, residual=None):
+        residual = x if residual is None else residual
+        if self.adapter_layernorm_option == 'in':
+            x = self.adapter_layer_norm_before(x)
+
+        down = self.down_proj(x)
+        down = self.non_linear_func(down)
+        down = nn.functional.dropout(down, p=self.dropout, training=self.training)
+        up = self.up_proj(down)
+
+        up = up * self.scale
+
+        if self.adapter_layernorm_option == 'out':
+            up = self.adapter_layer_norm_before(up)
+
+        if add_residual:
+            output = up + residual
+        else:
+            output = up
+
+        return output
+
+
+class LoRALinear(nn.Module):
+    """LoRA (Low-Rank Adaptation) 对线性投影施加低秩增量.
+
+    W' = W + (alpha / r) * B @ A,    A ∈ R^{r×in}, B ∈ R^{out×r}
+
+    A 使用 kaiming_uniform_ 初始化, B 用零初始化，
+    使得训练开始时 LoRA 增量为零，不破坏原始输出。
+    """
+    def __init__(self, in_features: int, out_features: int, rank: int = 8, alpha: float = 16.0):
+        super().__init__()
+        self.rank = rank
+        self.alpha = alpha
+        self.scaling = alpha / rank
+
+        self.lora_A = nn.Linear(in_features, rank, bias=False)
+        self.lora_B = nn.Linear(rank, out_features, bias=False)
+
+        nn.init.kaiming_uniform_(self.lora_A.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.lora_B.weight)
+
+    def forward(self, x: torch.Tensor, frozen_weight: torch.Tensor, frozen_bias: torch.Tensor = None):
+        """x: (*, in_features), frozen_weight: (out_features, in_features)"""
+        result = F.linear(x, frozen_weight, frozen_bias)
+        lora_delta = self.lora_B(self.lora_A(x)) * self.scaling
+        return result + lora_delta
 
 
 class CLIP(nn.Module):
@@ -119,6 +214,13 @@ class CLIP2(nn.Module):
         clip_arch="ViT-B/32", 
         context_length=8,
         layer_indices=None,
+        use_adapter=False,
+        adapter_dim=64,
+        adapter_dropout=0.1,
+        finetune_layers=0,
+        use_lora=False,
+        lora_rank=8,
+        lora_alpha=16.0,
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
@@ -135,16 +237,134 @@ class CLIP2(nn.Module):
             layer_indices = [-1]
         self.layer_indices = layer_indices
         self.num_layers = len(list(self.clip.visual.transformer.resblocks))
+        self.embed_dim = self.clip.visual.transformer.width
         
+        # 冻结所有 CLIP 参数
         for p in self.parameters():
             p.requires_grad = False
+
+        # Partial Fine-tuning: 解冻 ViT 最后 K 层
+        self.finetune_layers = finetune_layers
+        if finetune_layers > 0:
+            start_layer = max(0, self.num_layers - finetune_layers)
+            for i in range(start_layer, self.num_layers):
+                for p in self.clip.visual.transformer.resblocks[i].parameters():
+                    p.requires_grad = True
+
+        # LoRA: 对 ViT 每层的 QKV 和 out_proj 施加低秩增量
+        self.use_lora = use_lora
+        if use_lora:
+            # 每层需要4个 LoRA 模块: q_proj, k_proj, v_proj, out_proj
+            # 实际 CLIP 使用 in_proj_weight 合并了 QKV，但这里我们直接对
+            # MultiheadAttention 的 in_proj 和 out_proj 应用 LoRA
+            self.lora_modules = nn.ModuleList()
+            for i in range(self.num_layers):
+                attn = self.clip.visual.transformer.resblocks[i].attn
+                # in_proj 是 Q+K+V 的合并投影，输入/输出维度都是 embed_dim * 3
+                # 我们把它拆成3个独立 LoRA，更合理：
+                self.lora_modules.append(LoRALinear(
+                    self.embed_dim, self.embed_dim, 
+                    rank=lora_rank, alpha=lora_alpha
+                ))  # q_proj
+                self.lora_modules.append(LoRALinear(
+                    self.embed_dim, self.embed_dim, 
+                    rank=lora_rank, alpha=lora_alpha
+                ))  # k_proj  
+                self.lora_modules.append(LoRALinear(
+                    self.embed_dim, self.embed_dim, 
+                    rank=lora_rank, alpha=lora_alpha
+                ))  # v_proj
+                self.lora_modules.append(LoRALinear(
+                    self.embed_dim, self.embed_dim, 
+                    rank=lora_rank, alpha=lora_alpha
+                ))  # out_proj
+
+        # Adapter 参数高效微调
+        self.use_adapter = use_adapter
+        if use_adapter:
+            adapter_num = 2 * self.num_layers  # MHA后 + FFN后，每层2个
+            self.additional_visual_params = nn.ModuleList([
+                Adapter(
+                    d_model=self.clip.visual.transformer.width,
+                    bottleneck=adapter_dim,
+                    dropout=adapter_dropout,
+                ) for _ in range(adapter_num)
+            ])
     
     def train(self, mode: bool=True):
         """
-        覆盖父类的 train 方法。防止模型的 dropout 和 batchnorm 层在训练时行为不一致
+        覆盖父类的 train 方法。但允许解冻的层进入训练模式
         """
         self.clip.eval()
+        # 将解冻的层设为训练模式，使其 dropout / layernorm 正确工作
+        if self.finetune_layers > 0 and mode:
+            start_layer = max(0, self.num_layers - self.finetune_layers)
+            for i in range(start_layer, self.num_layers):
+                self.clip.visual.transformer.resblocks[i].train(mode)
+        super().train(mode)
         return self
+
+    def _lora_attention(self, i_block: int, x: torch.Tensor):
+        """用 LoRA 增强的 MultiheadAttention.
+        
+        手动执行 Q/K/V 投影 + 注意力计算 + out_proj，
+        在每个线性投影上叠加 LoRA 增量。
+        
+        Args:
+            i_block: transformer block 索引
+            x: [L, B, C] LND 格式
+        Returns:
+            attn_out: [L, B, C] LND 格式
+        """
+        block = self.clip.visual.transformer.resblocks[i_block]
+        attn = block.attn
+        lora_idx = i_block * 4  # 每层4个 LoRA
+
+        L, B, C = x.shape
+
+        # LN + Q/K/V 投影（带 LoRA）
+        x_ln = block.ln_1(x)
+
+        # 冻结权重分离 Q/K/V
+        in_proj_weight = attn.in_proj_weight  # [3*C, C]
+        in_proj_bias = attn.in_proj_bias      # [3*C]
+
+        # Q 投影
+        q_weight = in_proj_weight[:C, :]
+        q_bias = in_proj_bias[:C] if in_proj_bias is not None else None
+        q = self.lora_modules[lora_idx + 0](x_ln, q_weight, q_bias)  # [L, B, C]
+
+        # K 投影
+        k_weight = in_proj_weight[C:2*C, :]
+        k_bias = in_proj_bias[C:2*C] if in_proj_bias is not None else None
+        k = self.lora_modules[lora_idx + 1](x_ln, k_weight, k_bias)
+
+        # V 投影
+        v_weight = in_proj_weight[2*C:, :]
+        v_bias = in_proj_bias[2*C:] if in_proj_bias is not None else None
+        v = self.lora_modules[lora_idx + 2](x_ln, v_weight, v_bias)
+
+        # 拆分为多头
+        n_heads = attn.num_heads
+        head_dim = C // n_heads
+        q = q.reshape(L, B * n_heads, head_dim).permute(1, 0, 2)  # [B*n_heads, L, head_dim]
+        k = k.reshape(L, B * n_heads, head_dim).permute(1, 0, 2)
+        v = v.reshape(L, B * n_heads, head_dim).permute(1, 0, 2)
+
+        # Scaled Dot-Product Attention
+        scale = head_dim ** -0.5
+        attn_weights = (q @ k.transpose(-2, -1)) * scale
+        attn_weights = attn_weights.softmax(dim=-1)
+        attn_out = attn_weights @ v  # [B*n_heads, L, head_dim]
+
+        attn_out = attn_out.permute(1, 0, 2).reshape(L, B, C)  # [L, B, C]
+
+        # out_proj（带 LoRA）
+        out_weight = attn.out_proj.weight
+        out_bias = attn.out_proj.bias
+        attn_out = self.lora_modules[lora_idx + 3](attn_out, out_weight, out_bias)
+
+        return attn_out
 
     def encode_image(self, x: torch.tensor):
         x = self.clip.visual.conv1(x)  # shape = [*, width, grid, grid]
@@ -161,7 +381,29 @@ class CLIP2(nn.Module):
         # 逐层前向，收集指定层的 patch tokens
         patch_tokens_list = []
         for i, block in enumerate(self.clip.visual.transformer.resblocks):
-            x = block(x)
+            if self.use_lora:
+                # 使用 LoRA 增强的 attention
+                residual = x
+                x = self._lora_attention(i, x)
+                x = x + residual
+                # FFN（冻结，无 LoRA）
+                x = x + block.mlp(block.ln_2(x))
+            elif self.use_adapter:
+                # MHA + Adapter
+                adapt_x = self.additional_visual_params[i](x, add_residual=False)
+                residual = x
+                x = block.attention(block.ln_1(x))
+                x = x + adapt_x + residual
+
+                # FFN + Adapter
+                i_adapter = i + self.num_layers
+                adapt_x = self.additional_visual_params[i_adapter](x, add_residual=False)
+                residual = x
+                x = block.mlp(block.ln_2(x))
+                x = x + adapt_x + residual
+            else:
+                x = block(x)
+
             if i in self.layer_indices or i - self.num_layers in self.layer_indices:
                 # 取出 patch tokens（去掉 cls_token），恢复为 NLD
                 x_nld = x.permute(1, 0, 2)  # LND -> NLD

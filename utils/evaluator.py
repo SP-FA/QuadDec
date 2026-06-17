@@ -37,12 +37,12 @@ class SetEvaluator(nn.Module):
         o = output_v[:, 1, :]
         epsilon = output_v[:, 2, :]
 
-        all_delta = model(self.vocab_t_c, delta_only=True)
-        delta_t = all_delta.mean(dim=0, keepdim=True)  # [1, C]
+        # all_delta = model(self.vocab_t_c, delta_only=True)
+        # delta_t = all_delta.mean(dim=0, keepdim=True)  # [1, C]
 
-        z_a = a + delta_t
-        z_o = o + delta_t
-        z_c = a + o + epsilon + delta_t
+        z_a = a  # + delta_t
+        z_o = o  # + delta_t
+        z_c = a + o + epsilon  # + delta_t
 
         logits_a = vocab_logits(z_a, self.vocab_t_a, self.temperature)  # [B, K_a]
         logits_o = vocab_logits(z_o, self.vocab_t_o, self.temperature)  # [B, K_o]
