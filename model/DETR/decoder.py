@@ -30,7 +30,10 @@ class DETRDecoderBlock(nn.Module):
         self.p_block_ao = p_block_ao
         self.p_block_eps = p_block_eps
 
-        self.cross_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_a = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_o = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_e = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_d = MultiHeadAttention(dim, n_heads, dropout)
         self.add_norm1 = AddNorm(dim, dropout)
 
         self.self_attn = MultiHeadAttention(dim, n_heads, dropout)
@@ -104,10 +107,10 @@ class DETRDecoderBlock(nn.Module):
         q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
 
         # ---- 2. cross-attention for a and o ----
-        # 独立 cross-attention：a 和 o 各自独立地从图像特征中提取信息
-        x_a, attn_a = self.cross_attn(q_a, feat, feat)  # [B, a_q, C]
-        x_o, attn_o = self.cross_attn(q_o, feat, feat)  # [B, o_q, C]
-        x_ao = torch.cat([x_a, x_o], dim=1)             # [B, a_q+o_q, C]
+        # 独立 cross-attention：a 和 o 各自使用独立的投影权重，从图像特征中提取信息
+        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)  # [B, a_q, C]
+        x_o, attn_o = self.cross_attn_o(q_o, feat, feat)  # [B, o_q, C]
+        x_ao = torch.cat([x_a, x_o], dim=1)              # [B, a_q+o_q, C]
 
         # ---- 3. bias computation for epsilon and delta ----
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)       # [B, num_heads, 1, M]
@@ -124,33 +127,30 @@ class DETRDecoderBlock(nn.Module):
 
         bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)   # [B, h, e_q, M]
         bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)   # [B, h, d_q, M]
-        bias_ed = torch.cat([bias_e_full, bias_d_full], dim=2)
 
-        q_ed = torch.cat([q_e, q_d], dim=1)
+        # ---- 4. cross-attention for epsilon and delta ----
+        # epsilon 和 delta 各自使用独立的投影权重
         if not self.p_block_eps:
-            x_ed, attn_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)
+            x_e = self.cross_attn_e(q_e, feat, feat, bias=bias_e_full)[0]
         else:
-            x_ed, attn_ed = self.cross_attn(q_ed, feat, feat)
-            attn_ed = attn_ed  # (B, H, e_q+d_q, M)
+            x_e = self.cross_attn_e(q_e, feat, feat)[0]
+        x_d = self.cross_attn_d(q_d, feat, feat, bias=bias_d_full)[0]
 
-        # ---- 4. δ 残差减法 ----
-        x_e = x_ed[:, :self.e_q, :]    # [B, e_q, C]
-        x_d = x_ed[:, self.e_q:, :]    # [B, d_q, C]
-
+        # ---- 5. δ 残差减法 ----
         delta_influence = x_d.mean(dim=1)                      # [B, C]
         delta_influence = self.delta_project(delta_influence)  # [B, C]
 
         x_ao = x_ao - delta_influence.unsqueeze(1)             # [B, a_q+o_q, C]
         x_e  = x_e  - delta_influence.unsqueeze(1)             # [B, e_q, C]
 
-        # ---- 5. 合并输出 ----
+        # ---- 6. 合并输出 ----
         x_cross = torch.cat([x_ao, x_e, x_d], dim=1)           # [B, N, C]
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
 
         if return_attn:
             return query, dict(
-                attn_a=attn_a, attn_o=attn_o, attn_ed=attn_ed,
+                attn_a=attn_a, attn_o=attn_o,
                 bias_e=bias_e, bias_d=bias_d,
             )
         return query
@@ -191,7 +191,7 @@ class DETRDecoder(nn.Module):
         )
         self.layers = clone_layers(decoder_layer, num_layers)
 
-        dim = decoder_layer.cross_attn.dim
+        dim = decoder_layer.cross_attn_a.dim
         self.norm = nn.LayerNorm(dim)
     
     def forward(self, feat, return_attention=False):
@@ -234,7 +234,10 @@ class DETRDecoderBlock_PostSoftmax(nn.Module):
         self.e_q = epsilon_query
         self.d_q = delta_query
 
-        self.cross_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_a = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_o = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_e = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_d = MultiHeadAttention(dim, n_heads, dropout)
         self.add_norm1 = AddNorm(dim, dropout)
 
         self.self_attn = MultiHeadAttention(dim, n_heads, dropout)
@@ -287,15 +290,10 @@ class DETRDecoderBlock_PostSoftmax(nn.Module):
         q_e = query[:, e_start:e_end, :]   # [B, e_q, C]
         q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
 
-        q_ao = torch.cat([q_a, q_o], dim=1)
-        q_ed = torch.cat([q_e, q_d], dim=1)
-
-        # o 和 a 的普通 cross-attention，同时获取注意力图
-        # x_a, attn_a = self.cross_attn(q_a, feat, feat)
-        # x_o, attn_o = self.cross_attn(q_o, feat, feat)
-        x_ao, attn_ao = self.cross_attn(q_ao, feat, feat)
-        attn_a = attn_ao[:, :, a_start:a_end, :]
-        attn_o = attn_ao[:, :, o_start:o_end, :]
+        # o 和 a 各自使用独立的 cross-attention 权重，同时获取注意力图
+        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)
+        x_o, attn_o = self.cross_attn_o(q_o, feat, feat)
+        x_ao = torch.cat([x_a, x_o], dim=1)
 
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)
         o_attn_pool = attn_o.mean(dim=2, keepdim=True)
@@ -303,19 +301,16 @@ class DETRDecoderBlock_PostSoftmax(nn.Module):
         overlap = a_attn_pool * o_attn_pool  # 逐元素乘
         bias_e = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
         
-        # ε 使用受限注意力 (post-mul)
-        # x_e = self.cross_attn(q_e, feat, feat, bias=bias_e)[0]
-
         bias_d = 1.0 - bias_e
-        # x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
 
         bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)   # [B, h, e_q, M]
         bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)   # [B, h, d_q, M]
-        bias_ed = torch.cat([bias_e_full, bias_d_full], dim=2)
-        x_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)[0]
 
-        # x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)
-        x_cross = torch.cat([x_ao, x_ed], dim=1)
+        # epsilon 和 delta 各自使用独立的 cross-attention 权重
+        x_e = self.cross_attn_e(q_e, feat, feat, bias=bias_e_full)[0]
+        x_d = self.cross_attn_d(q_d, feat, feat, bias=bias_d_full)[0]
+
+        x_cross = torch.cat([x_ao, x_e, x_d], dim=1)
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query
@@ -340,7 +335,10 @@ class DETRDecoderBlock_PreSoftmax(nn.Module):
         self.e_q = epsilon_query
         self.d_q = delta_query
 
-        self.cross_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_a = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_o = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_e = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_d = MultiHeadAttention(dim, n_heads, dropout)
         self.add_norm1 = AddNorm(dim, dropout)
 
         self.self_attn = MultiHeadAttention(dim, n_heads, dropout)
@@ -390,15 +388,10 @@ class DETRDecoderBlock_PreSoftmax(nn.Module):
         q_e = query[:, e_start:e_end, :]
         q_d = query[:, d_start:d_end, :]
 
-        q_ao = torch.cat([q_a, q_o], dim=1)
-        q_ed = torch.cat([q_e, q_d], dim=1)
-
-        # o 和 a 的普通 cross-attention，同时获取注意力图
-        # x_a, attn_a = self.cross_attn(q_a, feat, feat)
-        # x_o, attn_o = self.cross_attn(q_o, feat, feat)
-        x_ao, attn_ao = self.cross_attn(q_ao, feat, feat)
-        attn_a = attn_ao[:, :, a_start:a_end, :]
-        attn_o = attn_ao[:, :, o_start:o_end, :]
+        # o 和 a 各自使用独立的 cross-attention 权重，同时获取注意力图
+        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)
+        x_o, attn_o = self.cross_attn_o(q_o, feat, feat)
+        x_ao = torch.cat([x_a, x_o], dim=1)
 
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)
         o_attn_pool = attn_o.mean(dim=2, keepdim=True)
@@ -406,19 +399,16 @@ class DETRDecoderBlock_PreSoftmax(nn.Module):
         overlap = a_attn_pool * o_attn_pool  # 逐元素乘
         bias_e = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
         
-        # ε 使用受限注意力 (post-mul)
-        # x_e = self.cross_attn(q_e, feat, feat, bias=bias_e)[0]
-
-
         bias_d = 1.0 - bias_e
-        # x_d = self.cross_attn(q_d, feat, feat, bias=bias_d)[0]
+
         bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)
         bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)
-        bias_ed = torch.cat([bias_e_full, bias_d_full], dim=2)
-        x_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)[0]
 
-        # x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)
-        x_cross = torch.cat([x_ao, x_ed], dim=1)
+        # epsilon 和 delta 各自使用独立的 cross-attention 权重
+        x_e = self.cross_attn_e(q_e, feat, feat, bias=bias_e_full)[0]
+        x_d = self.cross_attn_d(q_d, feat, feat, bias=bias_d_full)[0]
+
+        x_cross = torch.cat([x_ao, x_e, x_d], dim=1)
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query
@@ -457,7 +447,10 @@ class DETRDecoderBlock_TopkSparse(nn.Module):
         self.e_q = epsilon_query
         self.d_q = delta_query
 
-        self.cross_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_a = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_o = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_e = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_d = MultiHeadAttention(dim, n_heads, dropout)
         self.add_norm1 = AddNorm(dim, dropout)
 
         self.self_attn = MultiHeadAttention(dim, n_heads, dropout)
@@ -510,15 +503,10 @@ class DETRDecoderBlock_TopkSparse(nn.Module):
         q_e = query[:, e_start:e_end, :]   # [B, e_q, C]
         q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
 
-        q_ao = torch.cat([q_a, q_o], dim=1)
-        q_ed = torch.cat([q_e, q_d], dim=1)
-
-        # o 和 a 的普通 cross-attention，同时获取注意力图
-        # x_a, attn_a = self.cross_attn(q_a, feat, feat)
-        # x_o, attn_o = self.cross_attn(q_o, feat, feat)
-        x_ao, attn_ao = self.cross_attn(q_ao, feat, feat)
-        attn_a = attn_ao[:, :, a_start:a_end, :]
-        attn_o = attn_ao[:, :, o_start:o_end, :]
+        # o 和 a 各自使用独立的 cross-attention 权重，同时获取注意力图
+        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)
+        x_o, attn_o = self.cross_attn_o(q_o, feat, feat)
+        x_ao = torch.cat([x_a, x_o], dim=1)
 
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)
         o_attn_pool = attn_o.mean(dim=2, keepdim=True)
@@ -541,14 +529,11 @@ class DETRDecoderBlock_TopkSparse(nn.Module):
         mask_d = topk_mask_from_weight(avg_comp, k=K)  # [B, 1, M]
         mask_d = mask_d.repeat(1, q_d.shape[1], 1)  # [B, N_e, M]
 
-        mask_ed = torch.cat([mask_e, mask_d], dim=1)
+        # epsilon 和 delta 各自使用独立的 cross-attention 权重
+        x_e = self.cross_attn_e(q_e, feat, feat, mask=mask_e)[0]
+        x_d = self.cross_attn_d(q_d, feat, feat, mask=mask_d)[0]
         
-        # x_e = self.cross_attn(q_e, feat, feat, mask=mask_e)[0]
-        # x_d = self.cross_attn(q_d, feat, feat, mask=mask_d)[0]
-        x_ed = self.cross_attn(q_ed, feat, feat, mask=mask_ed)[0]
-        
-        # x_cross = torch.cat([x_a, x_o, x_e, x_d], dim=1)  # [B, N, C]
-        x_cross = torch.cat([x_ao, x_ed], dim=1)
+        x_cross = torch.cat([x_ao, x_e, x_d], dim=1)
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
         return query

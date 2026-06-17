@@ -23,7 +23,7 @@ from utils.attnviz import (
     load_image, resize_heatmap, minmax_norm,
     overlay_heatmap,  # backward compat
     CMAP_OVERLAY, ALPHA_OVERLAY,
-    preset_feature_grid,
+    # preset_feature_grid,
     preset_overlay_grid,
     preset_comprehensive_grid,
     preset_per_query_grid,
@@ -74,24 +74,24 @@ def prepare_visual_data(res: Dict, batch, sample_idx: int = 0,
         d["dec_raw"] = None
         return d
 
-    # per-decoder-layer pooled attention
-    pooled = []
-    for layer_dict in attn_list:
-        if not isinstance(layer_dict, dict):
-            continue
-        parts = []
-        for key in ("attn_a", "attn_o"):
-            t = layer_dict.get(key)
-            if t is not None:
-                parts.append(t[sample_idx].mean(dim=0).mean(dim=0))
-        if parts:
-            pooled.append(torch.stack(parts).mean(dim=0).cpu().float())
-    d["dec_pooled"] = pooled
+    # # per-decoder-layer pooled attention
+    # pooled = []
+    # for layer_dict in attn_list:
+    #     if not isinstance(layer_dict, dict):
+    #         continue
+    #     parts = []
+    #     for key in ("attn_a", "attn_o"):
+    #         t = layer_dict.get(key)
+    #         if t is not None:
+    #             parts.append(t[sample_idx].mean(dim=0).mean(dim=0))
+    #     if parts:
+    #         pooled.append(torch.stack(parts).mean(dim=0).cpu().float())
+    # d["dec_pooled"] = pooled
 
     # raw attention (last decoder layer)
     if attn_list and isinstance(attn_list[-1], dict):
         last = attn_list[-1]
-        d["dec_raw"] = {k: last.get(k) for k in ("attn_a", "attn_o", "attn_ed")
+        d["dec_raw"] = {k: last.get(k) for k in ("attn_a", "attn_o", "attn_e", "attn_d")
                         if last.get(k) is not None}
     else:
         d["dec_raw"] = None
@@ -131,18 +131,18 @@ def generate_visualizations(data: Dict, output_dir: str, prefix: str = "sample")
     attn_layers = split_multiscale(attn_vec, nl, ppl) if attn_vec is not None else None
 
     # 1. Feature maps
-    if feat_layers is not None:
-        preset_feature_grid(
-            os.path.join(output_dir, f"{prefix}_feature_map.pdf"),
-            feat_layers, col_labels=vit_names,
-            title=f"Feature Maps — {target}")
+    # if feat_layers is not None:
+    #     preset_feature_grid(
+    #         os.path.join(output_dir, f"{prefix}_feature_map.pdf"),
+    #         feat_layers, col_labels=vit_names,
+    #         title=f"Feature Maps — {target}")
 
     # 2. Prediction overlay
-    preset_overlay_grid(
-        os.path.join(output_dir, f"{prefix}_prediction.pdf"),
-        img_path, attn_layers if attn_layers else [attn_vec] if attn_vec is not None else [np.zeros(ppl)],
-        row_labels=vit_names if attn_layers else None,
-        title=f"Target: {target}")
+    # preset_overlay_grid(
+    #     os.path.join(output_dir, f"{prefix}_prediction.pdf"),
+    #     img_path, attn_layers if attn_layers else [attn_vec] if attn_vec is not None else [np.zeros(ppl)],
+    #     row_labels=vit_names if attn_layers else None,
+    #     title=f"Target: {target}")
 
     # 3. Comprehensive
     preset_comprehensive_grid(
@@ -154,64 +154,42 @@ def generate_visualizations(data: Dict, output_dir: str, prefix: str = "sample")
         title=f"Target: {target}" if target else "")
 
     # 4. Decoder layer-wise × ViT layer — concatenate into 2D grid
-    if data.get("dec_pooled"):
-        dec_pooled = data["dec_pooled"]
-        dec_names = [f"Dec L{i+1}" for i in range(len(dec_pooled))]
+    # if data.get("dec_pooled"):
+    #     dec_pooled = data["dec_pooled"]
+    #     dec_names = [f"Dec L{i+1}" for i in range(len(dec_pooled))]
 
-        # Build (n_dec × n_vit) flat list, then use preset_overlay_grid
-        n_dec = len(dec_pooled)
-        combined_overlays = []
-        combined_labels = []
-        for di in range(n_dec):
-            layers = split_multiscale(dec_pooled[di], nl, ppl)
-            for vi in range(min(len(layers), nl)):
-                combined_overlays.append(layers[vi])
-                combined_labels.append(f"{dec_names[di]} × {vit_names[vi]}")
+    #     # Build (n_dec × n_vit) flat list, then use preset_overlay_grid
+    #     n_dec = len(dec_pooled)
+    #     combined_overlays = []
+    #     combined_labels = []
+    #     for di in range(n_dec):
+    #         layers = split_multiscale(dec_pooled[di], nl, ppl)
+    #         for vi in range(min(len(layers), nl)):
+    #             combined_overlays.append(layers[vi])
+    #             combined_labels.append(f"{dec_names[di]} × {vit_names[vi]}")
 
-        preset_overlay_grid(
-            os.path.join(output_dir, f"{prefix}_decoder_layers.pdf"),
-            img_path, combined_overlays, row_labels=combined_labels,
-            title="Decoder × ViT Layers")
+    #     preset_overlay_grid(
+    #         os.path.join(output_dir, f"{prefix}_decoder_layers.pdf"),
+    #         img_path, combined_overlays, row_labels=combined_labels,
+    #         title="Decoder × ViT Layers")
 
     # 5. Per-query attention
     if data.get("dec_raw"):
         raw = data["dec_raw"]
-        a = raw.get("attn_a")
 
-        if a is not None:
-            # Build per-query list-of-lists
-            a_arr = to_numpy(a[0].mean(dim=0))  # (Q_a, M)
-            n_a = a_arr.shape[0]
-
-            o_arr = None
-            n_o = 0
-            if "attn_o" in raw and raw["attn_o"] is not None:
-                o_arr = to_numpy(raw["attn_o"][0].mean(dim=0))
-                n_o = o_arr.shape[0]
-
-            ed_arr = None
-            n_ed = 0
-            if "attn_ed" in raw and raw["attn_ed"] is not None:
-                ed_arr = to_numpy(raw["attn_ed"][0].mean(dim=0))
-                n_ed = ed_arr.shape[0]
-
-            # Merge and split
-            all_q = np.concatenate([x for x in (a_arr, o_arr, ed_arr) if x is not None], axis=0)
+        # Build per-query list-of-lists
+        for group in ["attn_a", "attn_o", "attn_e", "attn_d"]:
+            if group in raw and raw[group] is not None:
+                q = to_numpy(raw[group][0].mean(dim=0))  # (Q_a, M)
 
             query_labels = []
             query_cells = []
-            for i in range(all_q.shape[0]):
-                if i < n_a:
-                    query_labels.append(f"Attr {i+1}")
-                elif i < n_a + n_o:
-                    query_labels.append(f"Obj {i - n_a + 1}")
-                else:
-                    idx = i - n_a - n_o
-                    query_labels.append(f"Eps {idx+1}" if idx < 50 else f"Delta {idx - 50 + 1}")
-                query_cells.append(split_multiscale(all_q[i], nl, ppl))
+            for i in range(q.shape[0]):
+                query_labels.append(f"{group} {i + 1}")
+                query_cells.append(split_multiscale(q[i], nl, ppl))
 
             preset_per_query_grid(
-                os.path.join(output_dir, f"{prefix}_per_query_attention.pdf"),
+                os.path.join(output_dir, f"{prefix}_query_{group}.pdf"),
                 img_path, query_cells,
                 query_labels=query_labels, row_labels=vit_names)
 
@@ -334,116 +312,6 @@ def generate_all_visualizations(model, dataloader, device: torch.device,
     print(f"[Visualizer] Generated {count} sample visualizations in {vis_dir}")
 
 
-# ================================================================
-#  Legacy backward-compat API (used by old scripts)
-# ================================================================
-def save_feature_map(feat, path, title=None, cmap=None):
-    if cmap is None:
-        from utils.attnviz import CMAP_FEATURE as cmap
-    preset_feature_grid(path, feat, title=title or "Feature Map")
-
-
-def save_prediction_with_attention(img_path, save_path, attn_map=None,
-                                    target_caption="", pred_caption="", alpha=0.55):
-    preset_overlay_grid(save_path, img_path,
-                         [attn_map if attn_map is not None else np.zeros(49)],
-                         title=f"Target: {target_caption}" + (f" | Pred: {pred_caption}" if pred_caption else ""))
-
-
-def save_comprehensive_view(img_path, save_path, feature_map=None, attn_map=None,
-                             target_caption="", pred_caption="", alpha=0.55):
-    preset_comprehensive_grid(save_path, img_path,
-                               feat_data=feature_map, attn_data=attn_map,
-                               title=f"Target: {target_caption}" + (f" | Pred: {pred_caption}" if pred_caption else ""))
-
-
-def save_multihead_attention(attn, img_path, save_path, token_idx=0, layer_name="", ncols=4, alpha=0.55):
-    """Legacy compat — simplified. Use preset_per_query_grid for full functionality."""
-    a = to_numpy(attn)
-    if a.ndim == 4:
-        a = a[0]
-    n_heads = a.shape[0]
-    cells = [a[h, token_idx, :] for h in range(n_heads)]
-    labels = [f"Head {h+1}" for h in range(n_heads)]
-    preset_overlay_grid(save_path, img_path, cells, row_labels=labels,
-                         title=f"Multi-Head — {layer_name}" if layer_name else "Multi-Head")
-
-
-def save_layerwise_attention(attn_list, img_path, save_path, layer_names=None, ncols=3, alpha=0.55):
-    dec_names = layer_names or [f"Layer {i+1}" for i in range(len(attn_list))]
-    preset_overlay_grid(save_path, img_path,
-                         [to_numpy(t) for t in attn_list],
-                         row_labels=dec_names, title="Layer-wise Attention")
-
-
-def save_per_query_attention(attn_a, img_path, save_path, attn_o=None, query_labels=None, ncols=5, alpha=0.55):
-    """Legacy compat — single-row version."""
-    a = to_numpy(attn_a[0].mean(dim=0))
-    n_a = a.shape[0]
-    if attn_o is not None:
-        o = to_numpy(attn_o[0].mean(dim=0))
-        all_q = np.concatenate([a, o], axis=0)
-        n_o = o.shape[0]
-    else:
-        all_q = a
-        n_o = 0
-
-    # Build labels
-    labels = []
-    for i in range(all_q.shape[0]):
-        if i < n_a:
-            labels.append(f"Attr {i+1}")
-        else:
-            labels.append(f"Obj {i - n_a + 1}")
-
-    max_show = min(len(labels), 50)
-    step = max(1, len(labels) // max_show)
-    selected = all_q[::step][:max_show]
-    sel_labels = (labels[::step][:max_show] if query_labels is None else query_labels[:max_show])
-
-    # Wrap as list-of-lists with 1 row
-    query_data = [[s] for s in selected]
-    preset_per_query_grid(save_path, img_path, query_data,
-                           query_labels=sel_labels, row_labels=["Attn"])
-
-
-def save_text_patch_attention(attn, img_path, save_path, words, ncols=5, alpha=0.55):
-    a = to_numpy(attn)
-    if a.ndim == 4:
-        a = a[0]
-    a = a.mean(dim=0)  # average heads
-    nw = min(len(words), a.shape[0])
-    img = load_image(img_path)
-    V = a.shape[1]
-    img_toks = V - 1 if V > 1 else V
-
-    cells = []
-    for wi in range(nw):
-        cells.append(a[wi, :img_toks])
-    preset_overlay_grid(save_path, img_path, cells, row_labels=words[:nw],
-                         title="Text-to-Image Cross-Attention")
-
-
-def save_qsf_selection_attention(*args, **kwargs):
-    pass  # QSF not used in current QuadDec path
-
-
-def save_attention_statistics(attn_list, save_path, labels=None):
-    preset_histograms(save_path, attn_list, labels=labels)
-
-
-def save_channel_feature_maps(feat, save_path, num_channels=16, ncols=4, title="Channel-wise"):
-    f = to_numpy(feat)
-    if f.ndim == 4:
-        f = f[0]
-    C = f.shape[0]
-    step = max(1, C // num_channels)
-    sel = f[::step][:num_channels]
-    labels = [f"Ch {i*step+1}" for i in range(len(sel))]
-    preset_feature_grid(save_path, [sel[i] for i in range(len(sel))],
-                         col_labels=labels, title=title)
-
-
 def plot_loss_history(history, output_dir, is_eval=False):
     """Plot loss curves (unchanged, kept for compatibility)."""
     import json
@@ -497,8 +365,3 @@ def _vit_names(layer_indices: list) -> list:
         actual = idx if idx >= 0 else 12 + idx
         names.append(f"ViT L{actual + 1}")
     return names
-
-
-# Legacy aliases
-prepare_visual_data_from_model = prepare_visual_data
-generate_paper_visualizations = generate_visualizations

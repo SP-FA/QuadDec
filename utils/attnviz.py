@@ -1,30 +1,3 @@
-"""
-============================================================
-AttnViz — Portable Attention / Feature Map Visualization
-============================================================
-Zero-dependency-on-model visualization toolkit.
-Only requires: numpy, matplotlib, PIL, cv2.
-
-Can be copied directly into any project that needs to
-visualize attention weights or feature maps overlaid on images.
-
-Usage:
-    from attnviz import GridCanvas, preset_overlay_grid, split_multiscale
-
-    # Single image + attention overlay per layer
-    data = split_multiscale(attn_weights, num_layers=6, patches_per_layer=49)
-    preset_overlay_grid("out.pdf", "img.jpg", data,
-                         row_labels=["L1",...,"L6"])
-
-    # Per-query attention grid (queries × layers)
-    preset_per_query_grid("out.pdf", "img.jpg", query_data,
-                           query_labels=["Attr 1", "Obj 1", ...],
-                           row_labels=["ViT L2", ...])
-
-Author: QuadDec Team
-License: MIT
-============================================================
-"""
 from __future__ import annotations
 
 import os, math
@@ -224,42 +197,42 @@ def add_colorbar(fig, ax, im, label: str = "", fontsize: int = 7):
 # ============================================================
 #  Presets — high-level visualization recipes (~25 lines each)
 # ============================================================
-def preset_feature_grid(save_path: str,
-                         data: Union[np.ndarray, list],
-                         row_labels: Optional[list] = None,
-                         col_labels: Optional[list] = None,
-                         title: str = "Feature Maps",
-                         cmap=CMAP_FEATURE):
-    """Grid of 2D heatmaps. data can be 1D array or per-cell list."""
-    if isinstance(data, list):
-        cells = data
-    else:
-        cells = [data]
+# def preset_feature_grid(save_path: str,
+#                          data: Union[np.ndarray, list],
+#                          row_labels: Optional[list] = None,
+#                          col_labels: Optional[list] = None,
+#                          title: str = "Feature Maps",
+#                          cmap=CMAP_FEATURE):
+#     """Grid of 2D heatmaps. data can be 1D array or per-cell list."""
+#     if isinstance(data, list):
+#         cells = data
+#     else:
+#         cells = [data]
 
-    n = len(cells)
-    ncols = min(n, 3)
-    nrows = math.ceil(n / ncols)
+#     n = len(cells)
+#     ncols = min(n, 3)
+#     nrows = math.ceil(n / ncols)
 
-    canvas = GridCanvas(nrows, ncols, figsize_per_cell=(5.0, 4.5),
-                        suptitle=title, tight_layout_pad=0.8)
+#     canvas = GridCanvas(nrows, ncols, figsize_per_cell=(5.0, 4.5),
+#                         suptitle=title, tight_layout_pad=0.8)
 
-    # Shared color scale
-    all_vals = np.concatenate([to_numpy(c).flatten() for c in cells])
-    vmin, vmax = all_vals.min(), all_vals.max()
+#     # Shared color scale
+#     all_vals = np.concatenate([to_numpy(c).flatten() for c in cells])
+#     vmin, vmax = all_vals.min(), all_vals.max()
 
-    for i in range(n):
-        r, c = divmod(i, ncols)
-        ax = canvas[r, c]
-        ax.axis("off")
-        render_heatmap(ax, cells[i], cmap=cmap, vmin=vmin, vmax=vmax)
-        if col_labels and i < len(col_labels):
-            ax.set_title(col_labels[i], fontsize=9, pad=2)
+#     for i in range(n):
+#         r, c = divmod(i, ncols)
+#         ax = canvas[r, c]
+#         ax.axis("off")
+#         render_heatmap(ax, cells[i], cmap=cmap, vmin=vmin, vmax=vmax)
+#         if col_labels and i < len(col_labels):
+#             ax.set_title(col_labels[i], fontsize=9, pad=2)
 
-    if row_labels:
-        for r in range(nrows):
-            canvas.set_row_label(r, row_labels[r] if r < len(row_labels) else "")
-    canvas.hide_unused(n)
-    canvas.save(save_path)
+#     if row_labels:
+#         for r in range(nrows):
+#             canvas.set_row_label(r, row_labels[r] if r < len(row_labels) else "")
+#     canvas.hide_unused(n)
+#     canvas.save(save_path)
 
 
 def preset_overlay_grid(save_path: str,
