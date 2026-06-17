@@ -20,10 +20,12 @@ class DETREncoderBlock(nn.Module):
         self.add_norm = AddNorm(dim, dropout)
         self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
 
-    def forward(self, x):
-        x2 = self.self_attn(x, x, x)[0]
+    def forward(self, x, return_attn=False):
+        x2, attn_weights = self.self_attn(x, x, x)
         x = self.add_norm(x, x2)
         x = self.ffn(x)
+        if return_attn:
+            return x, attn_weights
         return x
 
 
@@ -47,7 +49,18 @@ class DETREncoder(nn.Module):
         )
         self.layers = clone_layers(encoder_layer, num_layers)
 
-    def forward(self, x):
-        """返回未被归一化的特征图"""
-        for layer in self.layers: x = layer(x)
+    def forward(self, x, return_attention=False):
+        """
+        返回未被归一化的特征图。
+        return_attention=True 时返回 (output, attn_list)
+        """
+        attn_list = []
+        for layer in self.layers:
+            if return_attention:
+                x, attn = layer(x, return_attn=True)
+                attn_list.append(attn)
+            else:
+                x = layer(x)
+        if return_attention:
+            return x, attn_list
         return x

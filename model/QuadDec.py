@@ -61,7 +61,7 @@ class QuadDec4Img(nn.Module):
         self.register_buffer("vocab_t_o", t_o, persistent=False)
         self.register_buffer("vocab_t_c", t_c, persistent=False)
     
-    def forward(self, batch):
+    def forward(self, batch, return_attention=False):
         image = batch["image"].to(next(self.parameters()).device)
         img_cls, img_feat = self.backbone.encode_image(image.type(self.backbone.dtype))
         img_cls = img_cls.unsqueeze(1)
@@ -78,7 +78,10 @@ class QuadDec4Img(nn.Module):
         d_start = e_end
         d_end = d_start + self.d_q
 
-        intermediate = self.decoder(img_feat)
+        if return_attention:
+            intermediate, attn_list = self.decoder(img_feat, return_attention=True)
+        else:
+            intermediate = self.decoder(img_feat)
         if self.auxiliary:
             output = []
             for i in intermediate:
@@ -96,10 +99,14 @@ class QuadDec4Img(nn.Module):
             epsilon = self.pred_epsilon(output[:, e_start:e_end, :])
             delta = self.pred_delta(output[:, d_start:, :])
             output = torch.cat([a, o, epsilon, delta], dim=1)  # [B, 4, C]
-        return {
+        result = {
             # "feat": feat_cls,
             "output": output,
         }
+        if return_attention:
+            result["attention"] = attn_list
+            result["img_feat"] = img_feat
+        return result
 
 
 class QuadDec4Text(nn.Module):
@@ -224,7 +231,7 @@ class QuadDec(nn.Module):
         self.text.set_vocab_embeddings(vocab_embed)
         self.image.set_vocab_embeddings(vocab_embed)
     
-    def forward(self, batch, delta_only=False):
+    def forward(self, batch, delta_only=False, return_attention=False):
         # if delta_only:
             # return self.text.infer_delta(batch)
         # if self.training:
@@ -232,9 +239,14 @@ class QuadDec(nn.Module):
         # else:
             # res_t = {"output": None}
         res_t = {"output": None}
-        res_v = self.image(batch)
-        return {
+        res_v = self.image(batch, return_attention=return_attention)
+        result = {
             "output_t": res_t["output"],
             "output_v": res_v["output"],
         }
+        if return_attention:
+            result["attention"] = res_v.get("attention", [])
+            result["img_feat"] = res_v.get("img_feat", None)
+            result["img_paths"] = batch.get("image_paths", [])
+        return result
   

@@ -83,13 +83,13 @@ def main(rank, world_size, cfg):
     
     if rank == 0:
         logger.info(
-            f"train all set size: {len(eval_dataset.vocab["train_pair"]["set"])}\n"
-            f"test  all set size: {len(eval_dataset.vocab["test_pair" ]["set"])}\n"
-            f"val   all set size: {len(eval_dataset.vocab["val_pair"  ]["set"])}\n"
-            f"all   all set size: {len(eval_dataset.vocab["all_pair" ]["set"])}\n"
-            f"train data number: {len(eval_dataset.data_info["train"])}\n"
-            f"test  data number: {len(eval_dataset.data_info["test" ])}\n"
-            f"val   data number: {len(eval_dataset.data_info["val"  ])}\n"
+            f"train all set size: {len(eval_dataset.vocab['train_pair']['set'])}\n"
+            f"test  all set size: {len(eval_dataset.vocab['test_pair'  ]['set'])}\n"
+            f"val   all set size: {len(eval_dataset.vocab['val_pair'  ]['set'])}\n"
+            f"all   all set size: {len(eval_dataset.vocab['all_pair' ]['set'])}\n"
+            f"train data number: {len(eval_dataset.data_info['train'])}\n"
+            f"test  data number: {len(eval_dataset.data_info['test' ])}\n"
+            f"val   data number: {len(eval_dataset.data_info['val'  ])}\n"
         )
     train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
     train_dataloader = DataLoader(

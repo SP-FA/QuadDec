@@ -46,11 +46,12 @@ class DETRDecoderBlock(nn.Module):
             nn.Linear(dim, dim),
         )
 
-    def forward(self, feat, query, mask=None):
+    def forward(self, feat, query, mask=None, return_attn=False):
         """
         Args:
             feat: [B, M, C], 特征图
             query: [B, N, C] 可学习查询向量
+            return_attn: if True, return (output, attn_dict)
         """
         query = F.normalize(query, dim=-1)
         B, N, C = query.shape
@@ -106,7 +107,7 @@ class DETRDecoderBlock(nn.Module):
         # 独立 cross-attention：a 和 o 各自独立地从图像特征中提取信息
         x_a, attn_a = self.cross_attn(q_a, feat, feat)  # [B, a_q, C]
         x_o, attn_o = self.cross_attn(q_o, feat, feat)  # [B, o_q, C]
-        x_ao = torch.cat([x_a, x_o], dim=1)              # [B, a_q+o_q, C]
+        x_ao = torch.cat([x_a, x_o], dim=1)             # [B, a_q+o_q, C]
 
         # ---- 3. bias computation for epsilon and delta ----
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)       # [B, num_heads, 1, M]
@@ -127,9 +128,10 @@ class DETRDecoderBlock(nn.Module):
 
         q_ed = torch.cat([q_e, q_d], dim=1)
         if not self.p_block_eps:
-            x_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)[0]
+            x_ed, attn_ed = self.cross_attn(q_ed, feat, feat, bias=bias_ed)
         else:
-            x_ed = self.cross_attn(q_ed, feat, feat)[0]
+            x_ed, attn_ed = self.cross_attn(q_ed, feat, feat)
+            attn_ed = attn_ed  # (B, H, e_q+d_q, M)
 
         # ---- 4. δ 残差减法 ----
         x_e = x_ed[:, :self.e_q, :]    # [B, e_q, C]
@@ -145,6 +147,12 @@ class DETRDecoderBlock(nn.Module):
         x_cross = torch.cat([x_ao, x_e, x_d], dim=1)           # [B, N, C]
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)
+
+        if return_attn:
+            return query, dict(
+                attn_a=attn_a, attn_o=attn_o, attn_ed=attn_ed,
+                bias_e=bias_e, bias_d=bias_d,
+            )
         return query
 
 
@@ -186,17 +194,24 @@ class DETRDecoder(nn.Module):
         dim = decoder_layer.cross_attn.dim
         self.norm = nn.LayerNorm(dim)
     
-    def forward(self, feat):
+    def forward(self, feat, return_attention=False):
         feat = feat.detach()
         B = feat.shape[0]
         x = self.query.weight
         x = x.unsqueeze(0).expand(B, -1, -1)
 
         intermediate = []
+        attn_list = []
         for layer in self.layers:
-            x = layer(feat, x)
+            if return_attention:
+                x, attn_dict = layer(feat, x, return_attn=True)
+                attn_list.append(attn_dict)
+            else:
+                x = layer(feat, x)
             intermediate.append(self.norm(x))
         intermediate = torch.stack(intermediate)
+        if return_attention:
+            return intermediate, attn_list
         return intermediate
 
 
