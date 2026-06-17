@@ -189,6 +189,7 @@ class CLIP2(nn.Module):
         use_adapter=False,
         adapter_dim=64,
         adapter_dropout=0.1,
+        finetune_layers=0,
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
@@ -206,8 +207,17 @@ class CLIP2(nn.Module):
         self.layer_indices = layer_indices
         self.num_layers = len(list(self.clip.visual.transformer.resblocks))
         
+        # 冻结所有 CLIP 参数
         for p in self.parameters():
             p.requires_grad = False
+
+        # Partial Fine-tuning: 解冻 ViT 最后 K 层
+        self.finetune_layers = finetune_layers
+        if finetune_layers > 0:
+            start_layer = max(0, self.num_layers - finetune_layers)
+            for i in range(start_layer, self.num_layers):
+                for p in self.clip.visual.transformer.resblocks[i].parameters():
+                    p.requires_grad = True
 
         # Adapter 参数高效微调
         self.use_adapter = use_adapter
@@ -223,9 +233,14 @@ class CLIP2(nn.Module):
     
     def train(self, mode: bool=True):
         """
-        覆盖父类的 train 方法。防止模型的 dropout 和 batchnorm 层在训练时行为不一致
+        覆盖父类的 train 方法。但允许解冻的层进入训练模式
         """
         self.clip.eval()
+        # 将解冻的层设为训练模式，使其 dropout / layernorm 正确工作
+        if self.finetune_layers > 0 and mode:
+            start_layer = max(0, self.num_layers - self.finetune_layers)
+            for i in range(start_layer, self.num_layers):
+                self.clip.visual.transformer.resblocks[i].train(mode)
         super().train(mode)
         return self
 

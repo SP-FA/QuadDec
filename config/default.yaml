@@ -21,6 +21,11 @@ use_adapter: true       # 是否启用 adapter 微调
 adapter_dim: 64          # adapter bottleneck 维度
 adapter_dropout: 0.1     # adapter 内部 dropout
 
+# partial fine-tuning: 解冻 ViT 的最后 K 层进行全参数微调
+# 0 = 使用 adapter（如果 use_adapter=true）或完全冻结
+# 建议值: 2~4（最后2~4层的 MHA + FFN 全部可训练）
+finetune_layers: 3      # 解冻最后 N 层 ViT transformer blocks
+
 dim: 512
 dim_ffn: 1024
 dropout: 0.1
