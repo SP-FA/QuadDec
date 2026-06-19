@@ -68,11 +68,13 @@ def train_one_epoch(
                     f"lr: {optimizer.param_groups[0]['lr']:.6f} "
                 )
 
-        # ★ 在训练循环内按 vis_freq（每 N 个 epoch）触发可视化 ★
-        if vis_state is not None and rank == 0:
+        # ★ All ranks must participate in the FSDP vis forward to keep
+        # NCCL collectives in sync. Only rank 0 saves results internally.
+        if vis_state is not None:
             vis_freq = getattr(cfg, "vis_freq", -1)
             if vis_freq > 0 and E % vis_freq == 0 and i == 0:
-                vis_state["last_vis_epoch"] = E
+                if rank == 0:
+                    vis_state["last_vis_epoch"] = E
                 _run_training_vis(model, batch, cfg, E, rank)
 
     elapsed = logger1.stop_timer(rank, "train time")

@@ -122,20 +122,20 @@ class DETRDecoderBlock(nn.Module):
 
         # ---- 2. cross-attention for a and o ----
         # 独立 cross-attention：a 和 o 各自使用独立的投影权重，从图像特征中提取信息
-        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)  # [B, a_q, C], [B, num_heads, N_a, M]
+        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)  # [B, a_q, C], [B, h, a_q, M]
         x_o, attn_o = self.cross_attn_o(q_o, feat, feat)  # [B, o_q, C]
         x_ao = torch.cat([x_a, x_o], dim=1)               # [B, a_q+o_q, C]
 
         # ---- 3. bias computation for epsilon and delta ----
-        a_attn_pool = attn_a.mean(dim=2, keepdim=True)       # [B, num_heads, 1, M]
-        o_attn_pool = attn_o.mean(dim=2, keepdim=True)       # [B, num_heads, 1, M]
-        overlap_attn = torch.min(a_attn_pool, o_attn_pool)   # [B, num_heads, 1, M]
+        a_attn_pool = attn_a.mean(dim=2, keepdim=True)       # [B, h, 1, M]
+        o_attn_pool = attn_o.mean(dim=2, keepdim=True)       # [B, h, 1, M]
+        overlap_attn = torch.min(a_attn_pool, o_attn_pool)   # [B, h, 1, M]
         overlap_attn = overlap_attn / (overlap_attn.sum(dim=-1, keepdim=True) + 1e-8)
 
         temp = 0.5
         bias_e = torch.log(overlap_attn.clamp(min=1e-6)) * temp  # [B, h, 1, M]
 
-        ignore_attn = 1.0 - torch.max(attn_a, attn_o)            # [B, num_heads, 1, M]
+        ignore_attn = 1.0 - torch.max(attn_a, attn_o)            # [B, h, 1, M]
         ignore_attn = ignore_attn / (ignore_attn.sum(dim=-1, keepdim=True) + 1e-8)
         bias_d = torch.log(ignore_attn.clamp(min=1e-6)) * temp
 

@@ -184,40 +184,40 @@ class QuadDec4Img(nn.Module):
 #             "output": output,
 #         }
     
-#     def infer_delta(self, vocab_t_c):
-#         """Inference with only delta, for evaluation
+    def infer_delta(self, vocab_t_c):
+        """Inference with only delta, for evaluation
         
-#         Args:
-#             vocab_t_c: [K_c, C], text embeddings for pairs
+        Args:
+            vocab_t_c: [K_c, C], text embeddings for pairs
 
-#         Returns:
-#             all_output: [K_c, C], 所有的 delta_t
-#         """
-#         K_c = vocab_t_c.shape[0]
-#         all_pairs = torch.arange(K_c, device=self.vocab_t_c.device)
+        Returns:
+            all_output: [K_c, C], 所有的 delta_t
+        """
+        K_c = vocab_t_c.shape[0]
+        all_pairs = torch.arange(K_c, device=self.vocab_t_c.device)
 
-#         a_start = 0
-#         a_end = self.a_q
-#         o_start = a_end
-#         o_end = o_start + self.o_q
-#         e_start = o_end
-#         e_end = e_start + self.e_q
-#         d_start = e_end
-#         d_end = d_start + self.d_q
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
         
-#         all_output = []
-#         with torch.no_grad():
-#             for b_start in range(0, K_c, self.B):
-#                 b_end = min(b_start + self.B, K_c)
-#                 batch_pairs = all_pairs[b_start:b_end]
-#                 batch_t_c = vocab_t_c[batch_pairs]  # [B, C]
-#                 batch_t_c = batch_t_c.unsqueeze(1)  # [B, 1, C]
-#                 intermediate = self.decoder(batch_t_c)
-#                 output = intermediate[-1, :, d_start:, :]
-#                 delta = self.pred_delta(output)
-#                 all_output.append(delta.squeeze(1))
-#         all_output = torch.cat(all_output, dim=0)  # [K_c, C]
-#         return all_output
+        all_output = []
+        with torch.no_grad():
+            for b_start in range(0, K_c, self.B):
+                b_end = min(b_start + self.B, K_c)
+                batch_pairs = all_pairs[b_start:b_end]
+                batch_t_c = vocab_t_c[batch_pairs]  # [B, C]
+                batch_t_c = batch_t_c.unsqueeze(1)  # [B, 1, C]
+                intermediate = self.decoder(batch_t_c)
+                output = intermediate[-1, :, d_start:, :]
+                delta = self.pred_delta(output)
+                all_output.append(delta.squeeze(1))
+        all_output = torch.cat(all_output, dim=0)  # [K_c, C]
+        return all_output
 
 
 class QuadDec(nn.Module):

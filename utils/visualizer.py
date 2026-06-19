@@ -91,8 +91,7 @@ def prepare_visual_data(res: Dict, batch, sample_idx: int = 0,
     # raw attention (last decoder layer)
     if attn_list and isinstance(attn_list[-1], dict):
         last = attn_list[-1]
-        d["dec_raw"] = {k: last.get(k) for k in ("attn_a", "attn_o", "attn_e", "attn_d")
-                        if last.get(k) is not None}
+        d["dec_raw"] = {k: v for k, v in last.items()}
     else:
         d["dec_raw"] = None
 
@@ -209,10 +208,11 @@ def generate_visualizations(data: Dict, output_dir: str, prefix: str = "sample")
 def generate_training_visualizations(model, batch, output_dir: str,
                                       epoch: int, max_samples: int = 2,
                                       rank: int = 0):
-    """Called inside train_one_epoch. Only rank 0 draws."""
-    if rank != 0:
-        return
-
+    """
+    Called inside train_one_epoch.
+    IMPORTANT: All ranks MUST participate in the FSDP forward pass to avoid
+    NCCL collective desync. Only rank 0 processes and saves visual results.
+    """
     paths = batch.get("image_paths", [])
     if not paths:
         return
@@ -222,8 +222,9 @@ def generate_training_visualizations(model, batch, output_dir: str,
     if ns == 0:
         return
 
-    vis_dir = os.path.join(output_dir, VIS_DIR_NAME, f"epoch_{epoch:03d}")
-    os.makedirs(vis_dir, exist_ok=True)
+    if rank == 0:
+        vis_dir = os.path.join(output_dir, VIS_DIR_NAME, f"epoch_{epoch:03d}")
+        os.makedirs(vis_dir, exist_ok=True)
 
     for j in range(ns):
         img_path = paths[j]
@@ -240,12 +241,18 @@ def generate_training_visualizations(model, batch, output_dir: str,
             elif not isinstance(v, (torch.Tensor, list)):
                 single[k] = v
 
+        # ★ All ranks run the FSDP forward to keep collectives in sync
         with torch.no_grad():
             try:
                 res = model(single, return_attention=True)
             except Exception as e:
-                print(f"[Visualizer] Forward failed: {e}")
+                if rank == 0:
+                    print(f"[Visualizer] Forward failed: {e}")
                 continue
+
+        # Only rank 0 processes and saves
+        if rank != 0:
+            continue
 
         data = prepare_visual_data(res, single, sample_idx=0)
         data["target"] = f"Epoch_{epoch:03d}_" + data.get("target", "")
