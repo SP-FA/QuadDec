@@ -70,8 +70,22 @@ class DETRDecoderBlock(nn.Module):
 
         # ---- BMP-Net inspired probabilistic blocking ----
         if self.training:
-            block_ao = torch.rand(1, device=query.device).item() < self.p_block_ao
-            block_eps = torch.rand(1, device=query.device).item() < self.p_block_eps
+            import torch.distributed as dist
+            # Synchronize random decision across all ranks to avoid
+            # different computation graphs causing NCCL collective timeout in FSDP.
+            # Rank 0 generates the seed, all ranks broadcast and use the same seed.
+            if dist.is_initialized():
+                seed = torch.randint(0, 2**31, (1,), device=query.device)
+                dist.broadcast(seed, src=0)
+                # Save/restore RNG state to avoid side effects
+                rng_state = torch.get_rng_state()
+                torch.manual_seed(seed.item())
+                block_ao = torch.rand(1, device=query.device).item() < self.p_block_ao
+                block_eps = torch.rand(1, device=query.device).item() < self.p_block_eps
+                torch.set_rng_state(rng_state)
+            else:
+                block_ao = torch.rand(1, device=query.device).item() < self.p_block_ao
+                block_eps = torch.rand(1, device=query.device).item() < self.p_block_eps
         else:
             block_ao = False
             block_eps = False
@@ -108,9 +122,9 @@ class DETRDecoderBlock(nn.Module):
 
         # ---- 2. cross-attention for a and o ----
         # 独立 cross-attention：a 和 o 各自使用独立的投影权重，从图像特征中提取信息
-        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)  # [B, a_q, C]
+        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)  # [B, a_q, C], [B, num_heads, N_a, M]
         x_o, attn_o = self.cross_attn_o(q_o, feat, feat)  # [B, o_q, C]
-        x_ao = torch.cat([x_a, x_o], dim=1)              # [B, a_q+o_q, C]
+        x_ao = torch.cat([x_a, x_o], dim=1)               # [B, a_q+o_q, C]
 
         # ---- 3. bias computation for epsilon and delta ----
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)       # [B, num_heads, 1, M]
@@ -131,10 +145,10 @@ class DETRDecoderBlock(nn.Module):
         # ---- 4. cross-attention for epsilon and delta ----
         # epsilon 和 delta 各自使用独立的投影权重
         if not self.p_block_eps:
-            x_e = self.cross_attn_e(q_e, feat, feat, bias=bias_e_full)[0]
+            x_e, attn_e = self.cross_attn_e(q_e, feat, feat, bias=bias_e_full)
         else:
-            x_e = self.cross_attn_e(q_e, feat, feat)[0]
-        x_d = self.cross_attn_d(q_d, feat, feat, bias=bias_d_full)[0]
+            x_e, attn_e = self.cross_attn_e(q_e, feat, feat)
+        x_d, attn_d = self.cross_attn_d(q_d, feat, feat, bias=bias_d_full)
 
         # ---- 5. δ 残差减法 ----
         delta_influence = x_d.mean(dim=1)                      # [B, C]
@@ -151,7 +165,8 @@ class DETRDecoderBlock(nn.Module):
         if return_attn:
             return query, dict(
                 attn_a=attn_a, attn_o=attn_o,
-                bias_e=bias_e, bias_d=bias_d,
+                attn_e=attn_e, attn_d=attn_d,
+                bias_e=bias_e_full, bias_d=bias_d_full,
             )
         return query
 

@@ -1,4 +1,4 @@
 from model.clip import CLIP, CLIP2
 from model.DETR.encoder import DETREncoder
 from model.DETR.decoder import DETRDecoder
-from model.QuadDec import QuadDec, QuadDec4Text
+from model.QuadDec import QuadDec  # , QuadDec4Text

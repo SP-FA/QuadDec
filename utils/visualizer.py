@@ -178,9 +178,9 @@ def generate_visualizations(data: Dict, output_dir: str, prefix: str = "sample")
         raw = data["dec_raw"]
 
         # Build per-query list-of-lists
-        for group in ["attn_a", "attn_o", "attn_e", "attn_d"]:
-            if group in raw and raw[group] is not None:
-                q = to_numpy(raw[group][0].mean(dim=0))  # (Q_a, M)
+        for group in raw.keys():
+            if raw[group] is None: continue
+            q = to_numpy(raw[group][0].mean(dim=0))  # (Q_a, M)
 
             query_labels = []
             query_cells = []

@@ -228,7 +228,7 @@ class QuadDec(nn.Module):
         self.backbone = self.image.backbone
     
     def set_vocab_embeddings(self, vocab_embed):
-        self.text.set_vocab_embeddings(vocab_embed)
+        # self.text.set_vocab_embeddings(vocab_embed)
         self.image.set_vocab_embeddings(vocab_embed)
     
     def forward(self, batch, delta_only=False, return_attention=False):
