@@ -17,6 +17,7 @@ def train_one_epoch(
     rank,
     E,
     cfg,
+    vis_state=None,
 ):
     model.train()
     criterion.train()
@@ -66,6 +67,14 @@ def train_one_epoch(
                     f"batch time: {elapsed:.3f}s "
                     f"lr: {optimizer.param_groups[0]['lr']:.6f} "
                 )
+
+        # ★ 在训练循环内按 vis_freq（每 N 个 epoch）触发可视化 ★
+        if vis_state is not None and rank == 0:
+            vis_freq = getattr(cfg, "vis_freq", -1)
+            if vis_freq > 0 and E % vis_freq == 0 and i == 0:
+                vis_state["last_vis_epoch"] = E
+                _run_training_vis(model, batch, cfg, E, rank)
+
     elapsed = logger1.stop_timer(rank, "train time")
 
     avg_loss = 0
@@ -78,6 +87,41 @@ def train_one_epoch(
             f"    Train time: {elapsed:.3f}"
         )
     return avg_loss
+
+
+def _run_training_vis(model, batch, cfg, epoch: int, rank: int):
+    """
+    在训练循环内执行可视化前向并生成热力图。
+
+    为避免 FSDP 状态冲突，使用 no_grad + 独立前向。
+    仅 rank 0 调用此函数。
+    """
+    from utils.visualizer import generate_training_visualizations
+
+    vis_samples = getattr(cfg, "vis_samples", 2)
+    output_dir = getattr(cfg, "output_dir", "./output")
+
+    # 构建 vis_samples 个样本的子 batch
+    vis_batch = {}
+    for k, v in batch.items():
+        if isinstance(v, torch.Tensor):
+            vis_batch[k] = v[:vis_samples]
+        elif isinstance(v, list):
+            vis_batch[k] = v[:vis_samples]
+        else:
+            vis_batch[k] = v
+
+    try:
+        generate_training_visualizations(
+            model=model,
+            batch=vis_batch,
+            output_dir=output_dir,
+            epoch=epoch,
+            max_samples=vis_samples,
+            rank=rank,
+        )
+    except Exception as e:
+        logger1.warning(f"[Vis] Visualization at epoch {epoch} failed: {e}")
 
 
 def evaluate(

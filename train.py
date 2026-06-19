@@ -182,6 +182,9 @@ def main(rank, world_size, cfg):
 
     if rank == 0: logger.info(f"Start training on {world_size} GPUs with FSDP...")
 
+    # ★ 初始化可视化状态（用于在训练循环内按步频触发可视化） ★
+    vis_state = {"last_vis_step": -1} if cfg.get("vis_freq", -1) > 0 else None
+
     for E in range(start_epoch, cfg.epochs):
         train_sampler.set_epoch(E)
         eval_sampler.set_epoch(E)
@@ -194,6 +197,7 @@ def main(rank, world_size, cfg):
             E=E,
             rank=rank,
             cfg=cfg,
+            vis_state=vis_state,
         )
         scheduler.step()
         if rank == 0:
@@ -239,80 +243,7 @@ def main(rank, world_size, cfg):
     if len(history) > 0 and rank == 0:
         plot_loss_history(history, cfg.output_dir)
 
-    # 生成论文可视化
-    if cfg.get("vis", False) and rank == 0:
-        logger.info("Generating paper visualizations...")
-        generate_paper_visualizations(fsdp_model, eval_dataset, cfg, rank)
-
     dist.destroy_process_group()
-
-
-def generate_paper_visualizations(model, eval_dataset, cfg, rank):
-    """生成论文级可视化：特征图热力图 + 注意力叠加图"""
-    from utils.visualizer import generate_paper_visualizations as gen_vis
-
-    if rank != 0:
-        return
-
-    vis_dir = os.path.join(cfg.output_dir, "paper_visualizations")
-    os.makedirs(vis_dir, exist_ok=True)
-
-    # 使用非分布式的 DataLoader 取少量样本
-    from torch.utils.data import DataLoader
-    vis_loader = DataLoader(
-        eval_dataset,
-        batch_size=1,
-        shuffle=False,
-        num_workers=0,
-        collate_fn=eval_dataset.collate_fn if hasattr(eval_dataset, 'collate_fn') else None,
-    )
-
-    model.eval()
-    sample_count = 0
-    max_samples = 8
-
-    for batch in vis_loader:
-        if sample_count >= max_samples:
-            break
-
-        img_path = batch.get("image_paths", [""])[0]
-        if not os.path.exists(img_path):
-            continue
-
-        single_batch = {k: v.to(rank) if isinstance(v, torch.Tensor) else v for k, v in batch.items()}
-
-        with torch.no_grad():
-            res = model(single_batch, return_attention=True)
-
-        target_cap = batch.get("captions", [""])[0] if "captions" in batch else ""
-
-        visual_data = {
-            "img_path": img_path,
-            "target_caption": str(target_cap),
-            "pred_caption": f"Sample {sample_count}",
-            "words": str(target_cap).split() if target_cap else [],
-        }
-
-        # 提取注意力权重
-        if "attention" in res and res["attention"]:
-            attn_a_list = []
-            for a_dict in res["attention"]:
-                if "attn_a" in a_dict:
-                    attn_a_list.append(a_dict["attn_a"])
-            if attn_a_list:
-                visual_data["decoder_attn_list"] = attn_a_list
-
-        # 特征图
-        if "img_feat" in res and res["img_feat"] is not None:
-            visual_data["feature_map"] = res["img_feat"][0].cpu().numpy()
-
-        prefix = f"sample_{sample_count:03d}"
-        gen_vis(visual_data, vis_dir, prefix=prefix)
-        sample_count += 1
-
-        logger.info(f"Generated visualization {sample_count}/{max_samples}")
-
-    logger.info(f"Paper visualizations saved to {vis_dir}")
 
 
 if __name__ == "__main__":

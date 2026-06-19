@@ -186,6 +186,7 @@ class BaseTrainDataset(DatasetSampler):
             "obj_label": obj_label,
             "attr_label": attr_label,
             "pair_label": pair_label,
+            "image_paths": [data["path"] for data in datas],
         }
 
 
@@ -249,4 +250,5 @@ class BaseEvalDataset(DatasetSampler):
             "obj_label": obj_label,
             "attr_label": attr_label,
             "pair_label": pair_label,
+            "image_paths": [data["path"] for data in datas],
         }

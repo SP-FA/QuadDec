@@ -51,6 +51,8 @@ gpus: "0,1"  # list of GPU ids to use for training
 
 print_freq: 100
 save_freq: 10
+vis_freq: 10       # 每隔多少个 epoch 生成注意力热力图可视化（-1 禁用）
+vis_samples: 2     # 每次可视化生成的样本数
 output_dir: "./output"
 resume:
 
