@@ -127,17 +127,23 @@ class DETRDecoderBlock(nn.Module):
         x_ao = torch.cat([x_a, x_o], dim=1)               # [B, a_q+o_q, C]
 
         # ---- 3. bias computation for epsilon and delta ----
-        a_attn_pool = attn_a.mean(dim=2, keepdim=True)       # [B, h, 1, M]
-        o_attn_pool = attn_o.mean(dim=2, keepdim=True)       # [B, h, 1, M]
-        overlap_attn = torch.min(a_attn_pool, o_attn_pool)   # [B, h, 1, M]
-        overlap_attn = overlap_attn / (overlap_attn.sum(dim=-1, keepdim=True) + 1e-8)
+        attn_ao = torch.cat([attn_a, attn_o], dim=2)
+        attn_ao = attn_ao.mean(dim=2, keepdim=True)
+        attn_ao_max = attn_ao.max()
+        # overlap_attn = attn_ao / (attn_ao.sum(dim=-1, keepdim=True) + 1e-8)
+        # a_attn_pool = attn_a.mean(dim=2, keepdim=True)       # [B, h, 1, M]
+        # o_attn_pool = attn_o.mean(dim=2, keepdim=True)       # [B, h, 1, M]
+        # overlap_attn = torch.min(a_attn_pool, o_attn_pool)   # [B, h, 1, M]
+        # overlap_attn = overlap_attn / (overlap_attn.sum(dim=-1, keepdim=True) + 1e-8)
 
-        temp = 0.5
-        bias_e = torch.log(overlap_attn.clamp(min=1e-6)) * temp  # [B, h, 1, M]
+        # temp = 0.5
+        # bias_e = torch.log(overlap_attn.clamp(min=1e-6))  # [B, h, 1, M]
 
-        ignore_attn = 1.0 - torch.max(attn_a, attn_o)            # [B, h, 1, M]
-        ignore_attn = ignore_attn / (ignore_attn.sum(dim=-1, keepdim=True) + 1e-8)
-        bias_d = torch.log(ignore_attn.clamp(min=1e-6)) * temp
+        # ignore_attn = 1.0 - overlap_attn            # [B, h, 1, M]
+        # ignore_attn = ignore_attn / (ignore_attn.sum(dim=-1, keepdim=True) + 1e-8)
+        # bias_d = torch.log(ignore_attn.clamp(min=1e-6))
+        bias_e = attn_ao
+        bias_d = attn_ao_max - attn_ao
 
         bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)   # [B, h, e_q, M]
         bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)   # [B, h, d_q, M]

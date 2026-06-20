@@ -70,7 +70,7 @@ def train_one_epoch(
 
         # ★ All ranks must participate in the FSDP vis forward to keep
         # NCCL collectives in sync. Only rank 0 saves results internally.
-        if vis_state is not None:
+        if cfg.vis is not None and vis_state is not None:
             vis_freq = getattr(cfg, "vis_freq", -1)
             if vis_freq > 0 and E % vis_freq == 0 and i == 0:
                 if rank == 0:
