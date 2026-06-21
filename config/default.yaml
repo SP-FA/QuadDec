@@ -60,6 +60,13 @@ resume:
 p_block_ao: 0.02   # probability of blocking a<->o attention (self + cross attn)
 p_block_eps: 0.02  # probability of blocking epsilon from seeing a/o in self-attn
 
+# Dual Sparse + Slot Attention (new)
+k_query: 10           # 每个样本激活的 epsilon/delta query 数量
+eps_patch_ratio: 0.2  # epsilon 关注的 patch 比例 (~20%)
+delta_patch_ratio: 0.4  # delta 关注的 patch 比例 (~40%)
+gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
+lambda_load_balance: 0.1  # 负载均衡损失权重
+
 # loss
 auxiliary_loss: False
 

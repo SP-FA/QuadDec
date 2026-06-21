@@ -25,16 +25,34 @@ def train_one_epoch(
     num_batches = len(data_loader)
     epoch_loss_meters = {}
 
+    lambda_lb = cfg.get("lambda_load_balance", 0.01)
+
     logger1.start_timer(rank, "train time")
     for i, batch in enumerate(data_loader):
         logger1.start_timer(rank, "batch time")
         with autocast(device_type="cuda", enabled=cfg.use_amp):
             res = model(batch)
             loss_dict = criterion(res, batch, model)
+
+        # 负载均衡损失：从 decoder 各层收集 _lb_loss
+        lb_loss = torch.tensor(0.0, device=next(model.parameters()).device)
+        try:
+            # 访问 decoder 的所有层
+            decoder = model.module.image.decoder if hasattr(model, 'module') else model.image.decoder
+            lb_losses = []
+            for layer in decoder.layers:
+                if hasattr(layer, '_lb_loss') and layer._lb_loss is not None:
+                    lb_losses.append(layer._lb_loss)
+            if lb_losses:
+                lb_loss = torch.stack(lb_losses).mean()
+        except Exception:
+            pass
+        
+        loss_dict["loss_lb"] = lb_loss * lambda_lb
         
         # 处理 loss
-        for k, v in loss_dict.items():
-            if "total_loss" in k: v.backward()
+        total = loss_dict["total_loss"] + loss_dict["loss_lb"]
+        total.backward()
         optimizer.step()
         optimizer.zero_grad()
 
@@ -70,7 +88,7 @@ def train_one_epoch(
 
         # ★ All ranks must participate in the FSDP vis forward to keep
         # NCCL collectives in sync. Only rank 0 saves results internally.
-        if cfg.vis is not None and vis_state is not None:
+        if cfg.vis is True and vis_state is not None:
             vis_freq = getattr(cfg, "vis_freq", -1)
             if vis_freq > 0 and E % vis_freq == 0 and i == 0:
                 if rank == 0:

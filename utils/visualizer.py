@@ -177,7 +177,9 @@ def generate_visualizations(data: Dict, output_dir: str, prefix: str = "sample")
         raw = data["dec_raw"]
 
         # Build per-query list-of-lists
+        # Only process attention tensors (attn_a, attn_o, attn_e, attn_d)
         for group in raw.keys():
+            if not group.startswith("attn_"): continue  # skip non-attention keys
             if raw[group] is None: continue
             q = to_numpy(raw[group][0].mean(dim=0))  # (Q_a, M)
 

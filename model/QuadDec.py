@@ -48,6 +48,10 @@ class QuadDec4Img(nn.Module):
             self.e_q, self.d_q,
             p_block_ao=cfg.get("p_block_ao", 0.0),
             p_block_eps=cfg.get("p_block_eps", 0.0),
+            k_query=cfg.get("k_query", 4),
+            eps_patch_ratio=cfg.get("eps_patch_ratio", 0.2),
+            delta_patch_ratio=cfg.get("delta_patch_ratio", 0.4),
+            gumbel_tau=cfg.get("gumbel_tau", 1.0),
         )
         self.pred_a = PredictHead(cfg.dim)
         self.pred_o = PredictHead(cfg.dim)
