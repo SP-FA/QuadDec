@@ -10,6 +10,8 @@ import torch.multiprocessing as mp
 from torch.utils.data.distributed import DistributedSampler
 from torch.distributed.fsdp import (
     FullyShardedDataParallel as FSDP,
+    BackwardPrefetch,
+    CPUOffload,
     FullStateDictConfig,
     StateDictType,
     ShardingStrategy,
@@ -100,7 +102,7 @@ def main(rank, world_size, cfg):
         collate_fn=train_dataset.collate_fn,
         shuffle=False,
         pin_memory=True,
-        drop_last=False,
+        drop_last=True,
     )
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load data")
@@ -123,7 +125,7 @@ def main(rank, world_size, cfg):
 
     logger.start_timer(rank, "vocab embedding")
     t_a, t_o, t_c = build_and_sync_vocab_text_embeddings(
-        model.backbone,
+        model.image.backbone,
         eval_dataset,
         cfg.dim,
         rank,
@@ -140,7 +142,9 @@ def main(rank, world_size, cfg):
         sharding_strategy=ShardingStrategy.FULL_SHARD,
         use_orig_params=True,
         sync_module_states=True,
-        ignored_modules=(model.backbone,),
+        backward_prefetch=BackwardPrefetch.BACKWARD_POST,
+        limit_all_gathers=True,
+        cpu_offload=CPUOffload(offload_params=True)
     )
     logger.stop_timer(rank, "load model", "Model architecture initialized")
 
@@ -256,6 +260,9 @@ if __name__ == "__main__":
     path = args.config
     cfg = load_yaml(path)
     cfg.vis = args.vis
+
+    if cfg.clip_arch == "ViT-B/32": cfg.dim = 512
+    else:                           cfg.dim = 768
 
     os.makedirs(cfg.output_dir, exist_ok=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = cfg.gpus

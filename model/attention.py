@@ -5,43 +5,6 @@ import math
 
 
 # ---------------------------------------------------------------------------
-# 工具函数：Gumbel-Top-K（可微的 top-k 硬选择）
-# ---------------------------------------------------------------------------
-def gumbel_top_k(logits, k, tau=1.0, hard=True):
-    """
-    从 logits 中用 Gumbel 噪声扰动后选出 top-k 个位置，返回 soft/hard mask。
-
-    Args:
-        logits: [..., N]  每个候选项的分数（数值越大被选概率越高）
-        k: int            选几个
-        tau: float        softmax/sigmoid 温度（越小越接近硬选择）
-        hard: bool        是否使用 Straight-Through（前向硬 0/1，反向 soft 梯度）
-
-    Returns:
-        mask: [..., N]    hard=True 时恰好 k 个 1 的 0/1 张量（带 soft 梯度）
-    """
-    # 1. 加 Gumbel 噪声
-    g = -torch.log(-torch.log(torch.rand_like(logits) + 1e-8) + 1e-8)
-    noisy = logits + g
-
-    # 2. 取第 k 大的值作为阈值
-    topk_vals, _ = torch.topk(noisy, k, dim=-1)
-    threshold = topk_vals[..., -1:]  # [..., 1]
-
-    # 3. Sigmoid 松弛："大于阈值"
-    y_soft = torch.sigmoid((noisy - threshold) / tau)
-
-    if not hard:
-        return y_soft
-
-    # 4. Straight-Through: 前向硬 mask, 反向用 soft 梯度
-    y_hard = (noisy >= threshold).float()
-    # 保证恰好 k 个（处理阈值处可能的 tie）
-    # 由于 Gumbel 噪声连续，tie 几乎不可能，但做一次 safecast
-    return (y_hard - y_soft).detach() + y_soft
-
-
-# ---------------------------------------------------------------------------
 # 标准 Attention
 # ---------------------------------------------------------------------------
 class Attention(nn.Module):

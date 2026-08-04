@@ -82,7 +82,7 @@ def main(rank, world_size, cfg):
 
     logger.start_timer(rank, "vocab embedding")
     t_a, t_o, t_c = build_and_sync_vocab_text_embeddings(
-        model.backbone,
+        model.image.backbone,
         eval_dataset,
         cfg.dim,
         rank,
@@ -99,7 +99,6 @@ def main(rank, world_size, cfg):
         sharding_strategy=ShardingStrategy.FULL_SHARD,
         use_orig_params=True,
         sync_module_states=True,
-        ignored_modules=(model.backbone,),
     )
     logger.stop_timer(rank, "load model", "Model architecture initialized")
 

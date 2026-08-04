@@ -34,24 +34,20 @@ def train_one_epoch(
             res = model(batch)
             loss_dict = criterion(res, batch, model)
 
-        # 负载均衡损失：从 decoder 各层收集 _lb_loss
-        lb_loss = torch.tensor(0.0, device=next(model.parameters()).device)
-        try:
-            # 访问 decoder 的所有层
-            decoder = model.module.image.decoder if hasattr(model, 'module') else model.image.decoder
-            lb_losses = []
-            for layer in decoder.layers:
-                if hasattr(layer, '_lb_loss') and layer._lb_loss is not None:
-                    lb_losses.append(layer._lb_loss)
-            if lb_losses:
-                lb_loss = torch.stack(lb_losses).mean()
-        except Exception:
-            pass
+        # 负载均衡损失：从 decoder 获取 _lb_loss（在 DETRDecoder.forward 中计算）
+        # lb_loss = torch.tensor(0.0, device=next(model.parameters()).device)
+        # try:
+        #     decoder = model.module.image.decoder if hasattr(model, 'module') else model.image.decoder
+        #     if hasattr(decoder, '_lb_loss') and decoder._lb_loss is not None:
+        #         lb_loss = decoder._lb_loss
+        # except Exception:
+        #     pass
         
-        loss_dict["loss_lb"] = lb_loss * lambda_lb
+        # loss_dict["loss_lb"] = lb_loss * lambda_lb
         
-        # 处理 loss
-        total = loss_dict["total_loss"] + loss_dict["loss_lb"]
+        # # 处理 loss
+        # total = loss_dict["total_loss"] + loss_dict["loss_lb"]
+        total = loss_dict["total_loss"]
         total.backward()
         optimizer.step()
         optimizer.zero_grad()

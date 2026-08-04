@@ -224,6 +224,9 @@ class CLIP2(nn.Module):
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
+        if hasattr(self.clip, 'logit_scale') and self.clip.logit_scale.dim() == 0:
+            self.clip.logit_scale = nn.Parameter(self.clip.logit_scale.detach().view(1))
+
         self.tokenizer = SimpleTokenizer()
         self.dtype = self.clip.dtype
         self.text_encoder = CustomTextEncoder(self.clip, self.tokenizer, self.dtype)

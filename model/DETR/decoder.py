@@ -8,17 +8,65 @@ from model.FFN import FeedForwardNetwork, AddNorm
 from model.attention import (
     MultiHeadAttention,
     MultiHeadSlotAttention,
-    gumbel_top_k,
 )
+
+
+# ---------------------------------------------------------------------------
+# 工具函数：Gumbel-Top-K（可微的 top-k 硬选择）
+# ---------------------------------------------------------------------------
+def gumbel_top_k(logits, k, tau=1.0, hard=True):
+    """
+    从 logits 中用 Gumbel 噪声扰动后选出 top-k 个位置，返回 soft/hard mask。
+
+    Args:
+        logits: [..., N]  每个候选项的分数（数值越大被选概率越高）
+        k: int            选几个
+        tau: float        softmax/sigmoid 温度（越小越接近硬选择）
+        hard: bool        是否使用 Straight-Through（前向硬 0/1，反向 soft 梯度）
+
+    Returns:
+        mask: [..., N]    hard=True 时恰好 k 个 1 的 0/1 张量（带 soft 梯度）
+    """
+    # 1. 加 Gumbel 噪声
+    g = -torch.log(-torch.log(torch.rand_like(logits) + 1e-8) + 1e-8)
+    noisy = logits + g
+
+    # 2. 取第 k 大的值作为阈值
+    topk_vals, topk_idx = torch.topk(noisy, k, dim=-1)
+    threshold = topk_vals[..., -1:]  # [..., 1]
+
+    # 3. Sigmoid 松弛："大于阈值"
+    y_soft = torch.sigmoid((noisy - threshold) / tau)
+
+    if not hard:
+        return y_soft
+
+    # 4. Straight-Through: 前向硬 mask, 反向用 soft 梯度
+    # y_hard = (noisy >= threshold).float()
+    # 保证恰好 k 个（处理阈值处可能的 tie）
+    y_hard = torch.zeros_like(noisy)
+    # 直接用topk索引赋值，严格恰好k个，彻底避免tie
+    y_hard.scatter_(-1, topk_idx, 1.0)
+    # 由于 Gumbel 噪声连续，tie 几乎不可能，但做一次 safecast
+    return (y_hard - y_soft).detach() + y_soft
+
+
+def gumbel_top_k_index(logits, k, tau=1.0):
+    mask = gumbel_top_k(logits, k, tau)  # [B, N]
+    nonzero = mask.nonzero(as_tuple=False)
+
+    B = mask.shape[0]
+    indices = nonzero[:, 1].view(B, k).contiguous()  # [B, k]
+    return indices, mask
 
 
 class DETRDecoderBlock(nn.Module):
     """
     双稀疏 + Slot Attention 竞争的 decoder block。
 
-    Query 稀疏化：Gumbel-Top-K 从 N_e/N_d 中选 k 个激活的 query
-    Patch 稀疏化：bias-guided Gumbel-Top-K 选 patch 子集
-    Slot Attention：epsilon/delta 用 query-维度 softmax 竞争，防止趋同
+    输入是已经选好的 k=k_query 个 query（4 组各 k 个，共 4k 个）。
+    Patch 稀疏化：bias-guided Gumbel-Top-K 选 patch 子集。
+    Slot Attention：epsilon/delta 用 query-维度 softmax 竞争，防止趋同。
     """
     def __init__(
         self,
@@ -27,6 +75,142 @@ class DETRDecoderBlock(nn.Module):
         dropout=0.1,
         activation="relu",
         n_heads=8,
+        a_query=50,
+        o_query=50,
+        epsilon_query=50,
+        delta_query=50,
+        k_query=4,
+        p_block_ao=0.0,
+        p_block_eps=0.0,
+        # patch ratio
+        eps_patch_ratio=0.2,
+        delta_patch_ratio=0.4,
+        gumbel_tau=1.0,
+    ):
+        super().__init__()
+        self.a_q = a_query
+        self.o_q = o_query
+        self.e_q = epsilon_query
+        self.d_q = delta_query
+        self.k = k_query
+        self.eps_patch_ratio = eps_patch_ratio
+        self.delta_patch_ratio = delta_patch_ratio
+        self.gumbel_tau = gumbel_tau
+
+        # a/o 标准 cross-attention（全量 patch）
+        self.cross_attn_a = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_o = MultiHeadAttention(dim, n_heads, dropout)
+
+        # epsilon/delta 用 Slot Attention（query 维度竞争）
+        # self.cross_attn_e = MultiHeadSlotAttention(dim, n_heads, dropout)
+        # self.cross_attn_d = MultiHeadSlotAttention(dim, n_heads, dropout)
+        self.cross_attn_e = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_d = MultiHeadAttention(dim, n_heads, dropout)
+
+        self.add_norm1 = AddNorm(dim, dropout)
+        self.self_attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.add_norm2 = AddNorm(dim, dropout)
+        self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
+
+        # δ 影响投影
+        self.delta_project = nn.Sequential(
+            nn.Linear(dim, dim),
+            nn.LayerNorm(dim),
+            nn.ReLU(),
+            nn.Linear(dim, dim),
+        )
+
+    def forward(self, feat, query, mask_sa=None, return_attn=False):
+        """
+        Args:
+            feat:   [B, M, C]  特征图
+            query:  [B, 4*k, C]  四组已选好的 query（a, o, e, d 各 k 个）
+            return_attn: if True, return (output, attn_dict)
+        """
+        B = feat.shape[0]
+        M = feat.shape[1]
+
+        a_start = 0
+        a_end = self.a_q
+        o_start = a_end
+        o_end = o_start + self.o_q
+        e_start = o_end
+        e_end = e_start + self.e_q
+        d_start = e_end
+        d_end = d_start + self.d_q
+
+        x = self.self_attn(query, query, query, mask_sa)[0]  # , normalized=True
+        query = self.add_norm1(query, x)
+
+        q_a = query[:, a_start:a_end, :]
+        q_o = query[:, o_start:o_end, :]
+        q_e = query[:, e_start:e_end, :]
+        q_d = query[:, d_start:d_end, :]
+
+        # ---- 2. cross-attention for a and o（全量 patch，标准 attention） ----
+        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)
+        x_o, attn_o = self.cross_attn_o(q_o, feat, feat)
+        x_ao = torch.cat([x_a, x_o], dim=1)  # [B, 2k, C]
+
+        # ---- 3. Hard Mask 计算（top-k ratio：限制 epsilon/delta 的关注范围） ----
+        a_attn_pool = attn_a.mean(dim=1).mean(dim=1)  # [B, M]
+        o_attn_pool = attn_o.mean(dim=1).mean(dim=1)  # [B, M]
+
+        overlap = (     a_attn_pool  *      o_attn_pool )  # [B, M]
+        neither = ((1 - a_attn_pool) * (1 - o_attn_pool))  # [B, M]
+
+        k_e = int(M * self.eps_patch_ratio)
+        k_d = int(M * self.delta_patch_ratio)
+
+        _, idx_e = torch.topk(overlap, k_e, dim=-1)    # [B, k_e]
+        _, idx_d = torch.topk(neither, k_d, dim=-1)    # [B, k_d]
+
+        # ---- 构建硬 mask（0/1 float），用于 cross-attn 和可视化 ----
+        mask_e_hard = torch.zeros(B, M, device=feat.device)  # [B, M]
+        mask_d_hard = torch.zeros(B, M, device=feat.device)  # [B, M]
+        mask_e_hard.scatter_(1, idx_e, 1.0)
+        mask_d_hard.scatter_(1, idx_d, 1.0)
+
+        # 扩展为 cross-attn 需要的 bool mask: [B, k, M]
+        mask_e_bool = mask_e_hard.unsqueeze(1).expand(-1, self.k, -1).bool()
+        mask_d_bool = mask_d_hard.unsqueeze(1).expand(-1, self.k, -1).bool()
+
+        # ---- Epsilon / Delta cross-attention（区域被 mask 强制限制） ----
+        x_e, attn_e = self.cross_attn_e(q_e, feat, feat, mask=mask_e_bool)
+        x_d, attn_d = self.cross_attn_d(q_d, feat, feat, mask=mask_d_bool)
+
+        # ---- 5. δ 残差减法 ----
+        delta_influence = x_d.mean(dim=1)
+        delta_influence = self.delta_project(delta_influence)
+
+        x_ao = x_ao - delta_influence.unsqueeze(1)
+        x_e  = x_e  - delta_influence.unsqueeze(1)
+
+        x_cross = torch.cat([x_ao, x_e, x_d], dim=1)
+        query = self.add_norm2(query, x_cross)
+        query = self.ffn(query)
+
+        if return_attn:
+            # 返回硬 mask（0/1 float），扩展为 [B, k, M] 方便可视化
+            return query, dict(
+                attn_a=attn_a, attn_o=attn_o,
+                attn_e=attn_e, attn_d=attn_d,
+                mask_e=overlap.unsqueeze(1).expand(-1, self.k, -1),
+                mask_d=neither.unsqueeze(1).expand(-1, self.k, -1),
+                overlap=overlap, neither=neither,
+            )
+        return query
+
+
+class DETRDecoder(nn.Module):
+    def __init__(
+        self,
+        dim=512,
+        dim_ffn=1024,
+        dropout=0.1,
+        activation="relu",
+        n_heads=8,
+        num_layers=6,
         a_query=50,
         o_query=50,
         epsilon_query=50,
@@ -44,62 +228,82 @@ class DETRDecoderBlock(nn.Module):
         self.o_q = o_query
         self.e_q = epsilon_query
         self.d_q = delta_query
+
         self.p_block_ao = p_block_ao
         self.p_block_eps = p_block_eps
 
-        self.k_query = k_query
-        self.eps_patch_ratio = eps_patch_ratio
-        self.delta_patch_ratio = delta_patch_ratio
+        self.k = k_query
         self.gumbel_tau = gumbel_tau
 
-        # a/o 仍用标准 cross-attention（全量）
-        self.cross_attn_a = MultiHeadAttention(dim, n_heads, dropout)
-        self.cross_attn_o = MultiHeadAttention(dim, n_heads, dropout)
+        num_query = a_query + o_query + epsilon_query + delta_query
+        self.query = nn.Embedding(num_query, dim)
 
-        # epsilon/delta 用 Slot Attention（query 维度竞争）
-        self.cross_attn_e = MultiHeadSlotAttention(dim, n_heads, dropout)
-        self.cross_attn_d = MultiHeadSlotAttention(dim, n_heads, dropout)
-
-        self.add_norm1 = AddNorm(dim, dropout)
-
-        self.self_attn = MultiHeadAttention(dim, n_heads, dropout)
-        self.add_norm2 = AddNorm(dim, dropout)
-
-        self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
-
-        # δ 影响投影
-        self.delta_project = nn.Sequential(
-            nn.Linear(dim, dim),
-            nn.LayerNorm(dim),
-            nn.ReLU(),
-            nn.Linear(dim, dim),
+        decoder_layer = DETRDecoderBlock(
+            dim=dim,
+            dim_ffn=dim_ffn,
+            dropout=dropout,
+            activation=activation,
+            n_heads=n_heads,
+            a_query=a_query,
+            o_query=o_query,
+            epsilon_query=epsilon_query,
+            delta_query=delta_query,
+            k_query=k_query,
+            p_block_ao=p_block_ao,
+            p_block_eps=p_block_eps,
+            eps_patch_ratio=eps_patch_ratio,
+            delta_patch_ratio=delta_patch_ratio,
+            gumbel_tau=gumbel_tau,
         )
+        self.layers = clone_layers(decoder_layer, num_layers)
+        self.num_layers = num_layers
+        self.norm = nn.LayerNorm(dim)
 
-        # Query 选择器：img_global + query_embed → 激活 logit
-        self.query_selector_e = nn.Sequential(
+        # Query 选择器（四组各一套）—— 放在 Decoder 级别
+        self.query_selector_a = self._make_selector(dim)
+        self.query_selector_o = self._make_selector(dim)
+        self.query_selector_e = self._make_selector(dim)
+        self.query_selector_d = self._make_selector(dim)
+
+    @staticmethod
+    def _make_selector(dim):
+        return nn.Sequential(
             nn.Linear(dim, dim),
             nn.LayerNorm(dim),
             nn.ReLU(),
             nn.Linear(dim, 1),
         )
-        self.query_selector_d = nn.Sequential(
-            nn.Linear(dim, dim),
-            nn.LayerNorm(dim),
-            nn.ReLU(),
-            nn.Linear(dim, 1),
-        )
 
-    def forward(self, feat, query, mask=None, return_attn=False):
+    def _select_group(self, selector, query_embed, img_global):
         """
+        对一组 query 用 CLIP [CLS] 计算激活分数并做 Gumbel-Top-K 选择。
+
         Args:
-            feat: [B, M, C], 特征图
-            query: [B, N, C] 可学习查询向量
-            return_attn: if True, return (output, attn_dict)
-        """
-        query = F.normalize(query, dim=-1)
-        B, N, C = query.shape
-        M = feat.shape[1]
+            selector:      MLP (dim → 1)
+            query_embed:   [B, N_q, C]  当前层的 query embedding
+            img_global:    [B, C]        CLIP [CLS] token
 
+        Returns:
+            indices: [B, k]  选中的 query 索引
+            logits:  [B, N_q] 原始 logits（负载均衡损失用）
+        """
+        k = min(self.k, query_embed.shape[1])
+        logits = selector(img_global.unsqueeze(1) + query_embed).squeeze(-1)  # [B, N_q]
+        index, mask = gumbel_top_k_index(logits, k, self.gumbel_tau)
+        return index, logits
+    
+
+    def get_load_balance_loss(self, logits):
+        """单组 query 的负载均衡损失（负 entropy）"""
+        usage = logits.softmax(dim=-1).mean(dim=0)  # [N_q]
+        return (usage * usage.log()).sum()
+
+    def forward(self, feat, return_attention=False, img_global=None):
+        # feat = feat.detach()
+        B = feat.shape[0]
+
+        # full query embeddings
+        Q_full = self.query.weight.unsqueeze(0).expand(B, -1, -1)  # [B, N_total, C]
         a_start = 0
         a_end = self.a_q
         o_start = a_end
@@ -108,235 +312,118 @@ class DETRDecoderBlock(nn.Module):
         e_end = e_start + self.e_q
         d_start = e_end
         d_end = d_start + self.d_q
-
+        
         # ---- BMP-Net inspired probabilistic blocking ----
         if self.training:
             import torch.distributed as dist
             if dist.is_initialized():
-                seed = torch.randint(0, 2**31, (1,), device=query.device)
+                seed = torch.randint(0, 2**31, (1,), device=Q_full.device)
                 dist.broadcast(seed, src=0)
                 rng_state = torch.get_rng_state()
                 torch.manual_seed(seed.item())
-                block_ao = torch.rand(1, device=query.device).item() < self.p_block_ao
-                block_eps = torch.rand(1, device=query.device).item() < self.p_block_eps
+                block_ao = torch.rand(1, device=Q_full.device).item() < self.p_block_ao
+                block_eps = torch.rand(1, device=Q_full.device).item() < self.p_block_eps
                 torch.set_rng_state(rng_state)
             else:
-                block_ao = torch.rand(1, device=query.device).item() < self.p_block_ao
-                block_eps = torch.rand(1, device=query.device).item() < self.p_block_eps
+                block_ao = torch.rand(1, device=Q_full.device).item() < self.p_block_ao
+                block_eps = torch.rand(1, device=Q_full.device).item() < self.p_block_eps
         else:
             block_ao = False
             block_eps = False
 
-        # ---- 1. self-attention mask ----
-        mask_sa = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
+        # ---- self-attention mask ----
+        B, N, C = Q_full.shape
+        # mask_sa = torch.zeros(B, self.k * 4, self.k * 4, dtype=torch.bool, device=Q_full.device)
+        # mask_sa[:, 0         :self.k    , 0         :self.k    ] = True
+        # mask_sa[:, self.k    :self.k * 2, self.k    :self.k * 2] = True
+        # mask_sa[:, self.k * 2:self.k * 3, self.k * 2:self.k * 3] = True
+        # mask_sa[:, self.k * 3:          ,           :          ] = True
+        # if not block_ao:
+        #     mask_sa[:, 0         :self.k    , self.k:self.k * 2] = True
+        #     mask_sa[:, self.k    :self.k * 2, 0     :self.k    ] = True
+        # if not block_eps:
+        #     mask_sa[:, self.k * 2:self.k * 3, 0     :self.k * 2] = True
+        mask_sa = torch.zeros(B, N, N, dtype=torch.bool, device=Q_full.device)
         mask_sa[:, a_start:a_end, a_start:a_end] = True
         mask_sa[:, o_start:o_end, o_start:o_end] = True
+        mask_sa[:, e_start:e_end, e_start:e_end] = True
+        mask_sa[:, d_start:d_end,        :     ] = True
         if not block_ao:
             mask_sa[:, a_start:a_end, o_start:o_end] = True
             mask_sa[:, o_start:o_end, a_start:a_end] = True
-        mask_sa[:, e_start:e_end, e_start:e_end] = True
         if not block_eps:
-            mask_sa[:, e_start:e_end, a_start:a_end] = True
-            mask_sa[:, e_start:e_end, o_start:o_end] = True
-        mask_sa[:, d_start:, :] = True
+            mask_sa[:, e_start:e_end, a_start:o_end] = True
 
-        x = self.self_attn(query, query, query, mask_sa, normalized=True)[0]
-        query = self.add_norm1(query, x)
+        # ---- Query 选择（Decoder 级别，只在进入 block 前做一次） ----
+        if img_global is None:
+            img_global = feat.mean(dim=1)
 
-        q_a = query[:, a_start:a_end, :]   # [B, a_q, C]
-        q_o = query[:, o_start:o_end, :]   # [B, o_q, C]
-        q_e = query[:, e_start:e_end, :]   # [B, e_q, C]
-        q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
+        # 第一层 self-attn 前的初始状态下做选择（用原始 query embedding）
+        # q_emb_a = Q_full[:, a_start:a_end, :]  # [B, a_q, C]
+        # q_emb_o = Q_full[:, o_start:o_end, :]
+        # q_emb_e = Q_full[:, e_start:e_end, :]
+        # q_emb_d = Q_full[:, d_start:d_end, :]
 
-        # ---- 2. cross-attention for a and o（全量，标准 attention） ----
-        x_a, attn_a = self.cross_attn_a(q_a, feat, feat)
-        x_o, attn_o = self.cross_attn_o(q_o, feat, feat)
-        x_ao = torch.cat([x_a, x_o], dim=1)  # [B, a_q+o_q, C]
+        # idx_a, logits_a = self._select_group(self.query_selector_a, q_emb_a, img_global)
+        # idx_o, logits_o = self._select_group(self.query_selector_o, q_emb_o, img_global)
+        # idx_e, logits_e = self._select_group(self.query_selector_e, q_emb_e, img_global)
+        # idx_d, logits_d = self._select_group(self.query_selector_d, q_emb_d, img_global)
 
-        # ---- 3. Bias 计算（乘积版：overlap / neither） ----
-        a_attn_pool = attn_a.mean(dim=2, keepdim=True)  # [B, h, 1, M]
-        o_attn_pool = attn_o.mean(dim=2, keepdim=True)  # [B, h, 1, M]
+        # 负载均衡损失
+        # self._lb_loss = (
+        #     self.get_load_balance_loss(logits_a)
+        #     + self.get_load_balance_loss(logits_o)
+        #     + self.get_load_balance_loss(logits_e)
+        #     + self.get_load_balance_loss(logits_d)
+        # )
 
-        overlap = (a_attn_pool * o_attn_pool).mean(dim=1).squeeze(1)  # [B, M]
-        neither = ((1 - a_attn_pool) * (1 - o_attn_pool)).mean(dim=1).squeeze(1)  # [B, M]
+        k = self.k
 
-        bias_e = overlap / (overlap.sum(dim=-1, keepdim=True) + 1e-8)  # [B, M]
-        bias_d = neither / (neither.sum(dim=-1, keepdim=True) + 1e-8)  # [B, M]
+        # Gather 选中的 query → [B, 4k, C]
+        # q_a_sel = torch.gather(q_emb_a, 1, idx_a.unsqueeze(-1).expand(-1, -1, C))
+        # q_o_sel = torch.gather(q_emb_o, 1, idx_o.unsqueeze(-1).expand(-1, -1, C))
+        # q_e_sel = torch.gather(q_emb_e, 1, idx_e.unsqueeze(-1).expand(-1, -1, C))
+        # q_d_sel = torch.gather(q_emb_d, 1, idx_d.unsqueeze(-1).expand(-1, -1, C))
+        # x = torch.cat([q_a_sel, q_o_sel, q_e_sel, q_d_sel], dim=1)  # [B, 4k, C]
 
-        # ---- 3b. Patch 稀疏化：Gumbel-Top-K ----
-        M_e = max(int(M * self.eps_patch_ratio), self.e_q)  # 至少 >= query 数
-        M_d = max(int(M * self.delta_patch_ratio), self.d_q)
-        M_e = min(M_e, M)
-        M_d = min(M_d, M)
-
-        patch_mask_e = gumbel_top_k(bias_e, k=M_e, tau=self.gumbel_tau, hard=True)  # [B, M]
-        patch_mask_d = gumbel_top_k(bias_d, k=M_d, tau=self.gumbel_tau, hard=True)  # [B, M]
-
-        # ---- 4a. Query 稀疏化：Gumbel-Top-K 选 k 个 query ----
-        # Step 0: 全局图像表示
-        img_global = feat.mean(dim=1)  # [B, C]
-
-        # 对每个 query 独立计算激活分数 = selector(img_global + query_embed)
-        q_e_embed = query[:, e_start:e_end, :]  # [B, e_q, C]
-        q_d_embed = query[:, d_start:d_end, :]  # [B, d_q, C]
-
-        logits_e = self.query_selector_e(
-            img_global.unsqueeze(1) + q_e_embed
-        ).squeeze(-1)  # [B, e_q]
-        logits_d = self.query_selector_d(
-            img_global.unsqueeze(1) + q_d_embed
-        ).squeeze(-1)  # [B, d_q]
-
-        k_q = min(self.k_query, self.e_q, self.d_q)
-        query_mask_e = gumbel_top_k(logits_e, k=k_q, tau=self.gumbel_tau, hard=True)  # [B, e_q]
-        query_mask_d = gumbel_top_k(logits_d, k=k_q, tau=self.gumbel_tau, hard=True)  # [B, d_q]
-
-        # 计算并存储负载均衡损失
-        self._lb_loss = self.get_load_balance_loss(logits_e, logits_d)
-
-        # 未选中的 query 的 cross-attention 输出直接置零
-        q_e_active = q_e * query_mask_e.unsqueeze(-1)  # [B, e_q, C]
-        q_d_active = q_d * query_mask_d.unsqueeze(-1)  # [B, d_q, C]
-
-        # ---- 4b. Epsilon Slot Attention（仅对选中 patch 做） ----
-        # 构造 patch mask: [B, e_q, M] for cross-attention
-        patch_mask_e_exp = patch_mask_e.unsqueeze(1).expand(-1, self.e_q, -1).bool()  # [B, e_q, M]
-        x_e, attn_e = self.cross_attn_e(
-            q_e_active, feat, feat,
-            mask=patch_mask_e_exp,
-        )
-        # 未选中的 query 输出置零
-        x_e = x_e * query_mask_e.unsqueeze(-1)
-
-        # ---- 4c. Delta Slot Attention ----
-        patch_mask_d_exp = patch_mask_d.unsqueeze(1).expand(-1, self.d_q, -1).bool()
-        x_d, attn_d = self.cross_attn_d(
-            q_d_active, feat, feat,
-            mask=patch_mask_d_exp,
-        )
-        x_d = x_d * query_mask_d.unsqueeze(-1)
-
-        # ---- 5. δ 残差减法 ----
-        delta_influence = x_d.mean(dim=1)
-        delta_influence = self.delta_project(delta_influence)
-
-        x_ao = x_ao - delta_influence.unsqueeze(1)
-        x_e = x_e - delta_influence.unsqueeze(1)
-
-        # ---- 6. 合并输出 ----
-        x_cross = torch.cat([x_ao, x_e, x_d], dim=1)
-        query = self.add_norm2(query, x_cross)
-        query = self.ffn(query)
-
-        if return_attn:
-            return query, dict(
-                attn_a=attn_a, attn_o=attn_o,
-                attn_e=attn_e, attn_d=attn_d,
-                bias_e=bias_e, bias_d=bias_d,
-                patch_mask_e=patch_mask_e, patch_mask_d=patch_mask_d,
-                query_mask_e=query_mask_e, query_mask_d=query_mask_d,
-                logits_e=logits_e, logits_d=logits_d,
-            )
-        return query
-
-    def get_load_balance_loss(self, logits_e, logits_d):
-        """
-        计算负载均衡损失（负 entropy），权重很小，仅供所有 query 都不被遗忘。
-
-        Args:
-            logits_e: [B, e_q]
-            logits_d: [B, d_q]
-        Returns:
-            scalar loss
-        """
-        usage_e = logits_e.softmax(dim=-1).mean(dim=0)  # [e_q]
-        usage_d = logits_d.softmax(dim=-1).mean(dim=0)  # [d_q]
-        # negative entropy → 鼓励使用分布均匀
-        loss_e = (usage_e * usage_e.log()).sum()
-        loss_d = (usage_d * usage_d.log()).sum()
-        return loss_e + loss_d
-
-
-class DETRDecoder(nn.Module):
-    def __init__(
-        self, 
-        dim=512,
-        dim_ffn=1024,
-        dropout=0.1,
-        activation="relu",
-        n_heads=8, 
-        num_layers=6,
-        a_query=10,
-        o_query=10,
-        epsilon_query=10,
-        delta_query=10,
-        p_block_ao=0.0,
-        p_block_eps=0.0,
-        # ---- 新增超参数 ----
-        k_query=4,
-        eps_patch_ratio=0.2,
-        delta_patch_ratio=0.4,
-        gumbel_tau=1.0,
-    ):
-        super().__init__()
-        num_query = a_query + o_query + epsilon_query + delta_query
-        self.query = nn.Embedding(num_query, dim)
-
-        decoder_layer = DETRDecoderBlock(
-            dim,
-            dim_ffn,
-            dropout,
-            activation,
-            n_heads,
-            a_query,
-            o_query,
-            epsilon_query,
-            delta_query,
-            p_block_ao,
-            p_block_eps,
-            k_query=k_query,
-            eps_patch_ratio=eps_patch_ratio,
-            delta_patch_ratio=delta_patch_ratio,
-            gumbel_tau=gumbel_tau,
-        )
-        self.layers = clone_layers(decoder_layer, num_layers)
-
-        self.num_layers = num_layers
-        dim = decoder_layer.cross_attn_a.dim
-        self.norm = nn.LayerNorm(dim)
-    
-    def forward(self, feat, return_attention=False):
-        feat = feat.detach()
-        B = feat.shape[0]
-        x = self.query.weight
-        x = x.unsqueeze(0).expand(B, -1, -1)
-
+        # ---- 逐层前向（只操作选中的 query） ----
+        x = Q_full
         intermediate = []
         attn_list = []
         for layer in self.layers:
             if return_attention:
-                x, attn_dict = layer(feat, x, return_attn=True)
+                x, attn_dict = layer(feat, x, mask_sa, return_attn=True)
                 attn_list.append(attn_dict)
             else:
-                x = layer(feat, x)
+                x = layer(feat, x, mask_sa)
             intermediate.append(self.norm(x))
-        intermediate = torch.stack(intermediate)
+
+        # ---- Scatter 回全尺寸输出 ----
+        # full_intermediate = []
+        # for out in intermediate:  # out: [B, 4k, C]
+        #     o_a, o_o, o_e, o_d = torch.split(out, k, dim=1)  # each [B, k, C]
+
+        #     full_a = torch.zeros(B, self.a_q, C, dtype=out.dtype, device=out.device)
+        #     full_o = torch.zeros(B, self.o_q, C, dtype=out.dtype, device=out.device)
+        #     full_e = torch.zeros(B, self.e_q, C, dtype=out.dtype, device=out.device)
+        #     full_d = torch.zeros(B, self.d_q, C, dtype=out.dtype, device=out.device)
+
+        #     full_a.scatter_(1, idx_a.unsqueeze(-1).expand(-1, -1, C), o_a)
+        #     full_o.scatter_(1, idx_o.unsqueeze(-1).expand(-1, -1, C), o_o)
+        #     full_e.scatter_(1, idx_e.unsqueeze(-1).expand(-1, -1, C), o_e)
+        #     full_d.scatter_(1, idx_d.unsqueeze(-1).expand(-1, -1, C), o_d)
+
+        #     full_intermediate.append(torch.cat([full_a, full_o, full_e, full_d], dim=1))
+
+        # intermediate = torch.stack(full_intermediate)
         if return_attention:
             return intermediate, attn_list
         return intermediate
 
-    def get_load_balance_loss(self, attn_list):
-        """
-        从所有层的 attn_dict 中提取 logits 并计算负载均衡损失。
-        """
-        total_loss = 0.0
-        for attn_dict in attn_list:
-            if 'logits_e' in attn_dict and 'logits_d' in attn_dict:
-                total_loss = total_loss + self.layers[0].get_load_balance_loss(
-                    attn_dict['logits_e'], attn_dict['logits_d']
-                )
-        return total_loss / len(attn_list) if attn_list else 0.0
 
+# ---------------------------------------------------------------------------
+# 以下为原有变体（保留，不做改动）
+# ---------------------------------------------------------------------------
 
 class DETRDecoderBlock_PostSoftmax(nn.Module):
     def __init__(
@@ -369,11 +456,6 @@ class DETRDecoderBlock_PostSoftmax(nn.Module):
         self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
 
     def forward(self, feat, query, mask=None):
-        """
-        Args:
-            feat: [B, M, C], 特征图
-            query: [B, N, C] 可学习查询向量
-        """
         query = F.normalize(query, dim=-1)
         B, N, C = query.shape
 
@@ -388,32 +470,23 @@ class DETRDecoderBlock_PostSoftmax(nn.Module):
 
         mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
 
-        # a 组：可以看所有 a 和所有 o
         mask[:, a_start:a_end, a_start:a_end] = True
         mask[:, a_start:a_end, o_start:o_end] = True
-
-        # o 组：可以看所有 a 和所有 o
         mask[:, o_start:o_end, a_start:a_end] = True
         mask[:, o_start:o_end, o_start:o_end] = True
-
-        # epsilon 组：可以看所有 a、所有 o 以及所有 epsilon
         mask[:, e_start:e_end, a_start:a_end] = True
         mask[:, e_start:e_end, o_start:o_end] = True
         mask[:, e_start:e_end, e_start:e_end] = True
-
-        # delta 组：可以看所有 token
         mask[:, d_start:, :] = True
 
         x = self.self_attn(query, query, query, mask, normalized=True)[0]
         query = self.add_norm1(query, x)
 
-        # 分离 query
-        q_a = query[:, a_start:a_end, :]   # [B, a_q, C]
-        q_o = query[:, o_start:o_end, :]   # [B, o_q, C]
-        q_e = query[:, e_start:e_end, :]   # [B, e_q, C]
-        q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
+        q_a = query[:, a_start:a_end, :]
+        q_o = query[:, o_start:o_end, :]
+        q_e = query[:, e_start:e_end, :]
+        q_d = query[:, d_start:d_end, :]
 
-        # o 和 a 各自使用独立的 cross-attention 权重，同时获取注意力图
         x_a, attn_a = self.cross_attn_a(q_a, feat, feat)
         x_o, attn_o = self.cross_attn_o(q_o, feat, feat)
         x_ao = torch.cat([x_a, x_o], dim=1)
@@ -421,15 +494,13 @@ class DETRDecoderBlock_PostSoftmax(nn.Module):
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)
         o_attn_pool = attn_o.mean(dim=2, keepdim=True)
 
-        overlap = a_attn_pool * o_attn_pool  # 逐元素乘
-        bias_e = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
-        
+        overlap = a_attn_pool * o_attn_pool
+        bias_e = F.softmax(overlap, dim=-1)
         bias_d = 1.0 - bias_e
 
-        bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)   # [B, h, e_q, M]
-        bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)   # [B, h, d_q, M]
+        bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)
+        bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)
 
-        # epsilon 和 delta 各自使用独立的 cross-attention 权重
         x_e = self.cross_attn_e(q_e, feat, feat, bias=bias_e_full)[0]
         x_d = self.cross_attn_d(q_d, feat, feat, bias=bias_d_full)[0]
 
@@ -470,11 +541,6 @@ class DETRDecoderBlock_PreSoftmax(nn.Module):
         self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
 
     def forward(self, feat, query, mask=None):
-        """
-        Args:
-            feat: [B, M, C], 特征图
-            query: [B, N, C] 可学习查询向量
-        """
         query = F.normalize(query, dim=-1)
         B, N, C = query.shape
 
@@ -489,29 +555,23 @@ class DETRDecoderBlock_PreSoftmax(nn.Module):
 
         mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
 
-        # a
         mask[:, a_start:a_end, a_start:a_end] = True
         mask[:, a_start:a_end, o_start:o_end] = True
-        # o
         mask[:, o_start:o_end, a_start:a_end] = True
         mask[:, o_start:o_end, o_start:o_end] = True
-        # epsilon
         mask[:, e_start:e_end, a_start:a_end] = True
         mask[:, e_start:e_end, o_start:o_end] = True
         mask[:, e_start:e_end, e_start:e_end] = True
-        # delta
         mask[:, d_start:, :] = True
 
         x = self.self_attn(query, query, query, mask, normalized=True)[0]
         query = self.add_norm1(query, x)
 
-        # 分离 query
         q_a = query[:, a_start:a_end, :]
         q_o = query[:, o_start:o_end, :]
         q_e = query[:, e_start:e_end, :]
         q_d = query[:, d_start:d_end, :]
 
-        # o 和 a 各自使用独立的 cross-attention 权重，同时获取注意力图
         x_a, attn_a = self.cross_attn_a(q_a, feat, feat)
         x_o, attn_o = self.cross_attn_o(q_o, feat, feat)
         x_ao = torch.cat([x_a, x_o], dim=1)
@@ -519,15 +579,13 @@ class DETRDecoderBlock_PreSoftmax(nn.Module):
         a_attn_pool = attn_a.mean(dim=2, keepdim=True)
         o_attn_pool = attn_o.mean(dim=2, keepdim=True)
 
-        overlap = a_attn_pool * o_attn_pool  # 逐元素乘
-        bias_e = F.softmax(overlap, dim=-1)  # 重新归一化为概率分布
-        
+        overlap = a_attn_pool * o_attn_pool
+        bias_e = F.softmax(overlap, dim=-1)
         bias_d = 1.0 - bias_e
 
         bias_e_full = bias_e.expand(-1, -1, self.e_q, -1)
         bias_d_full = bias_d.expand(-1, -1, self.d_q, -1)
 
-        # epsilon 和 delta 各自使用独立的 cross-attention 权重
         x_e = self.cross_attn_e(q_e, feat, feat, bias=bias_e_full)[0]
         x_d = self.cross_attn_d(q_d, feat, feat, bias=bias_d_full)[0]
 
@@ -538,15 +596,8 @@ class DETRDecoderBlock_PreSoftmax(nn.Module):
 
 
 def topk_mask_from_weight(weight, k):
-    """
-    weight: [B, h, Nq, M]  (未归一化的权重或概率)
-    返回: mask [B, Nq, M]  (已处理 head 维度，取 mean 或 max 后选 topk)
-    """
-    # 将多头权重取平均，得到 [B, Nq, M]
-    # avg_weight = weight.mean(dim=1)   # [B, Nq, M]
-    # 获取 topk 索引
-    _, topk_idx = torch.topk(weight, k, dim=-1)   # [B, Nq, K]
-    mask = torch.zeros_like(weight)               # [B, Nq, M]
+    _, topk_idx = torch.topk(weight, k, dim=-1)
+    mask = torch.zeros_like(weight)
     mask.scatter_(-1, topk_idx, 1.0)
     return mask
 
@@ -582,11 +633,6 @@ class DETRDecoderBlock_TopkSparse(nn.Module):
         self.ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
 
     def forward(self, feat, query, mask=None):
-        """
-        Args:
-            feat: [B, M, C], 特征图
-            query: [B, N, C] 可学习查询向量
-        """
         query = F.normalize(query, dim=-1)
         B, N, C = query.shape
 
@@ -601,32 +647,23 @@ class DETRDecoderBlock_TopkSparse(nn.Module):
 
         mask = torch.zeros(B, N, N, dtype=torch.bool, device=query.device)
 
-        # a 组：可以看所有 a 和所有 o
         mask[:, a_start:a_end, a_start:a_end] = True
         mask[:, a_start:a_end, o_start:o_end] = True
-
-        # o 组：可以看所有 a 和所有 o
         mask[:, o_start:o_end, a_start:a_end] = True
         mask[:, o_start:o_end, o_start:o_end] = True
-
-        # epsilon 组：可以看所有 a、所有 o 以及所有 epsilon
         mask[:, e_start:e_end, a_start:a_end] = True
         mask[:, e_start:e_end, o_start:o_end] = True
         mask[:, e_start:e_end, e_start:e_end] = True
-
-        # delta 组：可以看所有 token
         mask[:, d_start:, :] = True
 
         x = self.self_attn(query, query, query, mask, normalized=True)[0]
         query = self.add_norm1(query, x)
 
-        # 分离 query
-        q_a = query[:, a_start:a_end, :]   # [B, a_q, C]
-        q_o = query[:, o_start:o_end, :]   # [B, o_q, C]
-        q_e = query[:, e_start:e_end, :]   # [B, e_q, C]
-        q_d = query[:, d_start:d_end, :]   # [B, d_q, C]
+        q_a = query[:, a_start:a_end, :]
+        q_o = query[:, o_start:o_end, :]
+        q_e = query[:, e_start:e_end, :]
+        q_d = query[:, d_start:d_end, :]
 
-        # o 和 a 各自使用独立的 cross-attention 权重，同时获取注意力图
         x_a, attn_a = self.cross_attn_a(q_a, feat, feat)
         x_o, attn_o = self.cross_attn_o(q_o, feat, feat)
         x_ao = torch.cat([x_a, x_o], dim=1)
@@ -635,27 +672,23 @@ class DETRDecoderBlock_TopkSparse(nn.Module):
         o_attn_pool = attn_o.mean(dim=2, keepdim=True)
 
         overlap = a_attn_pool * o_attn_pool
-        interest_weight = F.softmax(overlap, dim=-1)   # [B, h, 1, M]
-        # 对 head 维度平均，用于选 TopK
-        avg_interest = interest_weight.mean(dim=1)     # [B, 1, M]
+        interest_weight = F.softmax(overlap, dim=-1)
+        avg_interest = interest_weight.mean(dim=1)
 
-        # 取 TopK，得到 mask_e [B, 1, M]，其中 1 表示允许注意的 token
-        K = 16  # 超参数，按需调整
+        K = 16
         K = min(K, feat.shape[1])
-        mask_e = topk_mask_from_weight(avg_interest, k=K)   # [B, 1, M]
-        mask_e = mask_e.repeat(1, q_e.shape[1], 1)  # [B, N_e, M]
+        mask_e = topk_mask_from_weight(avg_interest, k=K)
+        mask_e = mask_e.repeat(1, q_e.shape[1], 1)
 
-        # 互补：直接用 1 - interest_weight 再平均
         comp_weight = 1.0 - interest_weight
         avg_comp = comp_weight.mean(dim=1)
 
-        mask_d = topk_mask_from_weight(avg_comp, k=K)  # [B, 1, M]
-        mask_d = mask_d.repeat(1, q_d.shape[1], 1)  # [B, N_e, M]
+        mask_d = topk_mask_from_weight(avg_comp, k=K)
+        mask_d = mask_d.repeat(1, q_d.shape[1], 1)
 
-        # epsilon 和 delta 各自使用独立的 cross-attention 权重
         x_e = self.cross_attn_e(q_e, feat, feat, mask=mask_e)[0]
         x_d = self.cross_attn_d(q_d, feat, feat, mask=mask_d)[0]
-        
+
         x_cross = torch.cat([x_ao, x_e, x_d], dim=1)
         query = self.add_norm2(query, x_cross)
         query = self.ffn(query)

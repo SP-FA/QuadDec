@@ -57,7 +57,7 @@ def prepare_visual_data(res: Dict, batch, sample_idx: int = 0,
     if layer_indices is None:
         layer_indices = [1, 2, 3, -3, -2, -1]
     d["num_layers"] = len(layer_indices)
-    d["ppl"] = 49  # patches per layer (ViT-B/32)
+    d["ppl"] = 256  # 49 patches per layer (ViT-B/32), 256 (ViT-L/14)
     d["vit_names"] = _vit_names(layer_indices)
 
     # feature map (channel-mean)
@@ -181,6 +181,22 @@ def generate_visualizations(data: Dict, output_dir: str, prefix: str = "sample")
         for group in raw.keys():
             if not group.startswith("attn_"): continue  # skip non-attention keys
             if raw[group] is None: continue
+
+            # For sparse attention (attn_e, attn_d), scatter back to full M dims
+            # if group in ("attn_e", "attn_d"):
+            #     idx_key = "patch_idx_e" if group == "attn_e" else "patch_idx_d"
+            #     patch_idx = to_numpy(raw.get(idx_key, None))
+            #     if patch_idx is not None:
+            #         patch_idx = patch_idx[0].astype(int)  # [M_sparse]
+            #         q_sparse = to_numpy(raw[group][0].mean(dim=0))  # [k, M_sparse]
+            #         q_full = np.zeros((q_sparse.shape[0], nl * ppl), dtype=q_sparse.dtype)
+            #         for qi in range(q_sparse.shape[0]):
+            #             q_full[qi, patch_idx] = q_sparse[qi]
+            #         q = q_full
+            #     else:
+            #         q = to_numpy(raw[group][0].mean(dim=0))
+            # else:
+            #     q = to_numpy(raw[group][0].mean(dim=0))  # (Q_a, M)
             q = to_numpy(raw[group][0].mean(dim=0))  # (Q_a, M)
 
             query_labels = []
@@ -193,6 +209,44 @@ def generate_visualizations(data: Dict, output_dir: str, prefix: str = "sample")
                 os.path.join(output_dir, f"{prefix}_query_{group}.pdf"),
                 img_path, query_cells,
                 query_labels=query_labels, row_labels=vit_names)
+
+    # 5b. Spatial mask overlays (mask_e, mask_d)
+    if data.get("dec_raw"):
+        raw = data["dec_raw"]
+        for key in ("mask_e", "mask_d"):
+            val = raw.get(key)
+            if val is not None:
+                # val: [B, k, M] bool → take query 0 as representative
+                vec = to_numpy(val[0][0].float())  # [M]
+                layers = split_multiscale(vec, nl, ppl)
+                preset_overlay_grid(
+                    os.path.join(output_dir, f"{prefix}_{key}.pdf"),
+                    img_path, layers, row_labels=vit_names,
+                    title=f"{key} — {target}" if target else key)
+
+    # # 5c. Query-level bar charts (query_mask_e, query_mask_d, logits_e, logits_d)
+    # if data.get("dec_raw"):
+    #     raw = data["dec_raw"]
+    #     for key in ("query_mask_e", "query_mask_d"):
+    #         val = raw.get(key)
+    #         if val is not None:
+    #             vec = to_numpy(val[0])  # [Nq]
+    #             _plot_query_bars(
+    #                 os.path.join(output_dir, f"{prefix}_{key}.pdf"),
+    #                 vec,
+    #                 labels=[f"Q{i + 1}" for i in range(len(vec))],
+    #                 title=f"{key} — Active Queries ({target})" if target else f"{key} — Active Queries",
+    #                 ylabel="Active (1) / Inactive (0)")
+    #     for key in ("logits_e", "logits_d"):
+    #         val = raw.get(key)
+    #         if val is not None:
+    #             vec = to_numpy(val[0])  # [Nq]
+    #             _plot_query_bars(
+    #                 os.path.join(output_dir, f"{prefix}_{key}.pdf"),
+    #                 vec,
+    #                 labels=[f"Q{i + 1}" for i in range(len(vec))],
+    #                 title=f"{key} — Query Activation Logits ({target})" if target else f"{key} — Query Activation Logits",
+    #                 ylabel="Logit Value")
 
     # 6. Histograms
     if data.get("dec_pooled"):
@@ -374,3 +428,23 @@ def _vit_names(layer_indices: list) -> list:
         actual = idx if idx >= 0 else 12 + idx
         names.append(f"ViT L{actual + 1}")
     return names
+
+
+def _plot_query_bars(save_path: str, values: np.ndarray,
+                     labels: list, title: str = "",
+                     ylabel: str = "Value"):
+    """Bar chart of per-query values (e.g. logits, masks)."""
+    import matplotlib.pyplot as plt
+
+    n = len(values)
+    fig, ax = plt.subplots(figsize=(max(6, n * 0.4), 3.5))
+    colors = ["#d62728" if v > 0 else "#7f7f7f" for v in values]
+    ax.bar(range(n), values, color=colors, width=0.7, edgecolor="white", linewidth=0.3)
+    ax.set_xticks(range(n))
+    ax.set_xticklabels(labels, rotation=45, ha="right", fontsize=7)
+    ax.set_ylabel(ylabel, fontsize=9)
+    ax.set_title(title, fontsize=10)
+    ax.grid(axis="y", alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(save_path)
+    plt.close(fig)
