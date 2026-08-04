@@ -186,9 +186,6 @@ def main(rank, world_size, cfg):
 
     if rank == 0: logger.info(f"Start training on {world_size} GPUs with FSDP...")
 
-    # ★ 初始化可视化状态（用于在训练循环内按步频触发可视化） ★
-    vis_state = {"last_vis_step": -1} if cfg.get("vis_freq", -1) > 0 else None
-
     for E in range(start_epoch, cfg.epochs):
         train_sampler.set_epoch(E)
         eval_sampler.set_epoch(E)
@@ -201,7 +198,6 @@ def main(rank, world_size, cfg):
             E=E,
             rank=rank,
             cfg=cfg,
-            vis_state=vis_state,
         )
         scheduler.step()
         if rank == 0:

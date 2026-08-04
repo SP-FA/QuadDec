@@ -60,7 +60,7 @@ def gumbel_top_k_index(logits, k, tau=1.0):
     return indices, mask
 
 
-class DETRDecoderBlock(nn.Module):
+class QuadDec_DETRDecoderBlock(nn.Module):
     """
     双稀疏 + Slot Attention 竞争的 decoder block。
 
@@ -202,7 +202,7 @@ class DETRDecoderBlock(nn.Module):
         return query
 
 
-class DETRDecoder(nn.Module):
+class QuadDec_DETRDecoder(nn.Module):
     def __init__(
         self,
         dim=512,
@@ -238,7 +238,7 @@ class DETRDecoder(nn.Module):
         num_query = a_query + o_query + epsilon_query + delta_query
         self.query = nn.Embedding(num_query, dim)
 
-        decoder_layer = DETRDecoderBlock(
+        decoder_layer = QuadDec_DETRDecoderBlock(
             dim=dim,
             dim_ffn=dim_ffn,
             dropout=dropout,
