@@ -4,6 +4,7 @@ from dataset.C_GQA.loader import CGQADataset
 from dataset.MIT_States.loader import MITStatesDataset
 from dataset.UT_Zappos.loader import UTZapposDataset
 from dataset.base_dataset import BaseTrainDataset, BaseEvalDataset
+from dataset.cycle_sampler import CompositionCycleBatchSampler
 
 
 class C_GQATrainDataset(CGQADataset, BaseTrainDataset): pass

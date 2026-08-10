@@ -32,10 +32,9 @@ dropout: 0.1
 activation: "relu"  # "relu", "gelu", "glu", or "silu"
 n_heads: 8
 num_layers: 2
-a_query: 5
-o_query: 5
-epsilon_query: 5
-delta_query: 5
+# Conditional evidence decoder uses one query per responsibility:
+# object -> object-conditioned attribute -> interaction residual.
+# The legacy multi-query counts are no longer used.
 
 # training
 B: 32
@@ -56,17 +55,6 @@ vis_samples: 1     # 每次可视化生成的样本数
 output_dir: "./output"
 resume:
 
-# BMP-Net inspired probabilistic blocking (only during training)
-p_block_ao: 0.02   # probability of blocking a<->o attention (self + cross attn)
-p_block_eps: 0.02  # probability of blocking epsilon from seeing a/o in self-attn
-
-# Dual Sparse + Slot Attention (new)
-k_query: 5           # 每个样本激活的 epsilon/delta query 数量
-eps_patch_ratio: 0.2  # epsilon 关注的 patch 比例 (~20%)
-delta_patch_ratio: 0.4  # delta 关注的 patch 比例 (~40%)
-gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
-# lambda_load_balance: 0.1  # 负载均衡损失权重
-
 # loss
 auxiliary_loss: False
 
@@ -85,6 +73,19 @@ lambda_invariance: 1.0
 lambda_cls: 1.0
 lambda_dn: 1.0
 lambda_proj: 1.0
+
+# Shared-support conditional evidence regularization.
+# It aligns primitive semantics across compositions without forcing the
+# attribute and object attention maps to be spatially disjoint.
+use_primitive_consistency: true
+lambda_primitive_consistency: 0.1
+use_composition_cycle: true
+lambda_composition_cycle: 0.05
+
+# Use the new independent batch sampler to place an observed 2x2
+# attribute-object cycle in every per-GPU training batch.
+use_cycle_sampler: true
+cycle_sampler_seed: 3407
 
 ot_eps: 0.05
 ot_rho_row: 1.0
