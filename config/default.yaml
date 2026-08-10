@@ -44,8 +44,8 @@ model_name: "artq"
 # Sparse patch selection is shared by the three independent new-model branches.
 # "none": all ViT patches; "random": random/topological control; "learned":
 # context-conditioned Top-K scoring.
-sparse_patch_mode: "learned"  # "none" | "random" | "learned"
-sparse_patch_ratio: 0.4
+sparse_patch_mode: "none"  # "none" | "random" | "learned"
+sparse_patch_ratio: 0.1
 
 # ARTQ: Annotation-aware Recursive Type Querying
 num_attr_types: 6
