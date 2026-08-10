@@ -37,6 +37,13 @@ o_query: 5
 epsilon_query: 5
 delta_query: 5
 
+# CORE is independent of QuadDec.  Use closed-world evaluation (`ow: false`).
+model_name: "core"
+sparse_patch_mode: "learned"  # "none" | "random" | "learned"
+sparse_patch_ratio: 0.4
+refinement_steps: 2
+lambda_mask_diversity: 0.05
+
 # training
 B: 32
 epochs: 40
