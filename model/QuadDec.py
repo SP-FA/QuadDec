@@ -3,7 +3,7 @@ from torch import nn
 import torch.nn.functional as F
 from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
 
-from model import CLIP, DETREncoder, DETRDecoder, CLIP2
+from model import CLIP, DETREncoder, QuadDec_DETRDecoder, CLIP2
 from model.FFN import PredictHead
 from dataset.base_dataset import BaseDataset
 
@@ -38,7 +38,7 @@ class QuadDec4Img(nn.Module):
         #     cfg.n_heads,
         #     cfg.num_layers,
         # )
-        self.decoder = DETRDecoder(
+        self.decoder = QuadDec_DETRDecoder(
             cfg.dim,
             cfg.dim_ffn,
             cfg.dropout,

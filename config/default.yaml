@@ -65,17 +65,17 @@ k_query: 5           # 每个样本激活的 epsilon/delta query 数量
 eps_patch_ratio: 0.2  # epsilon 关注的 patch 比例 (~20%)
 delta_patch_ratio: 0.4  # delta 关注的 patch 比例 (~40%)
 gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
-lambda_load_balance: 0.1  # 负载均衡损失权重
+# lambda_load_balance: 0.1  # 负载均衡损失权重
 
 # loss
 auxiliary_loss: False
 
-use_orth: True
-use_recon: True
-use_invariance: False
+# use_orth: True
+# use_recon: True
+# use_invariance: False
 use_cls: True
-use_denoising: False
-use_proj_ot: False
+# use_denoising: False
+# use_proj_ot: False
 
 temperature: 0.07
 

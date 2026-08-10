@@ -61,13 +61,6 @@ def gumbel_top_k_index(logits, k, tau=1.0):
 
 
 class QuadDec_DETRDecoderBlock(nn.Module):
-    """
-    双稀疏 + Slot Attention 竞争的 decoder block。
-
-    输入是已经选好的 k=k_query 个 query（4 组各 k 个，共 4k 个）。
-    Patch 稀疏化：bias-guided Gumbel-Top-K 选 patch 子集。
-    Slot Attention：epsilon/delta 用 query-维度 softmax 竞争，防止趋同。
-    """
     def __init__(
         self,
         dim=512,
