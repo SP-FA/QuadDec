@@ -40,8 +40,8 @@ delta_query: 5
 # CSPQ is independent of QuadDec.  Sparse patches are shared experimental
 # controls across the three proposed model branches.
 model_name: "cspq"
-sparse_patch_mode: "learned"  # "none" | "random" | "learned"
-sparse_patch_ratio: 0.4
+sparse_patch_mode: "none"  # "none" | "random" | "learned"
+sparse_patch_ratio: 0.1
 num_attr_types: 6
 attr_type_names: ["color", "material", "state", "shape", "action", "other"]
 attr_type_map: {}
