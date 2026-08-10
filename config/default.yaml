@@ -46,7 +46,7 @@ gamma: 0.5
 use_amp: False
 
 device: "cuda"  # "cuda" or "cpu"
-gpus: "0"  # list of GPU ids to use for training
+gpus: "0,1"  # list of GPU ids to use for training
 
 print_freq: 100
 save_freq: 10
