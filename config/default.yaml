@@ -45,7 +45,7 @@ refinement_steps: 2
 lambda_mask_diversity: 0.05
 
 # training
-B: 32
+B: 64
 epochs: 60
 lr: 0.000025
 weight_decay: 0.00001
