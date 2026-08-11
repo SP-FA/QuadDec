@@ -9,7 +9,17 @@ class CORECriterion(SetCriterion):
 
     def forward(self, res, batch, model):
         d = res["output_v"].device
-        la, lo, lc = classification_loss(res["output_v"], model, self.vocab_t_a, self.vocab_t_o, self.vocab_t_c, batch["attr_label"].to(d), batch["obj_label"].to(d), batch["pair_label"].to(d), self.cfg.temperature)
+        la, lo, lc = classification_loss(
+            res["output_v"], 
+            model, 
+            self.vocab_t_a, 
+            self.vocab_t_o, 
+            self.vocab_t_c, 
+            batch["attr_label"].to(d), 
+            batch["obj_label"].to(d), 
+            batch["pair_label"].to(d), 
+            self.cfg.temperature
+        )
         masks = res["patch_masks"].float()
         if masks.shape[1] < 2 or self.cfg.get("sparse_patch_mode", "none") == "none":
             ld = torch.zeros((), device=d)
