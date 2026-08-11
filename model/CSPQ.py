@@ -40,7 +40,15 @@ class CSPQ(nn.Module):
         a = self.attr_head(attribute_tokens.mean(1)).squeeze(1)
         o = self.obj_head(object_feature).squeeze(1)
         epsilon = self.pair_head(torch.cat([a, o], -1))
-        result = {"output_v": torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1), "type_logits": type_logits.unsqueeze(1), "patch_masks": mask.unsqueeze(1)}
+        result = {
+            "output_v": torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1), 
+            "type_logits": type_logits.unsqueeze(1), 
+            "patch_masks": mask.unsqueeze(1)
+        }
         if return_attention:
-            result.update({"attention": {"object": object_attn, "attribute": attr_attn}, "img_feat": patches, "img_paths": batch.get("image_paths", [])})
+            result.update({
+                "attention": {"object": object_attn, "attribute": attr_attn}, 
+                "img_feat": patches, 
+                "img_paths": batch.get("image_paths", [])
+            })
         return result
