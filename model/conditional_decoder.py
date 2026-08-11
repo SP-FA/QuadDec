@@ -94,13 +94,13 @@ class ConditionalEvidenceDecoder(nn.Module):
         self.layers = clone_layers(block, num_layers)
         self.norm = nn.LayerNorm(dim)
 
-    def forward(self, patches, image_global=None, return_attention=False):
+    def forward(self, patches, img_global=None, return_attention=False):
         batch_size = patches.shape[0]
-        if image_global is None:
-            image_global = patches.mean(dim=1)
+        if img_global is None:
+            img_global = patches.mean(dim=1)
 
         object_query = self.object_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
-        object_query = object_query + self.global_to_object(image_global).unsqueeze(1)
+        object_query = object_query + self.global_to_object(img_global).unsqueeze(1)
         attribute_query = self.attribute_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
         interaction_query = self.interaction_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
 
