@@ -38,7 +38,7 @@ num_layers: 2
 
 # training
 B: 32
-epochs: 40
+epochs: 60
 lr: 0.000025
 weight_decay: 0.00001
 step_size: 5

@@ -21,63 +21,58 @@ class ConditionalEvidenceBlock(nn.Module):
 
     def __init__(self, dim, dim_ffn, dropout, activation, n_heads):
         super().__init__()
-        self.object_cross_attention = MultiHeadAttention(dim, n_heads, dropout)
-        self.attribute_cross_attention = MultiHeadAttention(dim, n_heads, dropout)
-        self.interaction_cross_attention = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_o = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_a = MultiHeadAttention(dim, n_heads, dropout)
+        self.cross_attn_c = MultiHeadAttention(dim, n_heads, dropout)
 
-        self.object_norm = AddNorm(dim, dropout)
-        self.attribute_norm = AddNorm(dim, dropout)
-        self.interaction_norm = AddNorm(dim, dropout)
-        self.object_ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
-        self.attribute_ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
-        self.interaction_ffn = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
+        self.add_norm_o = AddNorm(dim, dropout)
+        self.add_norm_a = AddNorm(dim, dropout)
+        self.add_norm_c = AddNorm(dim, dropout)
 
-        self.object_to_attribute = nn.Sequential(
-            nn.Linear(dim, dim), nn.LayerNorm(dim), nn.GELU(), nn.Linear(dim, dim)
+        self.ffn_o = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
+        self.ffn_a = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
+        self.ffn_c = FeedForwardNetwork(dim, dim_ffn, dropout, activation)
+
+        self.o2a = nn.Sequential(
+            nn.Linear(dim, dim), 
+            nn.LayerNorm(dim), 
+            nn.GELU(), 
+            nn.Linear(dim, dim)
         )
-        self.primitive_to_interaction = nn.Sequential(
-            nn.Linear(2 * dim, dim), nn.LayerNorm(dim), nn.GELU(), nn.Linear(dim, dim)
+        self.ao2c = nn.Sequential(
+            nn.Linear(2 * dim, dim), 
+            nn.LayerNorm(dim), 
+            nn.GELU(), 
+            nn.Linear(dim, dim)
         )
 
-    def forward(self, patches, object_query, attribute_query, interaction_query, return_attention=False):
-        object_update, object_attention = self.object_cross_attention(
-            object_query, patches, patches
-        )
-        object_query = self.object_ffn(self.object_norm(object_query, object_update))
+    def forward(self, patches, o_query, a_query, c_query, return_attention=False):
+        x_o, attn_o = self.cross_attn_o(o_query, patches, patches)
+        o_query = self.ffn_o(self.add_norm_o(o_query, x_o))
 
         # Attribute appearance is object-dependent, while both branches can
         # legitimately draw evidence from the same target patches.
-        conditioned_attribute = attribute_query + self.object_to_attribute(object_query)
-        attribute_update, attribute_attention = self.attribute_cross_attention(
-            conditioned_attribute, patches, patches
-        )
-        attribute_query = self.attribute_ffn(
-            self.attribute_norm(conditioned_attribute, attribute_update)
-        )
+        conditioned_a = a_query + self.o2a(o_query)
+        x_a, attn_a = self.cross_attn_a(conditioned_a, patches, patches)
+        a_query = self.ffn_a(self.add_norm_a(conditioned_a, x_a))
 
-        primitive_context = self.primitive_to_interaction(
-            torch.cat([attribute_query, object_query], dim=-1)
-        )
-        conditioned_interaction = interaction_query + primitive_context
-        interaction_update, interaction_attention = self.interaction_cross_attention(
-            conditioned_interaction, patches, patches
-        )
-        interaction_query = self.interaction_ffn(
-            self.interaction_norm(conditioned_interaction, interaction_update)
-        )
+        ao_context = self.ao2c(torch.cat([a_query, o_query], dim=-1))
+        conditioned_c = c_query + ao_context
+        x_c, attn_c = self.cross_attn_c(conditioned_c, patches, patches)
+        c_query = self.ffn_c(self.add_norm_c(conditioned_c, x_c))
 
         if return_attention:
             return (
-                object_query,
-                attribute_query,
-                interaction_query,
+                o_query,
+                a_query,
+                c_query,
                 {
-                    "object": object_attention,
-                    "attribute": attribute_attention,
-                    "interaction": interaction_attention,
+                    "object": attn_o,
+                    "attribute": attn_a,
+                    "interaction": attn_c,
                 },
             )
-        return object_query, attribute_query, interaction_query
+        return o_query, a_query, c_query
 
 
 class ConditionalEvidenceDecoder(nn.Module):
@@ -85,10 +80,10 @@ class ConditionalEvidenceDecoder(nn.Module):
 
     def __init__(self, dim, dim_ffn, dropout, activation, n_heads, num_layers):
         super().__init__()
-        self.object_query = nn.Embedding(1, dim)
-        self.attribute_query = nn.Embedding(1, dim)
-        self.interaction_query = nn.Embedding(1, dim)
-        self.global_to_object = nn.Linear(dim, dim)
+        self.o_query = nn.Embedding(1, dim)
+        self.a_query = nn.Embedding(1, dim)
+        self.c_query = nn.Embedding(1, dim)
+        self.global2o = nn.Linear(dim, dim)
 
         block = ConditionalEvidenceBlock(dim, dim_ffn, dropout, activation, n_heads)
         self.layers = clone_layers(block, num_layers)
@@ -99,25 +94,24 @@ class ConditionalEvidenceDecoder(nn.Module):
         if img_global is None:
             img_global = patches.mean(dim=1)
 
-        object_query = self.object_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
-        object_query = object_query + self.global_to_object(img_global).unsqueeze(1)
-        attribute_query = self.attribute_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
-        interaction_query = self.interaction_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
+        o_query = self.o_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
+        o_query = o_query + self.global2o(img_global).unsqueeze(1)
+        a_query = self.a_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
+        c_query = self.c_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
 
         attention = []
         for layer in self.layers:
             if return_attention:
-                object_query, attribute_query, interaction_query, layer_attention = layer(
-                    patches, object_query, attribute_query, interaction_query, return_attention=True
+                o_query, a_query, c_query, layer_attention = layer(
+                    patches, o_query, a_query, c_query, return_attention=True
                 )
                 attention.append(layer_attention)
             else:
-                object_query, attribute_query, interaction_query = layer(
-                    patches, object_query, attribute_query, interaction_query
+                o_query, a_query, c_query = layer(
+                    patches, o_query, a_query, c_query
                 )
-
-        # Keep [attribute, object, interaction] ordering for downstream code.
-        output = torch.cat([attribute_query, object_query, interaction_query], dim=1)
+                
+        output = torch.cat([a_query, o_query, c_query], dim=1)
         output = self.norm(output)
         if return_attention:
             return output, attention
