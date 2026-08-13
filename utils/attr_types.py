@@ -2,10 +2,13 @@ import json
 
 
 def build_attr_type_ids(attr_names, type_names, type_map_path):
+    type_to_id = {name: i for i, name in enumerate(type_names)}
+    
     with open(type_map_path, "r", encoding="utf-8") as f:
-        overrides = json.load(f)
+        type_map = json.load(f)
 
-    label = []
+    labels = []
     for name in attr_names:
-        label.append(overrides[name])
-    return label
+        assigned = type_map[name]
+        labels.append(type_to_id[assigned])
+    return labels
