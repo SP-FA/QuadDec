@@ -57,7 +57,7 @@ lambda_type: 0.2
 
 # training
 B: 64
-epochs: 40
+epochs: 50
 lr: 0.000025
 weight_decay: 0.00001
 step_size: 5
