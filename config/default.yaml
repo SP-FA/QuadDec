@@ -45,7 +45,7 @@ sparse_patch_ratio: 0.1
 
 num_attr_types: 6
 attr_type_names: ["color", "material", "state", "shape", "action", "other"]
-attr_type_map: "/home/spfa/repo/QuadDec/config/cgqa_attr_type_map.json"
+attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
 
 queries_per_type: 2
 lambda_type: 0.2
