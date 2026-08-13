@@ -12,9 +12,9 @@ pretrained: "/home/spfa/weights/clip_vit_base_patch32"
 clip_arch: "ViT-B/32"  # "ViT-L/14" | "ViT-B/32"
 
 # CLIP 多尺度特征提取：指定需要提取特征的 transformer 层索引
-# 负数表示从最后一层倒数，例如 [-1] = 仅最后一层, [-1, -3, -5] = 最后三层
+# 负数表示从最后一层倒数，例如 [-1] = 仅最后一层
 # ViT-B/32 共 12 层，索引 0~11
-layer_indices: [1, 2, 3, -3, -2, -1]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11] | [1, 2, 3, -3, -2, -1] 
+layer_indices: [1, 5, 9, 11]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11] | [1, 2, 3, -3, -2, -1] 
 
 # adapter (parameter-efficient fine-tuning for CLIP visual encoder)
 use_adapter: true  # 是否启用 adapter 微调
