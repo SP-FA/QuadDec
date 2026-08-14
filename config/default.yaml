@@ -7,6 +7,7 @@ ow: False
 
 num_workers: 4
 
+#########################################################################################
 # model
 pretrained: "/home/spfa/weights/clip_vit_base_patch32"
 clip_arch: "ViT-B/32"  # "ViT-L/14" | "ViT-B/32"
@@ -38,30 +39,27 @@ epsilon_query: 5
 delta_query: 5
 
 # Experiment model.  `quaddec` preserves the original implementation;
-# ARTQ lives on the artq-sparse-router branch.
 model_name: "artq"
 
-# Sparse patch selection is shared by the three independent new-model branches.
-# "none": all ViT patches; "random": random/topological control; "learned":
-# context-conditioned Top-K scoring.
-sparse_patch_mode: "none"  # "none" | "random" | "learned"
-sparse_patch_ratio: 0.1
+# ARTQ
+artq:
+  sparse_patch_mode: "none"  # "none" | "random" | "learned"
+  sparse_patch_ratio: 0.5
+  num_attr_types: 6
+  attr_type_names: ["color", "material", "state", "shape", "action", "other"]
+  attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
+  queries_per_type: 2
+  refinement_steps: 2
+  lambda_type: 0.2
 
-# ARTQ: Annotation-aware Recursive Type Querying
-num_attr_types: 6
-attr_type_names: ["color", "material", "state", "shape", "action", "other"]
-attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
-queries_per_type: 2
-refinement_steps: 2
-lambda_type: 0.2
+# CORE
+core:
+  sparse_patch_mode: "none"  # "none" | "random" | "learned"
+  sparse_patch_ratio: 0.5
+  refinement_steps: 2
+  lambda_mask_diversity: 0.05
 
-# CORE is independent of QuadDec.  Use closed-world evaluation (`ow: false`).
-model_name: "core"
-sparse_patch_mode: "none"  # "none" | "random" | "learned"
-sparse_patch_ratio: 0.1
-refinement_steps: 2
-lambda_mask_diversity: 0.05
-
+#########################################################################################
 # training
 B: 64
 epochs: 60
@@ -92,6 +90,7 @@ delta_patch_ratio: 0.4  # delta 关注的 patch 比例 (~40%)
 gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
 # lambda_load_balance: 0.1  # 负载均衡损失权重
 
+#########################################################################################
 # loss
 auxiliary_loss: False
 
@@ -117,6 +116,7 @@ ot_rho_col: 0.01
 ot_lambda_range: 1.0
 ot_sinkhorn_iter: 64
 
+#########################################################################################
 # eval
 eval_freq: 5  # training 阶段多少个 epcoh eval 一次
 

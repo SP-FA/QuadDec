@@ -164,7 +164,7 @@ def main(rank, world_size, cfg):
             tuple(cfg.attr_type_names),
             cfg.attr_type_map,
         ))
-    elif: cfg.model_name == "core":
+    elif cfg.model_name == "core":
         criterion = CORECriterion(cfg).to(rank)
     else:
         criterion = SetCriterion(cfg).to(rank)
@@ -278,6 +278,10 @@ if __name__ == "__main__":
 
     if cfg.clip_arch == "ViT-B/32": cfg.dim = 512
     else:                           cfg.dim = 768
+
+    model_cfg = cfg[cfg.model_name]
+    for key, value in model_cfg.items():
+        cfg[key] = value
 
     os.makedirs(cfg.output_dir, exist_ok=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = cfg.gpus

@@ -68,7 +68,7 @@ class ARTQ(nn.Module):
             probabilities = logits.softmax(dim=-1)
             queries = torch.einsum("bk,kqd->bqd", probabilities, self.type_queries)
 
-            selected, mask, _ = self.selector(patches, state)
+            selected, mask = self.selector(patches, state)
             x_a, attn_a = self.cross_attn_a(queries, selected, selected)
             x_a = x_a.mean(dim=1)
             state = self.state_cell(torch.cat([x_a, x_o], dim=-1), state)
