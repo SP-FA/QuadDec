@@ -129,10 +129,20 @@ class SetCriterion(nn.Module):
         self.register_buffer("vocab_t_a", t_a, persistent=False)
         self.register_buffer("vocab_t_o", t_o, persistent=False)
         self.register_buffer("vocab_t_c", t_c, persistent=False)
+
+    def _vocab_tensors(self, res):
+        """优先使用模型 forward 里按最新 prompt 重算的词表特征，回退到 buffer。"""
+        return (
+            res.get("vocab_t_a", self.vocab_t_a),
+            res.get("vocab_t_o", self.vocab_t_o),
+            res.get("vocab_t_c", self.vocab_t_c),
+        )
     
     def forward(self, res, batch, model):
         if self.cfg.auxiliary_loss: raise NotImplementedError
         D = res["output_v"].device
+
+        t_a, t_o, t_c = self._vocab_tensors(res)
         
         output = res["output_v"]
         composition = res.get("composition_feature")
@@ -145,9 +155,9 @@ class SetCriterion(nn.Module):
         l_a, l_o, l_c = classification_loss(
             classification_output,
             model,
-            self.vocab_t_a,
-            self.vocab_t_o,
-            self.vocab_t_c,
+            t_a,
+            t_o,
+            t_c,
             attr_label,
             obj_label,
             pair_label,

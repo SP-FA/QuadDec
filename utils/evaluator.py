@@ -44,9 +44,14 @@ class SetEvaluator(nn.Module):
         z_o = o  # + delta_t
         z_c = res.get("composition_feature", a + o + interaction)  # + delta_t
 
-        logits_a = vocab_logits(z_a, self.vocab_t_a, self.temperature)  # [B, K_a]
-        logits_o = vocab_logits(z_o, self.vocab_t_o, self.temperature)  # [B, K_o]
-        logits_c = vocab_logits(z_c, self.vocab_t_c, self.temperature)  # [B, K_c]
+        # prompt 开启时优先使用模型 forward 里按最新 prompt 重算的词表特征
+        t_a = res.get("vocab_t_a", self.vocab_t_a)
+        t_o = res.get("vocab_t_o", self.vocab_t_o)
+        t_c = res.get("vocab_t_c", self.vocab_t_c)
+
+        logits_a = vocab_logits(z_a, t_a, self.temperature)  # [B, K_a]
+        logits_o = vocab_logits(z_o, t_o, self.temperature)  # [B, K_o]
+        logits_c = vocab_logits(z_c, t_c, self.temperature)  # [B, K_c]
 
         pred_a = F.softmax(logits_a, dim=-1)
         pred_o = F.softmax(logits_o, dim=-1)

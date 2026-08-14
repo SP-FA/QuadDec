@@ -108,6 +108,60 @@ class LoRALinear(nn.Module):
         return result + lora_delta
 
 
+class PromptTuner(nn.Module):
+    """WARM-CAT 文本侧的 CoOp 式 prompt 微调：
+    可学习的三类 context 向量（a_ctx/o_ctx/c_ctx）+ 属性/对象词嵌入 soft_a_o。
+    文本 transformer 主干保持冻结，只有这里注册的参数参与训练。
+    """
+    def __init__(self, clip, tokenizer, dtype):
+        super().__init__()
+        # 不把 clip 注册为子模块，避免 named_parameters 混入冻结的 clip 参数
+        object.__setattr__(self, "clip", clip)
+        object.__setattr__(self, "tokenizer", tokenizer)
+        self.dtype = dtype
+        self.ctx_init = ["a photo of ", "a photo of ", "a photo of "]
+        self.n_ctx = [len(ctx.split()) for ctx in self.ctx_init]
+        self.initialized = False
+
+    @torch.no_grad()
+    def init_params(self, t_a, t_o):
+        device = self.clip.token_embedding.weight.device
+        prompt = self.tokenizer(self.ctx_init, context_length=8).to(device)
+        embedding = self.clip.token_embedding(prompt)
+        a_ctx = embedding[1, 1 : 1 + self.n_ctx[1], :].clone()
+        o_ctx = embedding[2, 1 : 1 + self.n_ctx[2], :].clone()
+        c_ctx = embedding[0, 1 : 1 + self.n_ctx[0], :].clone()
+
+        tokenized = torch.cat(
+            [self.tokenizer(tok, context_length=8) for tok in t_a + t_o]
+        ).to(device)
+        orig_embedding = self.clip.token_embedding(tokenized)
+        soft_a_o = torch.zeros(
+            (len(t_a) + len(t_o), orig_embedding.size(-1)),
+            device=device,
+            dtype=orig_embedding.dtype,
+        )
+        for idx, rep in enumerate(orig_embedding):
+            eos_idx = tokenized[idx].argmax()
+            soft_a_o[idx, :] = torch.mean(rep[1:eos_idx, :], axis=0)
+
+        self.soft_a_o = nn.Parameter(soft_a_o.to(self.dtype))
+        self.a_ctx = nn.Parameter(a_ctx.to(self.dtype))
+        self.o_ctx = nn.Parameter(o_ctx.to(self.dtype))
+        self.c_ctx = nn.Parameter(c_ctx.to(self.dtype))
+        # no_grad 内创建的 Parameter 默认 requires_grad=False，需要显式打开
+        self.soft_a_o.requires_grad_(True)
+        self.a_ctx.requires_grad_(True)
+        self.o_ctx.requires_grad_(True)
+        self.c_ctx.requires_grad_(True)
+        self.initialized = True
+
+    def forward(self, t_a, t_o):
+        if not self.initialized:
+            self.init_params(t_a, t_o)
+        return self.soft_a_o, self.a_ctx, self.o_ctx, self.c_ctx
+
+
 class CLIP(nn.Module):
     def __init__(self, path: str):
         super().__init__()
@@ -215,7 +269,8 @@ class CLIP2(nn.Module):
         clip_arch="ViT-B/32", 
         context_length=8,
         layer_indices=None,
-        finetune_method="none",
+        visual_finetune_method="none",
+        text_finetune_method="none",
         finetune_layers=0,
         adapter_dim=64,
         adapter_dropout=0.1,
@@ -243,32 +298,46 @@ class CLIP2(nn.Module):
         self.num_layers = len(list(self.clip.visual.transformer.resblocks))
         self.embed_dim = self.clip.visual.transformer.width
 
-        # 统一微调方式: "none" | "partial" | "adapter" | "lora"
-        self.finetune_method = finetune_method.lower()
-        if self.finetune_method not in ("none", "partial", "adapter", "lora"):
+        # 统一视觉微调方式: "none" | "partial" | "adapter" | "lora"
+        self.visual_finetune_method = visual_finetune_method.lower()
+        if self.visual_finetune_method not in ("none", "partial", "adapter", "lora"):
             raise ValueError(
-                f"Unknown finetune_method={finetune_method!r}, expected one of "
+                f"Unknown visual_finetune_method={visual_finetune_method!r}, expected one of "
                 "('none', 'partial', 'adapter', 'lora')"
             )
-        if self.finetune_method == "partial" and finetune_layers <= 0:
+        if self.visual_finetune_method == "partial" and finetune_layers <= 0:
             raise ValueError(
-                "finetune_method='partial' requires finetune_layers >= 1"
+                "visual_finetune_method='partial' requires finetune_layers >= 1"
             )
         self.finetune_layers = finetune_layers
+        self.use_adapter = self.visual_finetune_method == "adapter"
+        self.use_lora = self.visual_finetune_method == "lora"
+
+        # 文本 prompt 微调方式: "none" | "prompt"
+        self.text_finetune_method = text_finetune_method.lower()
+        if self.text_finetune_method not in ("none", "prompt"):
+            raise ValueError(
+                f"Unknown text_finetune_method={text_finetune_method!r}, expected one of "
+                "('none', 'prompt')"
+            )
+        self.prompt_tuner = None
+        self._text_vocab = None
+        self._vocab_text_cache = None
+        self._vocab_text_cache_epoch = None
         
         # 冻结所有 CLIP 参数
         for p in self.parameters():
             p.requires_grad = False
 
         # Partial Fine-tuning: 解冻 ViT 最后 K 层
-        if self.finetune_method == "partial":
+        if self.visual_finetune_method == "partial":
             start_layer = max(0, self.num_layers - finetune_layers)
             for i in range(start_layer, self.num_layers):
                 for p in self.clip.visual.transformer.resblocks[i].parameters():
                     p.requires_grad = True
 
         # LoRA: 对 ViT 每层的 QKV 和 out_proj 施加低秩增量
-        if self.finetune_method == "lora":
+        if self.use_lora:
             # 每层需要4个 LoRA 模块: q_proj, k_proj, v_proj, out_proj
             # 实际 CLIP 使用 in_proj_weight 合并了 QKV，但这里我们直接对
             # MultiheadAttention 的 in_proj 和 out_proj 应用 LoRA
@@ -295,7 +364,7 @@ class CLIP2(nn.Module):
                 ))  # out_proj
 
         # Adapter 参数高效微调
-        if self.finetune_method == "adapter":
+        if self.use_adapter:
             adapter_num = 2 * self.num_layers  # MHA后 + FFN后，每层2个
             self.additional_visual_params = nn.ModuleList([
                 Adapter(
@@ -312,7 +381,7 @@ class CLIP2(nn.Module):
         """
         super().train(mode)
         self.clip.eval()
-        if self.finetune_method == "partial" and mode:
+        if self.visual_finetune_method == "partial" and mode:
             start_layer = max(0, self.num_layers - self.finetune_layers)
             for i in range(start_layer, self.num_layers):
                 self.clip.visual.transformer.resblocks[i].train(True)
@@ -450,15 +519,24 @@ class CLIP2(nn.Module):
 
     def construct_soft_prompt(self, t_a, t_o):
         # token_ids indicates the position of [EOS]
-        token_ids = self.tokenizer(self.prompt_template, context_length=8).cuda()
+        device = self.clip.token_embedding.weight.device
+        token_ids = self.tokenizer(self.prompt_template, context_length=8).to(device)
+
+        if self.text_finetune_method == "prompt":
+            if self.prompt_tuner is None:
+                self.prompt_tuner = PromptTuner(self.clip, self.tokenizer, self.dtype)
+            soft_a_o, a_ctx, o_ctx, c_ctx = self.prompt_tuner(t_a, t_o)
+            return token_ids, soft_a_o, a_ctx, o_ctx, c_ctx
 
         tokenized = torch.cat([
                 self.tokenizer(tok, context_length=8)
                 for tok in t_a + t_o
-        ])
-        orig_token_embedding = self.clip.token_embedding(tokenized.cuda())
+        ]).to(device)
+        orig_token_embedding = self.clip.token_embedding(tokenized)
         soft_a_o = torch.zeros(
             (len(t_a) + len(t_o), orig_token_embedding.size(-1)),
+            device=device,
+            dtype=orig_token_embedding.dtype,
         )
         for idx, rep in enumerate(orig_token_embedding):
             eos_idx = tokenized[idx].argmax()
@@ -466,7 +544,7 @@ class CLIP2(nn.Module):
 
         ctx_init = ["a photo of ", "a photo of ", "a photo of "]
         n_ctx = [len(ctx.split()) for ctx in ctx_init]
-        prompt = self.tokenizer(ctx_init, context_length=8).cuda()
+        prompt = self.tokenizer(ctx_init, context_length=8).to(device)
         with torch.no_grad():
             embedding = self.clip.token_embedding(prompt)
 
@@ -485,12 +563,13 @@ class CLIP2(nn.Module):
         t_o,
         offset,
     ):
+        pair_idx = pair_idx.to(soft_a_o.device)
         attr_idx, obj_idx = pair_idx[:, 0], pair_idx[:, 1]
         token_tensor, num_elements = list(), [len(pair_idx), offset, len(t_o)]
         for i_element in range(token_ids.shape[0]):
             class_token_ids = token_ids[i_element].repeat(num_elements[i_element], 1)
             token_tensor.append(self.clip.token_embedding(
-                class_token_ids.cuda()
+                class_token_ids.to(soft_a_o.device)
             ).type(self.dtype))
 
         eos_idx = [int(token_ids[i_element].argmax()) for i_element in range(token_ids.shape[0])]
@@ -520,3 +599,44 @@ class CLIP2(nn.Module):
             :, 1 : len(o_ctx) + 1, :
         ] = o_ctx.type(self.dtype)
         return token_tensor
+
+    def set_text_vocab(self, vocab):
+        """存储文本词表（id2str 与 pair 索引），供 text_finetune_method='prompt' 时按 epoch 重编码。"""
+        self._text_vocab = {
+            "t_a": vocab["attr"]["id2str"],
+            "t_o": vocab["obj"]["id2str"],
+            "all_id_pair": vocab["all_id_pair"],
+            "offset": len(vocab["attr"]["id2str"]),
+        }
+
+    def encode_vocab_text_features(self):
+        """用当前 prompt 参数（可训练）编码全词表，返回 (t_a, t_o, t_c)。"""
+        if self._text_vocab is None:
+            raise RuntimeError(
+                "set_text_vocab() must be called before encode_vocab_text_features()"
+            )
+        vocab = self._text_vocab
+        token_ids, soft_a_o, a_ctx, o_ctx, c_ctx = self.construct_soft_prompt(
+            vocab["t_a"], vocab["t_o"]
+        )
+        token_tensors = self.construct_token_tensors(
+            vocab["all_id_pair"], token_ids, soft_a_o, a_ctx, o_ctx, c_ctx,
+            vocab["t_o"], vocab["offset"],
+        )
+        t_a = self.encode_text(token_ids[1], token_tensors[1])
+        t_o = self.encode_text(token_ids[2], token_tensors[2])
+        t_c = self.encode_text(token_ids[0], token_tensors[0])
+        return t_a, t_o, t_c
+
+    def get_vocab_text_features(self, epoch_id=None):
+        """text_finetune_method='prompt' 时返回与最新 prompt 一致的词表文本特征。
+
+        每个 epoch 重算一次并缓存；'none' 时返回 None（调用方回退到 buffer）。
+        """
+        if self.text_finetune_method != "prompt":
+            return None
+        if self._vocab_text_cache is not None and self._vocab_text_cache_epoch == epoch_id:
+            return self._vocab_text_cache
+        self._vocab_text_cache = self.encode_vocab_text_features()
+        self._vocab_text_cache_epoch = epoch_id
+        return self._vocab_text_cache

@@ -75,4 +75,4 @@ def vocab_logits(
         temperature
     """
     z = F.normalize(z.float(), dim=-1, eps=1e-8)
-    return (z @ vocab_emb.t()) / float(temperature)
+    return (z @ vocab_emb.float().t()) / float(temperature)

@@ -10,11 +10,13 @@ class QuadDec4Img(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.auxiliary = cfg.auxiliary_loss
+        self.current_epoch = -1
         # self.backbone = CLIP(cfg.pretrained)
         self.backbone = CLIP2(
             cfg.clip_arch,
             layer_indices=cfg.get("layer_indices", [-1]),
-            finetune_method=cfg.get("finetune_method", "none"),
+            visual_finetune_method=cfg.get("visual_finetune_method", "none"),
+            text_finetune_method=cfg.get("text_finetune_method", "none"),
             finetune_layers=cfg.get("finetune_layers", 0),
             adapter_dim=cfg.get("adapter_dim", 64),
             adapter_dropout=cfg.get("adapter_dropout", 0.1),
@@ -47,6 +49,9 @@ class QuadDec4Img(nn.Module):
         self.register_buffer("vocab_t_a", t_a, persistent=False)
         self.register_buffer("vocab_t_o", t_o, persistent=False)
         self.register_buffer("vocab_t_c", t_c, persistent=False)
+
+    def set_epoch(self, epoch_id):
+        self.current_epoch = epoch_id
     
     def forward(self, batch, return_attention=False):
         image = batch["image"].to(next(self.parameters()).device)
@@ -75,6 +80,10 @@ class QuadDec4Img(nn.Module):
         if return_attention:
             result["attention"] = attn_list
             result["img_feat"] = img_feat
+
+        vocab_text = self.backbone.get_vocab_text_features(self.current_epoch)
+        if vocab_text is not None:
+            result["vocab_t_a"], result["vocab_t_o"], result["vocab_t_c"] = vocab_text
         return result
 
 
@@ -85,6 +94,9 @@ class QuadDec(nn.Module):
     
     def set_vocab_embeddings(self, vocab_embed):
         self.image.set_vocab_embeddings(vocab_embed)
+
+    def set_epoch(self, epoch_id):
+        self.image.set_epoch(epoch_id)
     
     def forward(self, batch, delta_only=False, return_attention=False):
         res_v = self.image(batch, return_attention=return_attention)
@@ -92,6 +104,9 @@ class QuadDec(nn.Module):
             "output_v": res_v["output"],
             "composition_feature": res_v["composition_feature"],
         }
+        for key in ("vocab_t_a", "vocab_t_o", "vocab_t_c"):
+            if key in res_v:
+                result[key] = res_v[key]
         if return_attention:
             result["attention"] = res_v.get("attention", [])
             result["img_feat"] = res_v.get("img_feat", None)

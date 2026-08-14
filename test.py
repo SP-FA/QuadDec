@@ -87,6 +87,8 @@ def main(rank, world_size, cfg):
 
     logger.start_timer(rank, "vocab embedding")
     visual_backbone = model.image.backbone if hasattr(model, "image") else model.backbone
+    if hasattr(visual_backbone, "set_text_vocab"):
+        visual_backbone.set_text_vocab(eval_dataset.vocab)
     t_a, t_o, t_c = build_and_sync_vocab_text_embeddings(
         visual_backbone,
         eval_dataset,

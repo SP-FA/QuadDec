@@ -12,13 +12,15 @@ class CSPQ(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.dim = cfg.dim
+        self.current_epoch = -1
         self.num_types = cfg.get("num_attr_types", 6)
         self.queries_per_type = cfg.get("queries_per_type", 2)
 
         self.backbone = CLIP2(
             cfg.clip_arch, 
             layer_indices=cfg.get("layer_indices", [-1]), 
-            finetune_method=cfg.get("finetune_method", "none"),
+            visual_finetune_method=cfg.get("visual_finetune_method", "none"),
+            text_finetune_method=cfg.get("text_finetune_method", "none"),
             finetune_layers=cfg.get("finetune_layers", 0),
             adapter_dim=cfg.get("adapter_dim", 64), 
             adapter_dropout=cfg.get("adapter_dropout", 0.1), 
@@ -52,6 +54,9 @@ class CSPQ(nn.Module):
         for name, value in zip(("vocab_t_a", "vocab_t_o", "vocab_t_c"), vocab_embed):
             self.register_buffer(name, value, persistent=False)
 
+    def set_epoch(self, epoch_id):
+        self.current_epoch = epoch_id
+
     def forward(self, batch, return_attention=False):
         image = batch["image"].to(next(self.parameters()).device)
         img_cls, patches = self.backbone.encode_image(image.type(self.backbone.dtype))
@@ -78,4 +83,8 @@ class CSPQ(nn.Module):
                 "img_feat": patches, 
                 "img_paths": batch.get("image_paths", [])
             })
+
+        vocab_text = self.backbone.get_vocab_text_features(self.current_epoch)
+        if vocab_text is not None:
+            result["vocab_t_a"], result["vocab_t_o"], result["vocab_t_c"] = vocab_text
         return result

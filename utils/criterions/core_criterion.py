@@ -12,9 +12,7 @@ class CORECriterion(SetCriterion):
         la, lo, lc = classification_loss(
             res["output_v"], 
             model, 
-            self.vocab_t_a, 
-            self.vocab_t_o, 
-            self.vocab_t_c, 
+            *self._vocab_tensors(res),
             batch["attr_label"].to(d), 
             batch["obj_label"].to(d), 
             batch["pair_label"].to(d), 

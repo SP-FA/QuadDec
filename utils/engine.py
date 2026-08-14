@@ -20,6 +20,8 @@ def train_one_epoch(
 ):
     model.train()
     criterion.train()
+    if hasattr(model, "set_epoch"):
+        model.set_epoch(E)
 
     num_batches = len(data_loader)
     epoch_loss_meters = {}

@@ -82,21 +82,6 @@ use_amp: False
 device: "cuda"  # "cuda" or "cpu"
 gpus: "0,1"  # list of GPU ids to use for training
 
-# finetune
-finetune_method: "adapter"  # "none" | "partial" | "adapter" | "lora"
-
-# 全量微调
-finetune_layers: 0  # 解冻后 k 层（仅 finetune_method="partial" 时生效）
-
-# adapter
-adapter_dim: 64  # adapter bottleneck 维度
-adapter_dropout: 0.1  # adapter 内部 dropout
-adapter_scalar: 1.0  # adapter 缩放因子
-
-# LoRA: 对 ViT 注意力投影施加低秩增量
-lora_rank: 8  # LoRA 低秩维度（4~16 范围内效果较好）
-lora_alpha: 16.0  # LoRA 缩放因子（alpha / rank 为实际缩放比例）
-
 print_freq: 100
 save_freq: 10
 vis_freq: 10       # 每隔多少个 epoch 生成注意力热力图可视化（-1 禁用）
@@ -114,6 +99,26 @@ eps_patch_ratio: 0.2  # epsilon 关注的 patch 比例 (~20%)
 delta_patch_ratio: 0.4  # delta 关注的 patch 比例 (~40%)
 gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
 # lambda_load_balance: 0.1  # 负载均衡损失权重
+
+##########################################################################################
+# finetune
+visual_finetune_method: "adapter"  # "none" | "partial" | "adapter" | "lora"
+
+# 文本 prompt 微调（WARM-CAT 文本侧）
+text_finetune_method: "none"  # "none" | "prompt"
+
+# 解冻后 k 层
+finetune_layers: 0  # 仅 visual_finetune_method="partial" 时生效
+
+# adapter
+adapter_dim: 64  # adapter bottleneck 维度
+adapter_dropout: 0.1  # adapter 内部 dropout
+adapter_scalar: 1.0  # adapter 缩放因子
+
+# LoRA: 对 ViT 注意力投影施加低秩增量
+lora_rank: 8  # LoRA 低秩维度（4~16 范围内效果较好）
+lora_alpha: 16.0  # LoRA 缩放因子（alpha / rank 为实际缩放比例）
+
 
 #########################################################################################
 # loss

@@ -5,7 +5,6 @@ from typing import Any, Dict, List, Tuple
 from dataset.base_dataset import BaseDataset
 
 import torch
-import torch.nn as nn
 import torch.distributed as dist
 
 
@@ -56,10 +55,6 @@ def encode_vocabulary_with_clip(
     offset = len(t_a)
 
     token_ids, soft_a_o, a_ctx, o_ctx, c_ctx = clip.construct_soft_prompt(t_a, t_o)
-    soft_a_o = nn.Parameter(soft_a_o)
-    a_ctx = nn.Parameter(a_ctx)
-    o_ctx = nn.Parameter(o_ctx)
-    c_ctx = nn.Parameter(c_ctx)
 
     token_tensors = clip.construct_token_tensors(
         vocabulary["all_id_pair"],
