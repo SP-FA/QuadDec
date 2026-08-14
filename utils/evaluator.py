@@ -62,7 +62,11 @@ class SetEvaluator(nn.Module):
                 logits_c[:, i] * self.cfg.c_infer_weight +
                 weighted_pred_a * weighted_pred_o
             )
-        return logits_c
+        return {
+            "pair": logits_c,
+            "attr": logits_a,
+            "obj": logits_o,
+        }
     
     def generate_predictions(self, logits, bias=0.0, topk=1):
         '''
@@ -236,7 +240,7 @@ class SetEvaluator(nn.Module):
             "AUC": area,
         }
 
-    def forward(self, logits, all_gt):
+    def forward(self, logits, all_gt, logits_a=None, logits_o=None):
         """
         Args:
             logits: [B, N], B 是测试样本数量，N 是当前任务的所有测试组合，闭世界任务中 N 为测试集，开世界任务中 N 为属性和对象的笛卡尔积
@@ -245,6 +249,8 @@ class SetEvaluator(nn.Module):
                 "o_label": torch.tensor(int),  # [B]
                 "c_label": torch.tensor(int),  # [B]
             }
+            logits_a: [B, K_a]，可选，属性头的原始 logits，用于计算属性头自身的 top-1 准确率
+            logits_o: [B, K_o]，可选，对象头的原始 logits，用于计算对象头自身的 top-1 准确率
         """
         pred_res = self.score_model(logits, bias=1e3, topk=1)
         a_acc = float(torch.mean(
@@ -256,5 +262,12 @@ class SetEvaluator(nn.Module):
         res = self.evaluate_predictions(pred_res, all_gt, logits, 1)
         res["a_acc"] = a_acc
         res["o_acc"] = o_acc
+        if logits_a is not None:
+            res["a_head_acc"] = float(torch.mean(
+                (logits_a.argmax(dim=-1) == all_gt["a_label"]).float()
+            ))
+        if logits_o is not None:
+            res["o_head_acc"] = float(torch.mean(
+                (logits_o.argmax(dim=-1) == all_gt["o_label"]).float()
+            ))
         return res
-

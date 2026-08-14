@@ -93,6 +93,8 @@ def evaluate(
     num_batches = len(data_loader)
     if rank == 0:
         all_logits = []
+        all_logits_a = []
+        all_logits_o = []
         all_gt = {
             "a_label": [],
             "o_label": [],
@@ -104,7 +106,10 @@ def evaluate(
         logger2.start_timer(rank, "batch time")
         with torch.no_grad():
             res = model(batch)
-            logits = evaluator.final_logits(res, model)
+            logits_dict = evaluator.final_logits(res, model)
+            logits = logits_dict["pair"]
+            logits_a = logits_dict["attr"]
+            logits_o = logits_dict["obj"]
 
             # gather logits + labels from all GPUs
             local_bs = logits.shape[0]
@@ -133,12 +138,22 @@ def evaluate(
                 return torch.cat([x, padding], dim=0)
 
             logits_pad = pad_tensor(logits)
+            logits_a_pad = pad_tensor(logits_a)
+            logits_o_pad = pad_tensor(logits_o)
             attr_pad = pad_tensor(batch["attr_label"]).to(logits.device)
             obj_pad = pad_tensor(batch["obj_label"]).to(logits.device)
             pair_pad = pad_tensor(batch["pair_label"]).to(logits.device)
 
             gathered_logits = [
                 torch.zeros_like(logits_pad)
+                for _ in range(dist.get_world_size())
+            ]
+            gathered_logits_a = [
+                torch.zeros_like(logits_a_pad)
+                for _ in range(dist.get_world_size())
+            ]
+            gathered_logits_o = [
+                torch.zeros_like(logits_o_pad)
                 for _ in range(dist.get_world_size())
             ]
             gathered_attr = [
@@ -154,6 +169,8 @@ def evaluate(
                 for _ in range(dist.get_world_size())
             ]
             dist.all_gather(gathered_logits, logits_pad)
+            dist.all_gather(gathered_logits_a, logits_a_pad)
+            dist.all_gather(gathered_logits_o, logits_o_pad)
             dist.all_gather(gathered_attr, attr_pad)
             dist.all_gather(gathered_obj, obj_pad)
             dist.all_gather(gathered_pair, pair_pad)
@@ -161,6 +178,8 @@ def evaluate(
             # remove padding
             if rank == 0:
                 logits_list = []
+                logits_a_list = []
+                logits_o_list = []
                 attr_list = []
                 obj_list = []
                 pair_list = []
@@ -169,11 +188,15 @@ def evaluate(
                     bs = gathered_bs[j]
 
                     logits_list.append(gathered_logits[j][:bs])
+                    logits_a_list.append(gathered_logits_a[j][:bs])
+                    logits_o_list.append(gathered_logits_o[j][:bs])
                     attr_list.append(gathered_attr[j][:bs])
                     obj_list.append(gathered_obj[j][:bs])
                     pair_list.append(gathered_pair[j][:bs])
 
                 all_logits.append(torch.cat(logits_list))
+                all_logits_a.append(torch.cat(logits_a_list))
+                all_logits_o.append(torch.cat(logits_o_list))
                 all_gt["a_label"].append(torch.cat(attr_list))
                 all_gt["o_label"].append(torch.cat(obj_list))
                 all_gt["c_label"].append(torch.cat(pair_list))
@@ -189,11 +212,13 @@ def evaluate(
     
     if rank == 0:
         all_logits = torch.cat(all_logits, dim=0)
+        all_logits_a = torch.cat(all_logits_a, dim=0)
+        all_logits_o = torch.cat(all_logits_o, dim=0)
         all_gt["a_label"] = torch.cat(all_gt["a_label"]).to(all_logits.device)
         all_gt["o_label"] = torch.cat(all_gt["o_label"]).to(all_logits.device)
         all_gt["c_label"] = torch.cat(all_gt["c_label"]).to(all_logits.device)
 
-        stats = evaluator(all_logits, all_gt)
+        stats = evaluator(all_logits, all_gt, all_logits_a, all_logits_o)
         logger2.info(
             f"--- Evaluation ---\n"
             f"    Eval time: {elapsed:.3f}\n"
@@ -202,7 +227,9 @@ def evaluate(
             f"    Seen: {stats['Seen']:.4f}\n"
             f"    Unseen: {stats['Unseen']:.4f}\n"
             f"    Attr Acc: {stats['a_acc']:.4f}\n"
-            f"    Obj Acc: {stats['o_acc']:.4f}"
+            f"    Obj Acc: {stats['o_acc']:.4f}\n"
+            f"    Attr Head Acc: {stats['a_head_acc']:.4f}\n"
+            f"    Obj Head Acc: {stats['o_head_acc']:.4f}"
         )
     else:
         stats = None
