@@ -23,7 +23,7 @@ activation: "relu"  # "relu", "gelu", "glu", or "silu"
 n_heads: 8
 
 # Experiment model.  `quaddec` preserves the original implementation;
-model_name: "cef"  # "quaddec" | "artq" | "core" | "cspq" | "cef"
+model_name: "core"  # "quaddec" | "artq" | "core" | "cspq" | "cef"
 
 # ARTQ
 artq:
