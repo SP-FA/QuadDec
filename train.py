@@ -19,7 +19,7 @@ from torch.distributed.fsdp import (
 if torch.__version__ >= "2.4.0": from torch.amp import GradScaler
 else:                            from torch.cuda.amp import GradScaler
 
-from model import QuadDec, CORE, ARTQ, CSPQ
+from model import QuadDec, CORE, ARTQ, CSPQ, CEF
 from utils import load_yaml, get_logger, plot_loss_history
 from utils.engine import train_one_epoch, evaluate
 from utils.criterion import SetCriterion
@@ -30,7 +30,7 @@ from utils.cspq_criterion import CSPQCriterion
 from utils.attr_types import build_attr_type_ids
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
-from dataset import make_dataset  # C_GQA_loader, MIT_states_loader, UT_Zappos_loader, Sampler
+from dataset import CompositionCycleBatchSampler, make_dataset
 
 logger = get_logger(__name__, "./log", "main.log")
 
@@ -98,17 +98,36 @@ def main(rank, world_size, cfg):
             f"test  data number: {len(eval_dataset.data_info['test' ])}\n"
             f"val   data number: {len(eval_dataset.data_info['val'  ])}\n"
         )
-    train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
-    train_dataloader = DataLoader(
-        train_dataset,
-        batch_size=cfg.B // world_size,
-        sampler=train_sampler,
-        num_workers=cfg.num_workers // world_size,
-        collate_fn=train_dataset.collate_fn,
-        shuffle=False,
-        pin_memory=True,
-        drop_last=True,
-    )
+    local_batch_size = cfg.B // world_size
+    if cfg.get("use_cycle_sampler", False):
+        train_sampler = CompositionCycleBatchSampler(
+            train_dataset,
+            batch_size=local_batch_size,
+            num_replicas=world_size,
+            rank=rank,
+            shuffle=True,
+            seed=cfg.get("cycle_sampler_seed", 0),
+            drop_last=True,
+        )
+        train_dataloader = DataLoader(
+            train_dataset,
+            batch_sampler=train_sampler,
+            num_workers=cfg.num_workers // world_size,
+            collate_fn=train_dataset.collate_fn,
+            pin_memory=True,
+        )
+    else:
+        train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
+        train_dataloader = DataLoader(
+            train_dataset,
+            batch_size=local_batch_size,
+            sampler=train_sampler,
+            num_workers=cfg.num_workers // world_size,
+            collate_fn=train_dataset.collate_fn,
+            shuffle=False,
+            pin_memory=True,
+            drop_last=True,
+        )
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load data")
 

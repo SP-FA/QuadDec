@@ -17,7 +17,7 @@ from torch.distributed.fsdp import (
 if torch.__version__ >= "2.4.0": from torch.amp import GradScaler
 else:                            from torch.cuda.amp import GradScaler
 
-from model import QuadDec, ARTQ, CORE, CSPQ # , QuadDec4Text
+from model import QuadDec, ARTQ, CORE, CSPQ, CEF  # , QuadDec4Text
 from utils import load_yaml, get_logger, plot_loss_history
 from utils.engine import evaluate
 from utils.criterion import SetCriterion # , SetCriterion4Text
