@@ -38,6 +38,19 @@ o_query: 5
 epsilon_query: 5
 delta_query: 5
 
+# CSPQ is independent of QuadDec.  Sparse patches are shared experimental
+# controls across the three proposed model branches.
+model_name: "cspq"
+sparse_patch_mode: "none"  # "none" | "random" | "learned"
+sparse_patch_ratio: 0.1
+
+num_attr_types: 6
+attr_type_names: ["color", "material", "state", "shape", "action", "other"]
+attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
+
+queries_per_type: 2
+lambda_type: 0.2
+
 # Experiment model.  `quaddec` preserves the original implementation;
 model_name: "artq"
 
@@ -59,6 +72,18 @@ core:
   refinement_steps: 2
   lambda_mask_diversity: 0.05
 
+# CSPQ
+cspq:
+  sparse_patch_mode: "none"  # "none" | "random" | "learned"
+  sparse_patch_ratio: 0.1
+
+  num_attr_types: 6
+  attr_type_names: ["color", "material", "state", "shape", "action", "other"]
+  attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
+
+  queries_per_type: 2
+  lambda_type: 0.2
+  
 #########################################################################################
 # training
 B: 64
