@@ -12,7 +12,7 @@ pretrained: "/home/spfa/weights/clip_vit_base_patch32"
 clip_arch: "ViT-B/32"  # "ViT-L/14" | "ViT-B/32"
 
 # CLIP 多尺度特征提取：指定需要提取特征的 transformer 层索引
-# 负数表示从最后一层倒数，例如 [-1] = 仅最后一层, [-1, -3, -5] = 最后三层
+# 负数表示从最后一层倒数，例如 [-1] = 仅最后一层
 # ViT-B/32 共 12 层，索引 0~11
 layer_indices: [1, 2, 3, -3, -2, -1]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11] | [1, 2, 3, -3, -2, -1] 
 
@@ -37,9 +37,27 @@ o_query: 5
 epsilon_query: 5
 delta_query: 5
 
+# Experiment model.  `quaddec` preserves the original implementation;
+# ARTQ lives on the artq-sparse-router branch.
+model_name: "artq"
+
+# Sparse patch selection is shared by the three independent new-model branches.
+# "none": all ViT patches; "random": random/topological control; "learned":
+# context-conditioned Top-K scoring.
+sparse_patch_mode: "none"  # "none" | "random" | "learned"
+sparse_patch_ratio: 0.1
+
+# ARTQ: Annotation-aware Recursive Type Querying
+num_attr_types: 6
+attr_type_names: ["color", "material", "state", "shape", "action", "other"]
+attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
+queries_per_type: 2
+refinement_steps: 2
+lambda_type: 0.2
+
 # training
-B: 32
-epochs: 40
+B: 64
+epochs: 60
 lr: 0.000025
 weight_decay: 0.00001
 step_size: 5
