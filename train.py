@@ -125,14 +125,11 @@ def main(rank, world_size, cfg):
     )
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
     logger.start_timer(rank, "load model")
-    if cfg.model_name == "artq":
-        model = ARTQ(cfg).to(rank)
-    elif cfg.model_name == "core":
-        model = CORE(cfg).to(rank)
-    elif cfg.model_name == "cspq":
-        model = CSPQ(cfg).to(rank)
-    else:
-        model = QuadDec(cfg).to(rank)
+    if cfg.model_name == "artq": model = ARTQ(cfg).to(rank)
+    elif cfg.model_name == "core": model = CORE(cfg).to(rank)
+    elif cfg.model_name == "cspq": model = CSPQ(cfg).to(rank)
+    elif cfg.model_name == "cef": model = CEF(cfg).to(rank)
+    else: model = QuadDec(cfg).to(rank)
     # model = QuadDec4Text(cfg).to(rank)
 
     logger.start_timer(rank, "vocab embedding")
