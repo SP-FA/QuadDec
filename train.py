@@ -201,6 +201,9 @@ def main(rank, world_size, cfg):
         criterion = SetCriterion(cfg).to(rank)
     # criterion = SetCriterion2(cfg).to(rank)
     criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
+    criterion.set_train_pair_indices(
+        train_dataset.vocab_embed["train_pair_indices"].to(rank)
+    )
     
     optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
 

@@ -163,10 +163,16 @@ class BaseTrainDataset(DatasetSampler):
     def set_vocab_embeddings(self, t_a, t_o, t_c):
         pairs = sorted(self.vocab["train_pair"]["set"])
         new_t_c = []
+        train_pair_to_all_pair = []
         for pair in pairs:
             pair_id = self.vocab["all_pair"]["str2id"][pair]
+            train_pair_to_all_pair.append(pair_id)
             new_t_c.append(t_c[pair_id])
         self.vocab_embed["train"] = [t_a, t_o, torch.stack(new_t_c)]
+        self.vocab_embed["train_pair_indices"] = torch.tensor(
+            train_pair_to_all_pair,
+            dtype=torch.long,
+        )
     
     def collate_fn(self, datas):
         obj_label = torch.tensor(

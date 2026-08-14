@@ -105,7 +105,7 @@ gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
 visual_finetune_method: "adapter"  # "none" | "partial" | "adapter" | "lora"
 
 # 文本 prompt 微调（WARM-CAT 文本侧）
-text_finetune_method: "none"  # "none" | "prompt"
+text_finetune_method: "prompt"  # "none" | "prompt"
 
 # 解冻后 k 层
 finetune_layers: 0  # 仅 visual_finetune_method="partial" 时生效
@@ -118,7 +118,6 @@ adapter_scalar: 1.0  # adapter 缩放因子
 # LoRA: 对 ViT 注意力投影施加低秩增量
 lora_rank: 8  # LoRA 低秩维度（4~16 范围内效果较好）
 lora_alpha: 16.0  # LoRA 缩放因子（alpha / rank 为实际缩放比例）
-
 
 #########################################################################################
 # loss

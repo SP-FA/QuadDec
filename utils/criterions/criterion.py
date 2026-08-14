@@ -130,12 +130,31 @@ class SetCriterion(nn.Module):
         self.register_buffer("vocab_t_o", t_o, persistent=False)
         self.register_buffer("vocab_t_c", t_c, persistent=False)
 
+    def set_train_pair_indices(self, indices: torch.Tensor) -> None:
+        """Map training pair ids (train_pair order) to all_pair row ids.
+
+        When ``text_finetune_method='prompt'`` the model returns the full
+        all-pair vocabulary embedding from ``encode_vocab_text_features``.
+        Training batches label pairs in ``train_pair`` order, so the criterion
+        must slice the full pair matrix down to the seen pairs before computing
+        ``loss_comp``.  Evaluation continues to use the unsliced all-pair
+        matrix through ``SetEvaluator``.
+        """
+        self.register_buffer(
+            "train_pair_indices",
+            indices.to(dtype=torch.long),
+            persistent=False,
+        )
+
     def _vocab_tensors(self, res):
         """优先使用模型 forward 里按最新 prompt 重算的词表特征，回退到 buffer。"""
+        vocab_t_c = res.get("vocab_t_c", self.vocab_t_c)
+        if "vocab_t_c" in res and hasattr(self, "train_pair_indices"):
+            vocab_t_c = vocab_t_c[self.train_pair_indices]
         return (
             res.get("vocab_t_a", self.vocab_t_a),
             res.get("vocab_t_o", self.vocab_t_o),
-            res.get("vocab_t_c", self.vocab_t_c),
+            vocab_t_c,
         )
     
     def forward(self, res, batch, model):
