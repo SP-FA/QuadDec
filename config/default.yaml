@@ -55,6 +55,13 @@ queries_per_type: 2
 refinement_steps: 2
 lambda_type: 0.2
 
+# CORE is independent of QuadDec.  Use closed-world evaluation (`ow: false`).
+model_name: "core"
+sparse_patch_mode: "none"  # "none" | "random" | "learned"
+sparse_patch_ratio: 0.1
+refinement_steps: 2
+lambda_mask_diversity: 0.05
+
 # training
 B: 64
 epochs: 60

@@ -17,7 +17,7 @@ from torch.distributed.fsdp import (
 if torch.__version__ >= "2.4.0": from torch.amp import GradScaler
 else:                            from torch.cuda.amp import GradScaler
 
-from model import QuadDec, ARTQ # , QuadDec4Text
+from model import QuadDec, ARTQ, CORE # , QuadDec4Text
 from utils import load_yaml, get_logger, plot_loss_history
 from utils.engine import evaluate
 from utils.criterion import SetCriterion # , SetCriterion4Text
@@ -77,7 +77,13 @@ def main(rank, world_size, cfg):
     )
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load model")
-    model = ARTQ(cfg).to(rank) if cfg.get("model_name", "quaddec") == "artq" else QuadDec(cfg).to(rank)
+
+    if cfg.model_name == "artq":
+        model = ARTQ(cfg).to(rank)
+    elif cfg.model_name == "core":
+        model = CORE(cfg).to(rank)
+    else:
+        model = QuadDec(cfg).to(rank)
     # model = QuadDec4Text(cfg).to(rank)
 
     logger.start_timer(rank, "vocab embedding")

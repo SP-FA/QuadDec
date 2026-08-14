@@ -19,12 +19,13 @@ from torch.distributed.fsdp import (
 if torch.__version__ >= "2.4.0": from torch.amp import GradScaler
 else:                            from torch.cuda.amp import GradScaler
 
-from model import QuadDec, ARTQ
+from model import QuadDec, CORE, ARTQ
 from utils import load_yaml, get_logger, plot_loss_history
 from utils.engine import train_one_epoch, evaluate
 from utils.criterion import SetCriterion
 from utils.artq_criterion import ARTQCriterion
 from utils.attr_types import build_attr_type_ids
+from utils.core_criterion import CORECriterion
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
 from dataset import make_dataset  # C_GQA_loader, MIT_states_loader, UT_Zappos_loader, Sampler
@@ -122,8 +123,10 @@ def main(rank, world_size, cfg):
     )
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
     logger.start_timer(rank, "load model")
-    if cfg.get("model_name", "quaddec") == "artq":
+    if cfg.model_name == "artq":
         model = ARTQ(cfg).to(rank)
+    elif cfg.model_name == "core":
+        model = CORE(cfg).to(rank)
     else:
         model = QuadDec(cfg).to(rank)
     # model = QuadDec4Text(cfg).to(rank)
@@ -154,13 +157,15 @@ def main(rank, world_size, cfg):
     )
     logger.stop_timer(rank, "load model", "Model architecture initialized")
 
-    if cfg.get("model_name", "quaddec") == "artq":
+    if cfg.model_name == "artq":
         criterion = ARTQCriterion(cfg).to(rank)
         criterion.set_attr_type_ids(build_attr_type_ids(
             eval_dataset.vocab["attr"]["id2str"],
             tuple(cfg.attr_type_names),
             cfg.attr_type_map,
         ))
+    elif: cfg.model_name == "core":
+        criterion = CORECriterion(cfg).to(rank)
     else:
         criterion = SetCriterion(cfg).to(rank)
     # criterion = SetCriterion2(cfg).to(rank)
