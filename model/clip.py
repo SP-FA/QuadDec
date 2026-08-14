@@ -1,6 +1,7 @@
 import os
 from typing import Union
 import math
+import warnings
 
 import torch
 from torch import nn
@@ -214,11 +215,11 @@ class CLIP2(nn.Module):
         clip_arch="ViT-B/32", 
         context_length=8,
         layer_indices=None,
-        use_adapter=False,
+        finetune_method="none",
+        finetune_layers=0,
         adapter_dim=64,
         adapter_dropout=0.1,
-        finetune_layers=0,
-        use_lora=False,
+        adapter_scalar=1.0,
         lora_rank=8,
         lora_alpha=16.0,
     ):
@@ -241,22 +242,33 @@ class CLIP2(nn.Module):
         self.layer_indices = layer_indices
         self.num_layers = len(list(self.clip.visual.transformer.resblocks))
         self.embed_dim = self.clip.visual.transformer.width
+
+        # 统一微调方式: "none" | "partial" | "adapter" | "lora"
+        self.finetune_method = finetune_method.lower()
+        if self.finetune_method not in ("none", "partial", "adapter", "lora"):
+            raise ValueError(
+                f"Unknown finetune_method={finetune_method!r}, expected one of "
+                "('none', 'partial', 'adapter', 'lora')"
+            )
+        if self.finetune_method == "partial" and finetune_layers <= 0:
+            raise ValueError(
+                "finetune_method='partial' requires finetune_layers >= 1"
+            )
+        self.finetune_layers = finetune_layers
         
         # 冻结所有 CLIP 参数
         for p in self.parameters():
             p.requires_grad = False
 
         # Partial Fine-tuning: 解冻 ViT 最后 K 层
-        self.finetune_layers = finetune_layers
-        if finetune_layers > 0:
+        if self.finetune_method == "partial":
             start_layer = max(0, self.num_layers - finetune_layers)
             for i in range(start_layer, self.num_layers):
                 for p in self.clip.visual.transformer.resblocks[i].parameters():
                     p.requires_grad = True
 
         # LoRA: 对 ViT 每层的 QKV 和 out_proj 施加低秩增量
-        self.use_lora = use_lora
-        if use_lora:
+        if self.finetune_method == "lora":
             # 每层需要4个 LoRA 模块: q_proj, k_proj, v_proj, out_proj
             # 实际 CLIP 使用 in_proj_weight 合并了 QKV，但这里我们直接对
             # MultiheadAttention 的 in_proj 和 out_proj 应用 LoRA
@@ -283,28 +295,27 @@ class CLIP2(nn.Module):
                 ))  # out_proj
 
         # Adapter 参数高效微调
-        self.use_adapter = use_adapter
-        if use_adapter:
+        if self.finetune_method == "adapter":
             adapter_num = 2 * self.num_layers  # MHA后 + FFN后，每层2个
             self.additional_visual_params = nn.ModuleList([
                 Adapter(
                     d_model=self.clip.visual.transformer.width,
                     bottleneck=adapter_dim,
                     dropout=adapter_dropout,
+                    adapter_scalar=adapter_scalar,
                 ) for _ in range(adapter_num)
             ])
     
     def train(self, mode: bool=True):
         """
-        覆盖父类的 train 方法。但允许解冻的层进入训练模式
+        冻结主干保持 eval，只让可训练模块（adapter/LoRA）或解冻的层进入训练模式。
         """
+        super().train(mode)
         self.clip.eval()
-        # 将解冻的层设为训练模式，使其 dropout / layernorm 正确工作
-        if self.finetune_layers > 0 and mode:
+        if self.finetune_method == "partial" and mode:
             start_layer = max(0, self.num_layers - self.finetune_layers)
             for i in range(start_layer, self.num_layers):
-                self.clip.visual.transformer.resblocks[i].train(mode)
-        super().train(mode)
+                self.clip.visual.transformer.resblocks[i].train(True)
         return self
 
     def _lora_attention(self, i_block: int, x: torch.Tensor):

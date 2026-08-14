@@ -21,10 +21,11 @@ class ARTQ(nn.Module):
         self.backbone = CLIP2(
             cfg.clip_arch, 
             layer_indices=cfg.get("layer_indices", [-1]),
-            use_adapter=cfg.get("use_adapter", False), 
+            finetune_method=cfg.get("finetune_method", "none"),
+            finetune_layers=cfg.get("finetune_layers", 0),
             adapter_dim=cfg.get("adapter_dim", 64),
             adapter_dropout=cfg.get("adapter_dropout", 0.1), 
-            use_lora=cfg.get("use_lora", False),
+            adapter_scalar=cfg.get("adapter_scalar", 1.0),
             lora_rank=cfg.get("lora_rank", 8), 
             lora_alpha=cfg.get("lora_alpha", 16.0),
         )
