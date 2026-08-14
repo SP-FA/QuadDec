@@ -1,5 +1,5 @@
 import torch
-from utils.criterion import SetCriterion, classification_loss
+from utils.criterions.criterion import SetCriterion, classification_loss
 
 
 class CORECriterion(SetCriterion):

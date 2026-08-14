@@ -20,7 +20,7 @@ else:                            from torch.cuda.amp import GradScaler
 from model import QuadDec, ARTQ, CORE, CSPQ, CEF  # , QuadDec4Text
 from utils import load_yaml, get_logger, plot_loss_history
 from utils.engine import evaluate
-from utils.criterion import SetCriterion # , SetCriterion4Text
+from utils.criterions.criterion import SetCriterion # , SetCriterion4Text
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
 from dataset import make_dataset  # CGQADataset, MITStatesDataset, UTZapposDataset  # , Sampler

@@ -1,6 +1,6 @@
 import torch.nn.functional as F
 
-from utils.criterion import SetCriterion, classification_loss
+from utils.criterions.criterion import SetCriterion, classification_loss
 
 
 class ARTQCriterion(SetCriterion):

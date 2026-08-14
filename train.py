@@ -22,11 +22,13 @@ else:                            from torch.cuda.amp import GradScaler
 from model import QuadDec, CORE, ARTQ, CSPQ, CEF
 from utils import load_yaml, get_logger, plot_loss_history
 from utils.engine import train_one_epoch, evaluate
-from utils.criterion import SetCriterion
-from utils.artq_criterion import ARTQCriterion
+
+from utils.criterions.criterion import SetCriterion
+from utils.criterions.artq_criterion import ARTQCriterion
 from utils.attr_types import build_attr_type_ids
-from utils.core_criterion import CORECriterion
-from utils.cspq_criterion import CSPQCriterion
+from utils.criterions.core_criterion import CORECriterion
+from utils.criterions.cspq_criterion import CSPQCriterion
+
 from utils.attr_types import build_attr_type_ids
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
