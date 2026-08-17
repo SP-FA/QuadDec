@@ -104,7 +104,7 @@ gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
 visual_finetune_method: "adapter"  # "none" | "partial" | "adapter" | "lora"
 
 # 文本 prompt 微调（WARM-CAT 文本侧）
-text_finetune_method: "none"  # "none" | "prompt"
+text_finetune_method: "prompt"  # "none" | "prompt"
 
 # 组合文本特征编码分块大小（仅 text_finetune_method="prompt" 时生效）
 # 每个 epoch/batch 用共享 prompt + 属性/物体词嵌入重算 t_c 时，分块过 text encoder 控制峰值显存
