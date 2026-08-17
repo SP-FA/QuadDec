@@ -25,6 +25,7 @@ class CEF4Img(nn.Module):
             vocab_text_chunk_size=cfg.get("vocab_text_chunk_size", 1024),
             use_prompt_amp=cfg.get("use_prompt_amp", False),
             prompt_amp_dtype=cfg.get("prompt_amp_dtype", "float16"),
+            prompt_progress=cfg.get("prompt_progress", True),
         )
 
         self.decoder = ConditionalEvidenceDecoder(

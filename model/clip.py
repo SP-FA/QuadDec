@@ -1,8 +1,10 @@
 import math
+import time
 
 import torch
 from torch import nn
 import torch.nn.functional as F
+from tqdm import tqdm
 
 from clip_modules.clip_model import load_clip
 from clip_modules.tokenization_clip import SimpleTokenizer
@@ -173,6 +175,7 @@ class CLIP2(nn.Module):
         vocab_text_chunk_size=1024,
         use_prompt_amp=False,
         prompt_amp_dtype="float16",
+        prompt_progress=True,
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
@@ -235,6 +238,8 @@ class CLIP2(nn.Module):
                 f"Unknown prompt_amp_dtype={prompt_amp_dtype!r}, expected one of "
                 "('float16', 'bfloat16')"
             )
+        self.prompt_progress = prompt_progress
+        self._prompt_last_log_time = 0.0
         
         # 冻结所有 CLIP 参数
         for p in self.parameters():
@@ -524,6 +529,10 @@ class CLIP2(nn.Module):
             "train_id_pair": vocab.get("train_id_pair", vocab["all_id_pair"]),
             "offset": len(vocab["attr"]["id2str"]),
         }
+        if self.text_finetune_method == "prompt":
+            # 必须在 FSDP 包装前于所有 rank 上初始化 PromptTuner，
+            # 否则只有执行静态编码的 rank 0 会创建该子模块，导致各 rank 模块结构不一致。
+            self.construct_soft_prompt(vocab["attr"]["id2str"], vocab["obj"]["id2str"])
 
     def encode_vocab_text_features(self, pair_idx, use_amp=None):
         """用当前 prompt 参数（可训练）编码给定组合集合的文本特征，返回 (t_a, t_o, t_c)。
@@ -544,6 +553,15 @@ class CLIP2(nn.Module):
             )
         vocab = self._text_vocab
         amp_enabled = self.use_prompt_amp if use_amp is None else use_amp
+        show_progress = self._prompt_progress_enabled()
+        show_summary = self._should_log_prompt_summary()
+        mode = "train" if self.training else "eval/init"
+        if show_summary:
+            tqdm.write(
+                f"[prompt] start | mode={mode} pairs={len(pair_idx)} "
+                f"amp={amp_enabled} dtype={self.prompt_amp_dtype if amp_enabled else torch.float32}"
+            )
+            start_time = time.perf_counter()
         with self._prompt_autocast(enabled=amp_enabled):
             prompt_dtype = self.prompt_amp_dtype if amp_enabled else None
             token_ids, soft_a_o, a_ctx, o_ctx, c_ctx = self.construct_soft_prompt(
@@ -559,6 +577,9 @@ class CLIP2(nn.Module):
             comp_tensor = token_tensors[0]
             chunk_size = self.vocab_text_chunk_size
             if chunk_size is not None and len(pair_idx) > chunk_size:
+                chunk_starts = list(range(0, len(pair_idx), chunk_size))
+                if show_summary:
+                    tqdm.write(f"[prompt] chunks={len(chunk_starts)} chunk_size={chunk_size}")
                 t_c = torch.cat(
                     [
                         self.encode_text(
@@ -566,13 +587,38 @@ class CLIP2(nn.Module):
                             comp_tensor[start:start + chunk_size],
                             dtype=prompt_dtype,
                         )
-                        for start in range(0, len(pair_idx), chunk_size)
+                        for start in tqdm(
+                            chunk_starts,
+                            desc="prompt chunks",
+                            unit="chunk",
+                            disable=not show_progress,
+                            leave=False,
+                        )
                     ],
                     dim=0,
                 )
             else:
                 t_c = self.encode_text(token_ids[0], comp_tensor, dtype=prompt_dtype)
+        if show_summary:
+            tqdm.write(f"[prompt] done | {time.perf_counter() - start_time:.3f}s")
         return t_a, t_o, t_c
+
+    def _prompt_progress_enabled(self):
+        if not self.prompt_progress:
+            return False
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            return torch.distributed.get_rank() == 0
+        return True
+
+    def _should_log_prompt_summary(self, interval: float = 2.0) -> bool:
+        """汇总行至少间隔 interval 秒，避免每个训练 batch 都刷屏。"""
+        if not self._prompt_progress_enabled():
+            return False
+        now = time.perf_counter()
+        if now - self._prompt_last_log_time >= interval:
+            self._prompt_last_log_time = now
+            return True
+        return False
 
     def _prompt_autocast(self, enabled=None):
         """prompt 词表文本编码专用的 autocast 上下文。

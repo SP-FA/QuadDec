@@ -114,6 +114,7 @@ vocab_text_chunk_size: 1024
 # 只作用于 prompt 文本塔前向，不影响视觉 backbone / decoder / 损失；推荐开启以降低显存
 use_prompt_amp: true
 prompt_amp_dtype: "float16"  # "float16" | "bfloat16"
+prompt_progress: false  # 在 rank 0 打印 prompt 词表编码的分块进度条
 
 # 解冻后 k 层
 finetune_layers: 0  # 仅 visual_finetune_method="partial" 时生效

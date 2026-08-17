@@ -1,5 +1,6 @@
 import torch
 import torch.distributed as dist
+import time
 if torch.__version__ >= "2.0.0": from torch.amp import autocast
 else:                            from torch.cuda.amp import autocast
 
@@ -31,15 +32,19 @@ def train_one_epoch(
     logger1.start_timer(rank, "train time")
     for i, batch in enumerate(data_loader):
         logger1.start_timer(rank, "batch time")
+        t0 = time.perf_counter()
         with autocast(device_type="cuda", enabled=cfg.use_amp):
             res = model(batch)
             loss_dict = criterion(res, batch, model)
-        
+        t_fwd = time.perf_counter()
+
         # # 处理 loss
         total = loss_dict["total_loss"]
         total.backward()
+        t_bwd = time.perf_counter()
         optimizer.step()
         optimizer.zero_grad()
+        t_opt = time.perf_counter()
 
         with torch.no_grad():
             loss_names = sorted(loss_dict.keys())
@@ -48,7 +53,7 @@ def train_one_epoch(
             all_losses_tensor /= dist.get_world_size()
             reduced_loss_dict = {name: all_losses_tensor[i].item() for i, name in enumerate(loss_names)}
 
-        elapsed = logger1.stop_timer(rank, "batch time")
+        elapsed = logger1.stop_timer(rank, "batch time") 
         if rank == 0:
             if not epoch_loss_meters:
                 epoch_loss_meters["total_loss"] = 0.0
@@ -59,6 +64,12 @@ def train_one_epoch(
                 epoch_loss_meters[k] += v
             
             if i % cfg.print_freq == 0 or i == num_batches - 1:
+                # logger1.info(
+                #     f"E: [{E}] [{i}/{num_batches - 1}] "
+                #     f"fwd={t_fwd - t0:.3f}s bwd={t_bwd - t_fwd:.3f}s "
+                #     f"opt={t_opt - t_bwd:.3f}s"
+                # )
+                
                 loss_str = f"loss: {reduced_loss_dict['total_loss']:.4f} ("
                 for k, v in reduced_loss_dict.items():
                     loss_str += f"{k}: {v:.3f} "

@@ -33,6 +33,7 @@ class ARTQ(nn.Module):
             vocab_text_chunk_size=cfg.get("vocab_text_chunk_size", 1024),
             use_prompt_amp=cfg.get("use_prompt_amp", False),
             prompt_amp_dtype=cfg.get("prompt_amp_dtype", "float16"),
+            prompt_progress=cfg.get("prompt_progress", True),
         )
         self.o_query = nn.Parameter(torch.randn(1, 1, self.dim) * 0.02)
         self.type_queries = nn.Parameter(torch.randn(self.num_types, self.queries_per_type, self.dim) * 0.02)
