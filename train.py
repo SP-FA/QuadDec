@@ -25,7 +25,6 @@ from utils.engine import train_one_epoch, evaluate
 
 from utils.criterions.criterion import SetCriterion
 from utils.criterions.artq_criterion import ARTQCriterion
-from utils.attr_types import build_attr_type_ids
 from utils.criterions.core_criterion import CORECriterion
 from utils.criterions.cspq_criterion import CSPQCriterion
 
@@ -151,7 +150,6 @@ def main(rank, world_size, cfg):
     elif cfg.model_name == "cspq": model = CSPQ(cfg).to(rank)
     elif cfg.model_name == "cef": model = CEF(cfg).to(rank)
     else: model = QuadDec(cfg).to(rank)
-    # model = QuadDec4Text(cfg).to(rank)
 
     logger.start_timer(rank, "vocab embedding")
     visual_backbone = model.image.backbone if hasattr(model, "image") else model.backbone
@@ -166,7 +164,6 @@ def main(rank, world_size, cfg):
     )
     train_dataset.set_vocab_embeddings(t_a, t_o, t_c)
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
-    model.set_vocab_embeddings(train_dataset.vocab_embed["train"])
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
     fsdp_model = FSDP(
@@ -199,11 +196,7 @@ def main(rank, world_size, cfg):
         ))
     else:
         criterion = SetCriterion(cfg).to(rank)
-    # criterion = SetCriterion2(cfg).to(rank)
     criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
-    criterion.set_train_pair_indices(
-        train_dataset.vocab_embed["train_pair_indices"].to(rank)
-    )
     
     optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
 

@@ -30,6 +30,9 @@ class ARTQ(nn.Module):
             adapter_scalar=cfg.get("adapter_scalar", 1.0),
             lora_rank=cfg.get("lora_rank", 8), 
             lora_alpha=cfg.get("lora_alpha", 16.0),
+            vocab_text_chunk_size=cfg.get("vocab_text_chunk_size", 1024),
+            use_prompt_amp=cfg.get("use_prompt_amp", False),
+            prompt_amp_dtype=cfg.get("prompt_amp_dtype", "float16"),
         )
         self.o_query = nn.Parameter(torch.randn(1, 1, self.dim) * 0.02)
         self.type_queries = nn.Parameter(torch.randn(self.num_types, self.queries_per_type, self.dim) * 0.02)
@@ -49,12 +52,6 @@ class ARTQ(nn.Module):
             nn.GELU(), 
             nn.Linear(self.dim, self.dim)
         )
-
-    def set_vocab_embeddings(self, vocab_embed):
-        t_a, t_o, t_c = vocab_embed
-        self.register_buffer("vocab_t_a", t_a, persistent=False)
-        self.register_buffer("vocab_t_o", t_o, persistent=False)
-        self.register_buffer("vocab_t_c", t_c, persistent=False)
 
     def set_epoch(self, epoch_id):
         self.current_epoch = epoch_id

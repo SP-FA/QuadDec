@@ -11,7 +11,6 @@ class QuadDec4Img(nn.Module):
         super().__init__()
         self.auxiliary = cfg.auxiliary_loss
         self.current_epoch = -1
-        # self.backbone = CLIP(cfg.pretrained)
         self.backbone = CLIP2(
             cfg.clip_arch,
             layer_indices=cfg.get("layer_indices", [-1]),
@@ -23,6 +22,9 @@ class QuadDec4Img(nn.Module):
             adapter_scalar=cfg.get("adapter_scalar", 1.0),
             lora_rank=cfg.get("lora_rank", 8),
             lora_alpha=cfg.get("lora_alpha", 16.0),
+            vocab_text_chunk_size=cfg.get("vocab_text_chunk_size", 1024),
+            use_prompt_amp=cfg.get("use_prompt_amp", False),
+            prompt_amp_dtype=cfg.get("prompt_amp_dtype", "float16"),
         )
 
         self.decoder = QuadDec_DETRDecoder(
@@ -42,13 +44,6 @@ class QuadDec4Img(nn.Module):
             nn.GELU(),
             nn.Linear(cfg.dim, cfg.dim),
         )
-
-    def set_vocab_embeddings(self, vocab_embed: tuple[torch.tensor]):
-        """Register full-vocabulary CLIP text embeddings (attr / obj / pair), built once before training"""
-        t_a, t_o, t_c = vocab_embed
-        self.register_buffer("vocab_t_a", t_a, persistent=False)
-        self.register_buffer("vocab_t_o", t_o, persistent=False)
-        self.register_buffer("vocab_t_c", t_c, persistent=False)
 
     def set_epoch(self, epoch_id):
         self.current_epoch = epoch_id
@@ -91,14 +86,11 @@ class QuadDec(nn.Module):
     def __init__(self, cfg):
         super().__init__()
         self.image = QuadDec4Img(cfg)
-    
-    def set_vocab_embeddings(self, vocab_embed):
-        self.image.set_vocab_embeddings(vocab_embed)
 
     def set_epoch(self, epoch_id):
         self.image.set_epoch(epoch_id)
     
-    def forward(self, batch, delta_only=False, return_attention=False):
+    def forward(self, batch, return_attention=False):
         res_v = self.image(batch, return_attention=return_attention)
         result = {
             "output_v": res_v["output"],

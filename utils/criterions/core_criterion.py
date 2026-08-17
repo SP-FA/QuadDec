@@ -11,7 +11,6 @@ class CORECriterion(SetCriterion):
         d = res["output_v"].device
         la, lo, lc = classification_loss(
             res["output_v"], 
-            model, 
             *self._vocab_tensors(res),
             batch["attr_label"].to(d), 
             batch["obj_label"].to(d), 

@@ -1,9 +1,6 @@
-import copy
 import os
-from collections import defaultdict
 
 import torch
-import torch.optim as optim
 from torch.utils.data import DataLoader
 import torch.distributed as dist
 import torch.multiprocessing as mp
@@ -14,13 +11,10 @@ from torch.distributed.fsdp import (
     StateDictType,
     ShardingStrategy,
 )
-if torch.__version__ >= "2.4.0": from torch.amp import GradScaler
-else:                            from torch.cuda.amp import GradScaler
 
-from model import QuadDec, ARTQ, CORE, CSPQ, CEF  # , QuadDec4Text
-from utils import load_yaml, get_logger, plot_loss_history
+from model import QuadDec, ARTQ, CORE, CSPQ, CEF
+from utils import load_yaml, get_logger
 from utils.engine import evaluate
-from utils.criterions.criterion import SetCriterion # , SetCriterion4Text
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
 from dataset import make_dataset  # CGQADataset, MITStatesDataset, UTZapposDataset  # , Sampler
@@ -53,17 +47,6 @@ def main(rank, world_size, cfg):
             f"val   data number: {len(eval_dataset.data_info["val"  ])}\n"
         )
 
-    train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
-    train_dataloader = DataLoader(
-        train_dataset,
-        batch_size=cfg.B // world_size,
-        sampler=train_sampler,
-        num_workers=cfg.num_workers // world_size,
-        collate_fn=train_dataset.collate_fn,
-        shuffle=False,
-        pin_memory=True,
-        drop_last=False,
-    )
     eval_sampler = DistributedSampler(eval_dataset, num_replicas=world_size, rank=rank, shuffle=False)
     eval_dataloader = DataLoader(
         eval_dataset,
@@ -83,7 +66,6 @@ def main(rank, world_size, cfg):
     elif cfg.model_name == "cspq": model = CSPQ(cfg).to(rank)
     elif cfg.model_name == "cef": model = CEF(cfg).to(rank)
     else: model = QuadDec(cfg).to(rank)
-    # model = QuadDec4Text(cfg).to(rank)
 
     logger.start_timer(rank, "vocab embedding")
     visual_backbone = model.image.backbone if hasattr(model, "image") else model.backbone
@@ -96,9 +78,7 @@ def main(rank, world_size, cfg):
         rank,
         world_size,
     )
-    train_dataset.set_vocab_embeddings(t_a, t_o, t_c)
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
-    model.set_vocab_embeddings(train_dataset.vocab_embed["train"])
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
     fsdp_model = FSDP(
@@ -109,10 +89,6 @@ def main(rank, world_size, cfg):
         sync_module_states=True,
     )
     logger.stop_timer(rank, "load model", "Model architecture initialized")
-
-    criterion = SetCriterion(cfg).to(rank)
-    # criterion = SetCriterion4Text(cfg).to(rank)
-    criterion.set_vocab_embeddings(eval_dataset.vocab_embed["train"])
 
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
     evaluator.set_vocab_embeddings(eval_dataset.vocab_embed["all"])

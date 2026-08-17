@@ -1,6 +1,5 @@
 import os
 import re
-import copy
 from itertools import product
 from PIL import Image
 
@@ -21,7 +20,6 @@ class BaseDataset(Dataset):
         self.root = root
         self.split = split
         self.ow = ow
-        self.anno_path = os.path.join(root, f"annotation/{split}_pairs.txt")
         self.img_path = os.path.join(root, f"images")
 
         self.vocab = {
@@ -44,7 +42,6 @@ class BaseDataset(Dataset):
 
         self.vocab_embed = {
             "train": [],
-            "eval": [],
             "all": [],
         }
     
@@ -69,12 +66,11 @@ class BaseDataset(Dataset):
             "eval_pair": {"set": set(), "str2id": {}, "id2str": []},  # 测试集，闭世界是 train + test / val，开世界 = pair
             "all_id_pair": torch.tensor,  # pair 中按 id 顺序的每一个 pair 对应的 attr 和 obj id
             "train_id_pair": torch.tensor,
-            "eval_id_pair": torch.tensor,
         }
         """
         raise NotImplementedError
 
-    def set_vocab_embeddings(self, vocab):
+    def set_vocab_embeddings(self, t_a, t_o, t_c):
         raise NotImplementedError
 
     def __len__(self):
@@ -124,7 +120,9 @@ class DatasetLoader(BaseDataset):
             self.vocab[key]["str2id"] = {item: idx for idx, item in enumerate(sorted_items)}
             self.vocab[key]["id2str"] = sorted_items
 
-        for name in ["all", "train", "eval"]:
+        # 代码实际只用 all_id_pair（评估）和 train_id_pair（训练）；
+        # eval_pair 只以 set 形式供 close_mask 使用，不生成行序索引。
+        for name in ["all", "train"]:
             id_pair = torch.tensor([
                 (self.vocab["attr"]["str2id"][a], self.vocab["obj"]["str2id"][o]) 
                 for a, o in self.vocab[f"{name}_pair"]["id2str"]
@@ -163,16 +161,10 @@ class BaseTrainDataset(DatasetSampler):
     def set_vocab_embeddings(self, t_a, t_o, t_c):
         pairs = sorted(self.vocab["train_pair"]["set"])
         new_t_c = []
-        train_pair_to_all_pair = []
         for pair in pairs:
             pair_id = self.vocab["all_pair"]["str2id"][pair]
-            train_pair_to_all_pair.append(pair_id)
             new_t_c.append(t_c[pair_id])
         self.vocab_embed["train"] = [t_a, t_o, torch.stack(new_t_c)]
-        self.vocab_embed["train_pair_indices"] = torch.tensor(
-            train_pair_to_all_pair,
-            dtype=torch.long,
-        )
     
     def collate_fn(self, datas):
         obj_label = torch.tensor(
@@ -218,11 +210,8 @@ class BaseEvalDataset(DatasetSampler):
         )
 
     def set_vocab_embeddings(self, t_a, t_o, t_c):
-        """将属性、对象、组合的 word embedding 按照训练集、测试集的方式划分
-        其中，训练集的 embedding 仅包含训练集，
-        而测试集的 embedding 根据闭世界、开世界测试方式不同：
-            1. 闭世界测试下的 embedding 包含训练集和 test / val 集（seen + unseen）
-            2. 开世界测试下的 embedding 是全集
+        """评估词表：t_c 按 all_pair 行序存放（与 eval collate 的 pair_label、
+        SetEvaluator 的 all_id_pair 一致）。
 
         Args:
             t_a: [K_a, C]
@@ -230,13 +219,6 @@ class BaseEvalDataset(DatasetSampler):
             t_c: [K_c, C]
         """
         self.vocab_embed["all"] = [t_a, t_o, t_c]
-
-        train_pair = sorted(self.vocab["train_pair"]["set"])
-        new_t_c = []
-        for pair in train_pair:
-            pair_id = self.vocab["all_pair"]["str2id"][pair]
-            new_t_c.append(t_c[pair_id])
-        self.vocab_embed["train"] = [t_a, t_o, torch.stack(new_t_c)]
     
     def collate_fn(self, datas):
         obj_label = torch.tensor(

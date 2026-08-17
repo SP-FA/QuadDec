@@ -30,7 +30,10 @@ class CORE(nn.Module):
             adapter_dropout=cfg.get("adapter_dropout", .1), 
             adapter_scalar=cfg.get("adapter_scalar", 1.0),
             lora_rank=cfg.get("lora_rank", 8), 
-            lora_alpha=cfg.get("lora_alpha", 16.0)
+            lora_alpha=cfg.get("lora_alpha", 16.0),
+            vocab_text_chunk_size=cfg.get("vocab_text_chunk_size", 1024),
+            use_prompt_amp=cfg.get("use_prompt_amp", False),
+            prompt_amp_dtype=cfg.get("prompt_amp_dtype", "float16"),
 
         )
         self.o_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
@@ -54,10 +57,6 @@ class CORE(nn.Module):
             nn.GELU(), 
             nn.Linear(self.dim, self.dim)
         )
-
-    def set_vocab_embeddings(self, vocab_embed):
-        for name, value in zip(("vocab_t_a", "vocab_t_o", "vocab_t_c"), vocab_embed): 
-            self.register_buffer(name, value, persistent=False)
 
     def set_epoch(self, epoch_id):
         self.current_epoch = epoch_id

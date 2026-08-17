@@ -29,7 +29,7 @@ class SetEvaluator(nn.Module):
         self.register_buffer("vocab_t_o", t_o, persistent=False)
         self.register_buffer("vocab_t_c", t_c, persistent=False)
 
-    def final_logits(self, res, model):
+    def final_logits(self, res):
         if self.cfg.auxiliary_loss: output_v = res["output_v"][-1]
         else:                       output_v = res["output_v"]
 
@@ -37,12 +37,9 @@ class SetEvaluator(nn.Module):
         o = output_v[:, 1, :]
         interaction = output_v[:, 2, :]
 
-        # all_delta = model(self.vocab_t_c, delta_only=True)
-        # delta_t = all_delta.mean(dim=0, keepdim=True)  # [1, C]
-
-        z_a = a  # + delta_t
-        z_o = o  # + delta_t
-        z_c = res.get("composition_feature", a + o + interaction)  # + delta_t
+        z_a = a
+        z_o = o
+        z_c = res.get("composition_feature", a + o + interaction)
 
         # prompt 开启时优先使用模型 forward 里按最新 prompt 重算的词表特征
         t_a = res.get("vocab_t_a", self.vocab_t_a)

@@ -9,32 +9,10 @@ from utils import vocab_logits
 
 
 # ---------------------------------------------------------------------------
-# 二、语义保真损失
-# ---------------------------------------------------------------------------
-
-def reconstruction_loss(
-    out: torch.tensor,
-    target: torch.tensor,
-) -> torch.Tensor:
-    """重构损失
-
-    Args:
-        out: [B, N, C]
-        target: [B, C]
-
-    Returns:
-        loss: [B]
-    """
-    out = F.normalize(out, dim=-1, eps=1e-8)
-    return (out - target).pow(2).sum(dim=-1).mean()
-
-
-# ---------------------------------------------------------------------------
 # 三 / 四、分类与降噪
 # ---------------------------------------------------------------------------
 def classification_loss(
     out: torch.Tensor,
-    model: nn.Module,
     t_a, t_o, t_c: torch.Tensor,
     attr_label: torch.Tensor,
     obj_label: torch.Tensor,
@@ -130,31 +108,17 @@ class SetCriterion(nn.Module):
         self.register_buffer("vocab_t_o", t_o, persistent=False)
         self.register_buffer("vocab_t_c", t_c, persistent=False)
 
-    def set_train_pair_indices(self, indices: torch.Tensor) -> None:
-        """Map training pair ids (train_pair order) to all_pair row ids.
-
-        When ``text_finetune_method='prompt'`` the model returns the full
-        all-pair vocabulary embedding from ``encode_vocab_text_features``.
-        Training batches label pairs in ``train_pair`` order, so the criterion
-        must slice the full pair matrix down to the seen pairs before computing
-        ``loss_comp``.  Evaluation continues to use the unsliced all-pair
-        matrix through ``SetEvaluator``.
-        """
-        self.register_buffer(
-            "train_pair_indices",
-            indices.to(dtype=torch.long),
-            persistent=False,
-        )
-
     def _vocab_tensors(self, res):
-        """优先使用模型 forward 里按最新 prompt 重算的词表特征，回退到 buffer。"""
-        vocab_t_c = res.get("vocab_t_c", self.vocab_t_c)
-        if "vocab_t_c" in res and hasattr(self, "train_pair_indices"):
-            vocab_t_c = vocab_t_c[self.train_pair_indices]
+        """优先使用模型 forward 里按最新 prompt 重算的词表特征，回退到 buffer。
+
+        prompt 模式下模型保证：训练 forward 返回的 ``vocab_t_c`` 按 train_id_pair
+        行序（与 batch 的 pair_label 对齐），评估 forward 返回的按 all_id_pair
+        行序；buffer 回退路径本身也按 train_pair 行序，因此这里无需再做索引映射。
+        """
         return (
             res.get("vocab_t_a", self.vocab_t_a),
             res.get("vocab_t_o", self.vocab_t_o),
-            vocab_t_c,
+            res.get("vocab_t_c", self.vocab_t_c),
         )
     
     def forward(self, res, batch, model):
@@ -173,7 +137,6 @@ class SetCriterion(nn.Module):
         pair_label = batch["pair_label"].to(D)
         l_a, l_o, l_c = classification_loss(
             classification_output,
-            model,
             t_a,
             t_o,
             t_c,

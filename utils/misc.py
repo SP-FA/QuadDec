@@ -11,7 +11,6 @@ from torchvision.transforms import (
     RandomPerspective, RandomRotation, Resize,
     ToTensor
 )
-from torchvision.transforms.transforms import RandomResizedCrop
 
 
 BICUBIC = InterpolationMode.BICUBIC

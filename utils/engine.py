@@ -108,7 +108,7 @@ def evaluate(
         logger2.start_timer(rank, "batch time")
         with torch.no_grad():
             res = model(batch)
-            logits_dict = evaluator.final_logits(res, model)
+            logits_dict = evaluator.final_logits(res)
             logits = logits_dict["pair"]
             logits_a = logits_dict["attr"]
             logits_o = logits_dict["obj"]

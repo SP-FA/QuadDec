@@ -16,7 +16,6 @@ class ARTQCriterion(SetCriterion):
         D = res["output_v"].device
         l_a, l_o, l_c = classification_loss(
             res["output_v"], 
-            model, 
             *self._vocab_tensors(res),
             batch["attr_label"].to(D), 
             batch["obj_label"].to(D), 

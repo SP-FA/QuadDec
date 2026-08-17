@@ -1,18 +1,12 @@
-import os
-from typing import Union
 import math
-import warnings
 
 import torch
 from torch import nn
 import torch.nn.functional as F
-from transformers import CLIPProcessor, CLIPModel, BatchFeature
-
-from utils import get_logger
 
 from clip_modules.clip_model import load_clip
 from clip_modules.tokenization_clip import SimpleTokenizer
-from clip_modules.common import CustomTextEncoder
+from clip_modules.text_encoder import CustomTextEncoder
 
 
 class Adapter(nn.Module):
@@ -162,107 +156,6 @@ class PromptTuner(nn.Module):
         return self.soft_a_o, self.a_ctx, self.o_ctx, self.c_ctx
 
 
-class CLIP(nn.Module):
-    def __init__(self, path: str):
-        super().__init__()
-        if not os.path.exists(path):
-            raise FileNotFoundError(f"模型目录不存在: {path}")
-
-        if not os.path.exists(os.path.join(path, "config.json")):
-            raise FileNotFoundError(f"缺少 config.json，请确认模型已完整下载")
-        
-        self.model = CLIPModel.from_pretrained(path, local_files_only=True)
-        self.processor = CLIPProcessor.from_pretrained(path, local_files_only=True)
-
-        self.model.eval()
-        for param in self.model.parameters():
-            param.requires_grad = False
-    
-    def train(self, mode: bool=True):
-        """
-        覆盖父类的 train 方法。防止模型的 dropout 和 batchnorm 层在训练时行为不一致
-        """
-        self.model.eval()
-        return self
-    
-    def _process_data(self, texts: list[str]=None, images: list[torch.tensor]=None):
-        return self.processor(
-            text=texts,
-            images=images,
-            return_tensors="pt",
-            padding=True,
-        ).to(self.model.device)
-    
-    def encode_pair(self, texts: Union[str, list[str]], images: Union[torch.tensor, list[torch.tensor]]):
-        """CLIP 编码器
-
-        Args:
-            texts (Union[str, list[str]])
-            images (Union[torch.tensor, list[torch.tensor]])
-
-        Returns:
-            torch.tensor: [B, dim], 图像分支归一化后的 cls_token
-            torch.tensor: [B, N, dim], 图像分支最后一层隐藏层输出
-            torch.tensor: [B, dim], 文本分支归一化后的 cls_token
-            torch.tensor: [B, N, dim], 文本分支最后一层隐藏层输出
-        """
-        with torch.no_grad():
-            if isinstance(texts, str):
-                texts = [texts]
-            if isinstance(images, torch.Tensor):
-                images = [images]
-            
-            data = self._process_data(texts=texts, images=images)
-            image_cls_token, image_feat_map = self.encode_image(data)
-            text_cls_token, text_feat_map = self.encode_text(data)
-            return image_cls_token, image_feat_map, text_cls_token, text_feat_map
-    
-    def encode_image(self, images: Union[torch.tensor, list[torch.tensor], BatchFeature]):
-        """CLIP 图像编码器
-
-        Args:
-            images (Union[torch.tensor, list[torch.tensor], BatchFeature])
-
-        Returns:
-            torch.tensor: [B, dim], 归一化的 cls_token
-            torch.tensor: [B, N, dim], 最后一层隐藏层输出
-        """
-        with torch.no_grad():
-            if isinstance(images, torch.Tensor):
-                images = [images]
-            if isinstance(images, list):
-                images = self._process_data(images=images)
-            
-            feats = self.model.get_image_features(images["pixel_values"])
-            cls_token = feats.pooler_output
-            cls_token = cls_token / cls_token.norm(p=2, dim=-1, keepdim=True)
-            feat_map = feats.last_hidden_state
-            feat_map = self.model.visual_projection(feat_map)
-            return cls_token, feat_map
-
-    def encode_text(self, text: Union[str, list[str], BatchFeature]):
-        """CLIP 文本编码器
-
-        Args:
-            text (Union[str, list[str], BatchFeature])
-
-        Returns:
-            torch.tensor: [B, dim], 归一化的 cls_token
-            torch.tensor: [B, N, dim], 最后一层隐藏层输出
-        """
-        with torch.no_grad():
-            if isinstance(text, str):
-                text = [text]
-            if isinstance(text, list):
-                text = self._process_data(texts=text)
-            
-            feats = self.model.get_text_features(**text)
-            cls_token = feats.pooler_output
-            cls_token = cls_token / cls_token.norm(p=2, dim=-1, keepdim=True)
-            feat_map = feats.last_hidden_state
-            return cls_token, feat_map
-
-
 class CLIP2(nn.Module):
     def __init__(
         self, 
@@ -277,6 +170,9 @@ class CLIP2(nn.Module):
         adapter_scalar=1.0,
         lora_rank=8,
         lora_alpha=16.0,
+        vocab_text_chunk_size=1024,
+        use_prompt_amp=False,
+        prompt_amp_dtype="float16",
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
@@ -322,8 +218,23 @@ class CLIP2(nn.Module):
             )
         self.prompt_tuner = None
         self._text_vocab = None
-        self._vocab_text_cache = None
-        self._vocab_text_cache_epoch = None
+        # 评估期（参数冻结）按 epoch 缓存；训练期每 batch 重算，不缓存
+        self._eval_vocab_text_cache = None
+        self._eval_vocab_text_cache_epoch = None
+        self.vocab_text_chunk_size = vocab_text_chunk_size
+
+        # prompt 词表文本编码专用混合精度：只作用于 encode_vocab_text_features
+        # 内部的文本塔前向，不影响视觉 backbone / decoder / 损失计算的 dtype
+        self.use_prompt_amp = use_prompt_amp
+        if prompt_amp_dtype == "float16":
+            self.prompt_amp_dtype = torch.float16
+        elif prompt_amp_dtype == "bfloat16":
+            self.prompt_amp_dtype = torch.bfloat16
+        else:
+            raise ValueError(
+                f"Unknown prompt_amp_dtype={prompt_amp_dtype!r}, expected one of "
+                "('float16', 'bfloat16')"
+            )
         
         # 冻结所有 CLIP 参数
         for p in self.parameters():
@@ -512,8 +423,8 @@ class CLIP2(nn.Module):
 
         return x[:, 0, :], patch_feats
 
-    def encode_text(self, token_ids, token_tensors=None):
-        t, _ = self.text_encoder(token_ids, token_tensors, True)
+    def encode_text(self, token_ids, token_tensors=None, dtype=None):
+        t, _ = self.text_encoder(token_ids, token_tensors, True, dtype=dtype)
         t = t / t.norm(dim=-1, keepdim=True)
         return t
 
@@ -562,7 +473,9 @@ class CLIP2(nn.Module):
         a_ctx, o_ctx, c_ctx,
         t_o,
         offset,
+        dtype=None,
     ):
+        dtype = self.dtype if dtype is None else dtype
         pair_idx = pair_idx.to(soft_a_o.device)
         attr_idx, obj_idx = pair_idx[:, 0], pair_idx[:, 1]
         token_tensor, num_elements = list(), [len(pair_idx), offset, len(t_o)]
@@ -570,73 +483,132 @@ class CLIP2(nn.Module):
             class_token_ids = token_ids[i_element].repeat(num_elements[i_element], 1)
             token_tensor.append(self.clip.token_embedding(
                 class_token_ids.to(soft_a_o.device)
-            ).type(self.dtype))
+            ).type(dtype))
 
         eos_idx = [int(token_ids[i_element].argmax()) for i_element in range(token_ids.shape[0])]
         # soft_att_obj = self.soft_att_obj
         # comp
         token_tensor[0][:, eos_idx[0] - 2, :] = soft_a_o[
             attr_idx
-        ].type(self.dtype)
+        ].type(dtype)
         token_tensor[0][:, eos_idx[0] - 1, :] = soft_a_o[
             obj_idx + offset
-        ].type(self.dtype)
+        ].type(dtype)
         token_tensor[0][
             :, 1 : len(c_ctx) + 1, :
-        ] = c_ctx.type(self.dtype)
+        ] = c_ctx.type(dtype)
         # attr
         token_tensor[1][:, eos_idx[1] - 1, :] = soft_a_o[
             :offset
-        ].type(self.dtype)
+        ].type(dtype)
         token_tensor[1][
             :, 1 : len(a_ctx) + 1, :
-        ] = a_ctx.type(self.dtype)
+        ] = a_ctx.type(dtype)
         # obj
         token_tensor[2][:, eos_idx[2] - 1, :] = soft_a_o[
             offset:
-        ].type(self.dtype)
+        ].type(dtype)
         token_tensor[2][
             :, 1 : len(o_ctx) + 1, :
-        ] = o_ctx.type(self.dtype)
+        ] = o_ctx.type(dtype)
         return token_tensor
 
     def set_text_vocab(self, vocab):
-        """存储文本词表（id2str 与 pair 索引），供 text_finetune_method='prompt' 时按 epoch 重编码。"""
+        """存储文本词表（id2str 与 pair 索引），供 text_finetune_method='prompt' 时重编码。"""
         self._text_vocab = {
             "t_a": vocab["attr"]["id2str"],
             "t_o": vocab["obj"]["id2str"],
             "all_id_pair": vocab["all_id_pair"],
+            # 训练期 t_c 只编码训练集组合，与 pair_label 的 train_pair 索引对齐；
+            # 个别词表没有 train_id_pair 时回退到 all_id_pair，保持旧行为。
+            "train_id_pair": vocab.get("train_id_pair", vocab["all_id_pair"]),
             "offset": len(vocab["attr"]["id2str"]),
         }
 
-    def encode_vocab_text_features(self):
-        """用当前 prompt 参数（可训练）编码全词表，返回 (t_a, t_o, t_c)。"""
+    def encode_vocab_text_features(self, pair_idx, use_amp=None):
+        """用当前 prompt 参数（可训练）编码给定组合集合的文本特征，返回 (t_a, t_o, t_c)。
+
+        Args:
+            pair_idx: [K_p, 2] 的 (attr_idx, obj_idx) 张量，t_c 的行序与其保持一致。
+            use_amp: 覆盖 self.use_prompt_amp（None 表示沿用配置；初始静态 buffer
+                构建时传 False，保持 fp32 与旧行为一致）。
+
+        t_c 的每一行是组合 prompt P^c = [p_1..p_l, w^a, w^o] 过 text encoder 后
+        的 EOS token（即论文中的 f_c^t = ψ(P^c)），其中 p 是共享的可学习 prompt、
+        w^a/w^o 是属性/物体的可学习词嵌入；组合较多时按 vocab_text_chunk_size
+        分块前向，控制峰值显存。
+        """
         if self._text_vocab is None:
             raise RuntimeError(
                 "set_text_vocab() must be called before encode_vocab_text_features()"
             )
         vocab = self._text_vocab
-        token_ids, soft_a_o, a_ctx, o_ctx, c_ctx = self.construct_soft_prompt(
-            vocab["t_a"], vocab["t_o"]
-        )
-        token_tensors = self.construct_token_tensors(
-            vocab["all_id_pair"], token_ids, soft_a_o, a_ctx, o_ctx, c_ctx,
-            vocab["t_o"], vocab["offset"],
-        )
-        t_a = self.encode_text(token_ids[1], token_tensors[1])
-        t_o = self.encode_text(token_ids[2], token_tensors[2])
-        t_c = self.encode_text(token_ids[0], token_tensors[0])
+        amp_enabled = self.use_prompt_amp if use_amp is None else use_amp
+        with self._prompt_autocast(enabled=amp_enabled):
+            prompt_dtype = self.prompt_amp_dtype if amp_enabled else None
+            token_ids, soft_a_o, a_ctx, o_ctx, c_ctx = self.construct_soft_prompt(
+                vocab["t_a"], vocab["t_o"]
+            )
+            token_tensors = self.construct_token_tensors(
+                pair_idx, token_ids, soft_a_o, a_ctx, o_ctx, c_ctx,
+                vocab["t_o"], vocab["offset"],
+                dtype=prompt_dtype,
+            )
+            t_a = self.encode_text(token_ids[1], token_tensors[1], dtype=prompt_dtype)
+            t_o = self.encode_text(token_ids[2], token_tensors[2], dtype=prompt_dtype)
+            comp_tensor = token_tensors[0]
+            chunk_size = self.vocab_text_chunk_size
+            if chunk_size is not None and len(pair_idx) > chunk_size:
+                t_c = torch.cat(
+                    [
+                        self.encode_text(
+                            token_ids[0],
+                            comp_tensor[start:start + chunk_size],
+                            dtype=prompt_dtype,
+                        )
+                        for start in range(0, len(pair_idx), chunk_size)
+                    ],
+                    dim=0,
+                )
+            else:
+                t_c = self.encode_text(token_ids[0], comp_tensor, dtype=prompt_dtype)
         return t_a, t_o, t_c
 
+    def _prompt_autocast(self, enabled=None):
+        """prompt 词表文本编码专用的 autocast 上下文。
+
+        只降低文本塔前向的峰值显存（fp16/bf16），不会改变视觉 backbone、
+        decoder、损失等其余代码路径的 dtype。
+        """
+        if enabled is None:
+            enabled = self.use_prompt_amp
+        device_type = "cuda" if torch.cuda.is_available() else "cpu"
+        return torch.autocast(
+            device_type=device_type,
+            dtype=self.prompt_amp_dtype,
+            enabled=enabled,
+        )
     def get_vocab_text_features(self, epoch_id=None):
         """text_finetune_method='prompt' 时返回与最新 prompt 一致的词表文本特征。
 
-        每个 epoch 重算一次并缓存；'none' 时返回 None（调用方回退到 buffer）。
+        训练模式（self.training=True）：每 batch 重算（TOMCAT/WARM-CAT 做法），
+        t_c 由共享 prompt + 属性/物体词嵌入合成、编码 train_id_pair，与 batch 的
+        pair_label（train_pair 索引）对齐，梯度每步都能回到 prompt 参数。
+        评估模式：参数冻结，用 all_id_pair 编码一次并按 epoch 缓存（下个 epoch
+        参数更新后自动重算），与 evaluator 的 all_id_pair 索引对齐。
+        'none' 时返回 None（调用方回退到 buffer）。
         """
         if self.text_finetune_method != "prompt":
             return None
-        if self._vocab_text_cache is not None and self._vocab_text_cache_epoch == epoch_id:
-            return self._vocab_text_cache
-        self._vocab_text_cache = self.encode_vocab_text_features()
-        self._vocab_text_cache_epoch = epoch_id
-        return self._vocab_text_cache
+        if self.training:
+            return self.encode_vocab_text_features(self._text_vocab["train_id_pair"])
+        if (
+            self._eval_vocab_text_cache is not None
+            and self._eval_vocab_text_cache_epoch == epoch_id
+        ):
+            return self._eval_vocab_text_cache
+        self._eval_vocab_text_cache = self.encode_vocab_text_features(
+            self._text_vocab["all_id_pair"]
+        )
+        self._eval_vocab_text_cache_epoch = epoch_id
+        return self._eval_vocab_text_cache

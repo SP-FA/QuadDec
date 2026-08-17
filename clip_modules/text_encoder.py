@@ -1,6 +1,9 @@
 import torch
 
+
 class CustomTextEncoder(torch.nn.Module):
+    """CLIP 文本塔的轻量封装：支持传入 token 张量（prompt 学习）与 dtype 覆盖。"""
+
     def __init__(self, clip_model, tokenizer, dtype=torch.float16):
         super().__init__()
         self.dtype = dtype
@@ -13,15 +16,7 @@ class CustomTextEncoder(torch.nn.Module):
 
         self.tokenizer = tokenizer
 
-    def tokenize(self, text):
-        return torch.cat([self.tokenizer(tok) for tok in text])
-
-    def encode_text(self, text, enable_pos_emb=True):
-        token_ids = self.tokenize(text)
-        text_features = self.forward(token_ids, None, enable_pos_emb)
-        return text_features
-
-    def forward(self, token_ids, token_tensors=None, enable_pos_emb=False):
+    def forward(self, token_ids, token_tensors=None, enable_pos_emb=False, dtype=None):
         """The forward function to compute representations for the prompts.
 
         Args:
@@ -31,24 +26,29 @@ class CustomTextEncoder(torch.nn.Module):
                 embeddings for the token ids. Defaults to None.
             enable_pos_emb (bool, optional): adds the learned
                 positional embeddings if true. Defaults to False.
+            dtype (torch.dtype, optional): 覆盖默认 self.dtype，
+                供 prompt 专用混合精度路径使用。
 
         Returns:
-            torch.Tensor: the vector representation of the prompt.
+            (torch.Tensor, torch.Tensor): prompt 的 EOS 向量表示与
+            文本塔最后一层输出。
         """
+        dtype = self.dtype if dtype is None else dtype
         if token_tensors is not None:
             text_features = token_tensors
         else:
             text_features = self.token_embedding(token_ids)
 
-        text_features = text_features.type(self.dtype)
+        text_features = text_features.type(dtype)
         x = (
-            text_features + self.positional_embedding.type(self.dtype)
+            text_features + self.positional_embedding.type(dtype)
             if enable_pos_emb
             else text_features
         )
         x = x.permute(1, 0, 2)
-        x = self.transformer(x)
-        x = x.permute(1, 0, 2)
+        text_feature = self.transformer(x)
+
+        x = text_feature.permute(1, 0, 2)
         x = self.ln_final(x)
         tf = (
             x[
@@ -56,4 +56,4 @@ class CustomTextEncoder(torch.nn.Module):
             ]  # POS of <EOS>
             @ self.text_projection
         )
-        return tf
+        return tf, text_feature
