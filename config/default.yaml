@@ -35,7 +35,7 @@ artq:
   attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
   queries_per_type: 2
   refinement_steps: 2
-  lambda_type: 0.2
+  lambda_type: 1
 
 # CORE
 core:
@@ -54,7 +54,7 @@ cspq:
   attr_type_names: ["color", "material", "state", "shape", "action", "other"]
   attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
   queries_per_type: 2
-  lambda_type: 0.2
+  lambda_type: 1
 
 # QuadDec
 quaddec:
@@ -100,21 +100,8 @@ gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
 # lambda_load_balance: 0.1  # 负载均衡损失权重
 
 ##########################################################################################
-# finetune
+# visual finetune
 visual_finetune_method: "adapter"  # "none" | "partial" | "adapter" | "lora"
-
-# 文本 prompt 微调（WARM-CAT 文本侧）
-text_finetune_method: "prompt"  # "none" | "prompt"
-
-# 组合文本特征编码分块大小（仅 text_finetune_method="prompt" 时生效）
-# 每个 epoch/batch 用共享 prompt + 属性/物体词嵌入重算 t_c 时，分块过 text encoder 控制峰值显存
-vocab_text_chunk_size: 1024
-
-# prompt 词表文本编码专用混合精度（仅 text_finetune_method="prompt" 时生效）
-# 只作用于 prompt 文本塔前向，不影响视觉 backbone / decoder / 损失；推荐开启以降低显存
-use_prompt_amp: true
-prompt_amp_dtype: "float16"  # "float16" | "bfloat16"
-prompt_progress: false  # 在 rank 0 打印 prompt 词表编码的分块进度条
 
 # 解冻后 k 层
 finetune_layers: 0  # 仅 visual_finetune_method="partial" 时生效
@@ -127,6 +114,19 @@ adapter_scalar: 0.1  # adapter 缩放因子
 # LoRA: 对 ViT 注意力投影施加低秩增量
 lora_rank: 8  # LoRA 低秩维度（4~16 范围内效果较好）
 lora_alpha: 16.0  # LoRA 缩放因子（alpha / rank 为实际缩放比例）
+
+# text finetune
+text_finetune_method: "prompt"  # "none" | "prompt"
+
+# 组合文本特征编码分块大小（仅 text_finetune_method="prompt" 时生效）
+# 每个 epoch/batch 用共享 prompt + 属性/物体词嵌入重算 t_c 时，分块过 text encoder 控制峰值显存
+vocab_text_chunk_size: 1024
+
+# prompt 词表文本编码专用混合精度（仅 text_finetune_method="prompt" 时生效）
+# 只作用于 prompt 文本塔前向，不影响视觉 backbone / decoder / 损失；推荐开启以降低显存
+use_prompt_amp: true
+prompt_amp_dtype: "float16"  # "float16" | "bfloat16"
+prompt_progress: false  # 在 rank 0 打印 prompt 词表编码的分块进度条
 
 #########################################################################################
 # loss
