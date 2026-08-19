@@ -82,9 +82,7 @@ device: "cuda"  # "cuda" or "cpu"
 gpus: "0,1"  # list of GPU ids to use for training
 
 print_freq: 100
-save_freq: 10
-vis_freq: 10       # 每隔多少个 epoch 生成注意力热力图可视化（-1 禁用）
-vis_samples: 1     # 每次可视化生成的样本数
+save_freq: 100
 output_dir: "./output"
 resume:
 
@@ -92,7 +90,7 @@ resume:
 p_block_ao: 0.02   # probability of blocking a<->o attention (self + cross attn)
 p_block_eps: 0.02  # probability of blocking epsilon from seeing a/o in self-attn
 
-# Dual Sparse + Slot Attention (new)
+# Dual Sparse + Slot Attention
 k_query: 5           # 每个样本激活的 epsilon/delta query 数量
 eps_patch_ratio: 0.2  # epsilon 关注的 patch 比例 (~20%)
 delta_patch_ratio: 0.4  # delta 关注的 patch 比例 (~40%)
