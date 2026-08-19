@@ -38,7 +38,7 @@ class CORE(nn.Module):
 
         )
         self.o_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
-        self.a_query = nn.Parameter(torch.randn(1, 2, self.dim) * .02)
+        self.a_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
 
         self.o_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
         self.a_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
@@ -76,7 +76,7 @@ class CORE(nn.Module):
             selected, mask = self.selector(residual, state)
             queries = self.a_query.expand(B, -1, -1) + o_feat.unsqueeze(1) + state.unsqueeze(1)
             evidence, attn_a = self.a_attn(queries, selected, selected)  # [B, 2, C]
-            evidence = evidence.mean(1)
+            # evidence = evidence.mean(1)
 
             # A conditional gate makes subtraction conservative and differentiable
             gate = self.residual_gate(torch.cat([evidence, o_feat], -1)).unsqueeze(1)  # [B, 1, C]
