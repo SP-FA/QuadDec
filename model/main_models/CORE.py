@@ -77,6 +77,7 @@ class CORE(nn.Module):
             queries = self.a_query.expand(B, -1, -1) + o_feat.unsqueeze(1) + state.unsqueeze(1)
             evidence, attn_a = self.a_attn(queries, selected, selected)  # [B, 2, C]
             # evidence = evidence.mean(1)
+            evidence = evidence.squeeze(1)  # [B, C]
 
             # A conditional gate makes subtraction conservative and differentiable
             gate = self.residual_gate(torch.cat([evidence, o_feat], -1)).unsqueeze(1)  # [B, 1, C]
