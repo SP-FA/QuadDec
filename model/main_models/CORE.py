@@ -63,7 +63,7 @@ class CORE(nn.Module):
             nn.Linear(self.dim * 2, self.dim),
             nn.ReLU(),
             nn.Linear(self.dim, 1),
-            nn.Softmax(dim=-1)
+            nn.Sigmoid()
         )
 
     def set_epoch(self, epoch_id):
@@ -82,7 +82,7 @@ class CORE(nn.Module):
         for _ in range(self.rounds):
             selected, mask = self.selector(residual, state)
 
-            ao_fusion = self.query_fusion_gate(torch.cat([o_feat, state], dim=-1))
+            ao_fusion = self.query_fusion_gate(torch.cat([o_feat, state], dim=-1)).unsqueeze(-1)  # [B, 1, 1]
             queries = (ao_fusion * self.a_query.expand(B, -1, -1) + (1 - ao_fusion) * o_feat.unsqueeze(1) + state.unsqueeze(1)) / 3
             evidence, attn_a = self.a_attn(queries, selected, selected)  # [B, 2, C]
             # evidence = evidence.mean(1)
