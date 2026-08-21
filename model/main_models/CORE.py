@@ -74,7 +74,7 @@ class CORE(nn.Module):
         masks, attns_a, round_feats = [], [], []
         for _ in range(self.rounds):
             selected, mask = self.selector(residual, state)
-            queries = self.a_query.expand(B, -1, -1) + o_feat.unsqueeze(1) + state.unsqueeze(1)
+            queries = (self.a_query.expand(B, -1, -1) + o_feat.unsqueeze(1) + state.unsqueeze(1)) / 3
             evidence, attn_a = self.a_attn(queries, selected, selected)  # [B, 2, C]
             # evidence = evidence.mean(1)
             evidence = evidence.squeeze(1)  # [B, C]
