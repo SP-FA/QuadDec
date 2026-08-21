@@ -53,9 +53,9 @@ class CORE(nn.Module):
         self.a_head = PredictHead(self.dim)
         self.o_head = PredictHead(self.dim)
         self.c_head = nn.Sequential(
-            nn.Linear(self.dim * 2, self.dim), 
-            nn.LayerNorm(self.dim), 
-            nn.GELU(), 
+            nn.Linear(self.dim * 6, self.dim),
+            nn.LayerNorm(self.dim),
+            nn.GELU(),
             nn.Linear(self.dim, self.dim)
         )
 
@@ -90,7 +90,7 @@ class CORE(nn.Module):
         a_feat = torch.stack(round_feats, 1).mean(1)
         a = self.a_head(a_feat).squeeze(1)
         o = self.o_head(o_feat).squeeze(1)
-        epsilon = self.c_head(torch.cat([a, o], -1))
+        epsilon = self.c_head(torch.cat([a, o, a_feat, o_feat, state, img_cls], -1))
 
         result = {
             "output_v": torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1), 

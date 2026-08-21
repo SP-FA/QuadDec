@@ -24,4 +24,10 @@ class CORECriterion(SetCriterion):
             normalized = masks / masks.sum(-1, keepdim=True).clamp_min(1.)
             similarity = normalized @ normalized.transpose(1, 2)
             ld = (similarity.sum((1, 2)) - similarity.diagonal(dim1=1, dim2=2).sum(1)).mean() / (masks.shape[1] * (masks.shape[1] - 1))
-        return {"loss_attr": la, "loss_obj": lo, "loss_comp": lc, "loss_diversity": ld, "total_loss": la + lo + lc + self.lambda_diversity * ld}
+        return {
+            "loss_attr": la, 
+            "loss_obj": lo, 
+            "loss_comp": lc, 
+            "loss_diversity": ld, 
+            "total_loss": la + lo + lc + self.lambda_diversity * ld
+        }
