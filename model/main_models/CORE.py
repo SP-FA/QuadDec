@@ -83,7 +83,7 @@ class CORE(nn.Module):
             selected, mask = self.selector(residual, state)
 
             ao_fusion = self.query_fusion_gate(torch.cat([o_feat, state], dim=-1)).unsqueeze(-1)  # [B, 1, 1]
-            queries = (ao_fusion * self.a_query.expand(B, -1, -1) + (1 - ao_fusion) * o_feat.unsqueeze(1) + state.unsqueeze(1)) / 3
+            queries = (ao_fusion * self.a_query.expand(B, -1, -1) + (1 - ao_fusion) * o_feat.unsqueeze(1) + state.unsqueeze(1)) / 2
             evidence, attn_a = self.a_attn(queries, selected, selected)  # [B, 2, C]
             # evidence = evidence.mean(1)
             evidence = evidence.squeeze(1)  # [B, C]
