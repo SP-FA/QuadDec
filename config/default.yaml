@@ -67,6 +67,18 @@ quaddec:
 # CEF
 cef:
   num_layers: 2
+  # Shared-support conditional evidence regularization.
+  # It aligns primitive semantics across compositions without forcing the
+  # attribute and object attention maps to be spatially disjoint.
+  use_primitive_consistency: true
+  lambda_primitive_consistency: 0.1
+  use_composition_cycle: true
+  lambda_composition_cycle: 0.05
+
+  # Use the new independent batch sampler to place an observed 2x2
+  # attribute-object cycle in every per-GPU training batch.
+  use_cycle_sampler: true
+  cycle_sampler_seed: 3407
 
 #########################################################################################
 # training
@@ -145,19 +157,6 @@ lambda_invariance: 1.0
 lambda_cls: 1.0
 lambda_dn: 1.0
 lambda_proj: 1.0
-
-# Shared-support conditional evidence regularization.
-# It aligns primitive semantics across compositions without forcing the
-# attribute and object attention maps to be spatially disjoint.
-use_primitive_consistency: true
-lambda_primitive_consistency: 0.1
-use_composition_cycle: true
-lambda_composition_cycle: 0.05
-
-# Use the new independent batch sampler to place an observed 2x2
-# attribute-object cycle in every per-GPU training batch.
-use_cycle_sampler: true
-cycle_sampler_seed: 3407
 
 ot_eps: 0.05
 ot_rho_row: 1.0

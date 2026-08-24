@@ -147,11 +147,11 @@ class SetCriterion(nn.Module):
         )
 
         l_primitive = output.new_zeros(())
-        if self.cfg.get("use_primitive_consistency", False):
+        if self.cfg.get("use_primitive_consistency", False) and self.cfg.model_name == "cef":
             l_primitive = primitive_consistency_loss(output, attr_label, obj_label)
 
         l_cycle = output.new_zeros(())
-        if self.cfg.get("use_composition_cycle", False) and composition is not None:
+        if self.cfg.get("use_composition_cycle", False) and composition is not None and self.cfg.model_name == "cef":
             l_cycle = composition_cycle_loss(composition, attr_label, obj_label)
 
         total = l_a + l_o + l_c

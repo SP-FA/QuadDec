@@ -100,7 +100,7 @@ def main(rank, world_size, cfg):
             f"val   data number: {len(eval_dataset.data_info['val'  ])}\n"
         )
     local_batch_size = cfg.B // world_size
-    if cfg.get("use_cycle_sampler", False):
+    if cfg.get("use_cycle_sampler", False) and cfg.model_name == "cef":
         train_sampler = CompositionCycleBatchSampler(
             train_dataset,
             batch_size=local_batch_size,
