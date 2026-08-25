@@ -109,6 +109,7 @@ def main(rank, world_size, cfg):
             shuffle=True,
             seed=cfg.get("cycle_sampler_seed", 0),
             drop_last=True,
+            num_cycles=cfg.get("cycle_sampler_num_cycles", 1),
         )
         train_dataloader = DataLoader(
             train_dataset,

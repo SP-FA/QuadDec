@@ -79,6 +79,7 @@ cef:
   # attribute-object cycle in every per-GPU training batch.
   use_cycle_sampler: true
   cycle_sampler_seed: 3407
+  cycle_sampler_num_cycles: 1
 
 #########################################################################################
 # training

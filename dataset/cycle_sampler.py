@@ -22,12 +22,12 @@ Cycle = Tuple[Pair, Pair, Pair, Pair]
 
 
 class CompositionCycleBatchSampler(Sampler[List[int]]):
-    """Yield batches containing one real 2-by-2 attribute-object cycle.
+    """Yield batches containing 2-by-2 attribute-object cycles.
 
-    Each yielded batch includes one image from each of:
-    ``(a1, o1), (a1, o2), (a2, o1), (a2, o2)``.  The rest of the batch is
-    filled with ordinary randomly sampled training examples.  It is
-    rank-aware and has the same number of batches on every rank.
+    Each yielded batch includes ``num_cycles`` independent cycles, each
+    contributing one image from each of ``(a1, o1), (a1, o2), (a2, o1), (a2, o2)``.
+    The rest of the batch is filled with ordinary randomly sampled training
+    examples.  It is rank-aware and has the same number of batches on every rank.
     """
 
     def __init__(
@@ -39,9 +39,15 @@ class CompositionCycleBatchSampler(Sampler[List[int]]):
         shuffle: bool = True,
         seed: int = 0,
         drop_last: bool = True,
+        num_cycles: int = 1,
     ):
-        if batch_size < 4:
-            raise ValueError("CompositionCycleBatchSampler requires batch_size >= 4.")
+        if num_cycles < 1:
+            raise ValueError("num_cycles must be >= 1.")
+        if batch_size < 4 * num_cycles:
+            raise ValueError(
+                f"CompositionCycleBatchSampler requires batch_size >= {4 * num_cycles} "
+                f"(= 4 × num_cycles), got batch_size={batch_size}, num_cycles={num_cycles}."
+            )
         if not 0 <= rank < num_replicas:
             raise ValueError(f"rank must be in [0, {num_replicas}), got {rank}.")
 
@@ -52,6 +58,7 @@ class CompositionCycleBatchSampler(Sampler[List[int]]):
         self.shuffle = shuffle
         self.seed = seed
         self.drop_last = drop_last
+        self.num_cycles = num_cycles
         self.epoch = 0
 
         records = dataset.data_info[dataset.split]
@@ -113,13 +120,15 @@ class CompositionCycleBatchSampler(Sampler[List[int]]):
             rng.shuffle(fillers)
 
         # Rank offsets avoid every GPU repeatedly consuming the same cycle.
-        cycle_offset = self.rank * self.num_batches
-        filler_offset = self.rank * self.num_batches * (self.batch_size - 4)
+        cycle_offset = self.rank * self.num_batches * self.num_cycles
+        filler_offset = self.rank * self.num_batches * (self.batch_size - 4 * self.num_cycles)
         for batch_number in range(self.num_batches):
-            cycle = cycles[(cycle_offset + batch_number) % len(cycles)]
-            batch = [rng.choice(self.indices_by_pair[pair]) for pair in cycle]
-            for fill_number in range(self.batch_size - 4):
-                index = (filler_offset + batch_number * (self.batch_size - 4) + fill_number) % len(fillers)
+            batch = []
+            for c in range(self.num_cycles):
+                cycle = cycles[(cycle_offset + batch_number * self.num_cycles + c) % len(cycles)]
+                batch.extend(rng.choice(self.indices_by_pair[pair]) for pair in cycle)
+            for fill_number in range(self.batch_size - 4 * self.num_cycles):
+                index = (filler_offset + batch_number * (self.batch_size - 4 * self.num_cycles) + fill_number) % len(fillers)
                 batch.append(fillers[index])
             if self.shuffle:
                 rng.shuffle(batch)
