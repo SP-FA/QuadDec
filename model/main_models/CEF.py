@@ -36,9 +36,9 @@ class CEF4Img(nn.Module):
             cfg.n_heads,
             cfg.num_layers,
         )
-        self.pred_a = PredictHead(cfg.dim)
-        self.pred_o = PredictHead(cfg.dim)
-        self.pred_interaction = PredictHead(cfg.dim)
+        self.a_head = PredictHead(cfg.dim)
+        self.o_head = PredictHead(cfg.dim)
+        self.c_head = PredictHead(cfg.dim)
         self.composition_fusion = nn.Sequential(
             nn.Linear(3 * cfg.dim, cfg.dim),
             nn.LayerNorm(cfg.dim),
@@ -63,12 +63,12 @@ class CEF4Img(nn.Module):
         if self.auxiliary:
             raise NotImplementedError("Auxiliary supervision is not implemented for the single-query decoder.")
 
-        a = self.pred_a(features[:, 0:1, :])
-        o = self.pred_o(features[:, 1:2, :])
-        interaction = self.pred_interaction(features[:, 2:3, :])
-        output = torch.cat([a, o, interaction], dim=1)
+        a = self.a_head(features[:, 0:1, :])
+        o = self.o_head(features[:, 1:2, :])
+        c = self.c_head(features[:, 2:3, :])
+        output = torch.cat([a, o, c], dim=1)
         composition_base = self.composition_fusion(torch.cat([a, o, a * o], dim=-1))
-        composition_feature = composition_base + interaction
+        composition_feature = composition_base + c
         result = {
             "output": output,
             "composition_feature": composition_feature.squeeze(1),
