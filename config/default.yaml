@@ -71,9 +71,9 @@ cef:
   # It aligns primitive semantics across compositions without forcing the
   # attribute and object attention maps to be spatially disjoint.
   use_primitive_consistency: false
-  lambda_primitive_consistency: 0.1
+  lambda_primitive_consistency: 0.5
   use_composition_cycle: false
-  lambda_composition_cycle: 0.05
+  lambda_composition_cycle: 0.2
 
   # Use the new independent batch sampler to place an observed 2x2
   # attribute-object cycle in every per-GPU training batch.
