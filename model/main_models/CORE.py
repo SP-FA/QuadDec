@@ -71,10 +71,17 @@ class CORE(nn.Module):
 
     def forward(self, batch, return_attention=False):
         image = batch["image"].to(next(self.parameters()).device)
-        img_cls, img_feat = self.backbone.encode_image(image.type(self.backbone.dtype))
+        img_cls, img_feat, p_a, p_o = self.backbone.encode_image(
+            image.type(self.backbone.dtype), return_prompts=True
+        )
 
         B = img_feat.shape[0]
-        o_feat, attn_o = self.o_attn(self.o_query.expand(B, -1, -1), img_feat, img_feat)
+
+        # LRPM 启用时用实例感知 prompt 替换静态可学习 query
+        o_query = p_o if p_o is not None else self.o_query.expand(B, -1, -1)
+        a_query = p_a if p_a is not None else self.a_query.expand(B, -1, -1)
+
+        o_feat, attn_o = self.o_attn(o_query, img_feat, img_feat)
         o_feat = o_feat.squeeze(1)  # [B, C]
 
         state, residual = img_cls, img_feat
@@ -83,7 +90,7 @@ class CORE(nn.Module):
             selected, mask = self.selector(residual, state)
 
             ao_fusion = self.query_fusion_gate(torch.cat([o_feat, state], dim=-1)).unsqueeze(-1)  # [B, 1, 1]
-            queries = (ao_fusion * self.a_query.expand(B, -1, -1) + (1 - ao_fusion) * o_feat.unsqueeze(1) + state.unsqueeze(1)) / 2
+            queries = (ao_fusion * a_query + (1 - ao_fusion) * o_feat.unsqueeze(1) + state.unsqueeze(1)) / 2
             evidence, attn_a = self.a_attn(queries, selected, selected)  # [B, 2, C]
             # evidence = evidence.mean(1)
             evidence = evidence.squeeze(1)  # [B, C]

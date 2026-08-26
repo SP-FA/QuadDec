@@ -11,6 +11,91 @@ from clip_modules.tokenization_clip import SimpleTokenizer
 from clip_modules.text_encoder import CustomTextEncoder
 
 
+class LRPM(nn.Module):
+    """Low-Rank Primitive Modulator (SPDQ, Jiang et al., IEEE TMM 2025).
+
+    Generates instance-aware attribute and object prompts from image features
+    using a shared down-projection and separate up-projections with dynamic
+    per-sample scaling.
+
+    Parameters
+    ----------
+    d_model: Feature dimension of the ViT backbone.
+    bottleneck: Low-rank bottleneck dimension (d' in the paper).
+    dropout: Dropout rate applied after the non-linearity.
+    adapter_scalar: Scalar multiplier on the residual ΔX.
+    """
+
+    def __init__(self, d_model, bottleneck, dropout=0.0, adapter_scalar=0.1):
+        super().__init__()
+        self.d_model = d_model
+        self.bottleneck = bottleneck
+
+        # Shared down-projection  W_dn  (Eq. 6)
+        self.down_proj = nn.Linear(d_model, bottleneck)
+        # Separate up-projections  W_up^a, W_up^o  (Eq. 6)
+        self.up_proj_a = nn.Linear(bottleneck, d_model)
+        self.up_proj_o = nn.Linear(bottleneck, d_model)
+        # Dynamic scaling  W_sa, W_so  (Eq. 8)
+        self.scale_a = nn.Linear(d_model, 1)
+        self.scale_o = nn.Linear(d_model, 1)
+
+        self.dropout = dropout
+        self.adapter_scalar = float(adapter_scalar)
+
+        # Learnable prompt scale / shift  γ, β  (Eq. 9)
+        self.gamma_a = nn.Parameter(torch.ones(1))
+        self.beta_a = nn.Parameter(torch.zeros(1, d_model))
+        self.gamma_o = nn.Parameter(torch.ones(1))
+        self.beta_o = nn.Parameter(torch.zeros(1, d_model))
+
+        self._reset_parameters()
+
+    def _reset_parameters(self):
+        nn.init.kaiming_uniform_(self.down_proj.weight, a=math.sqrt(5))
+        nn.init.zeros_(self.up_proj_a.weight)
+        nn.init.zeros_(self.up_proj_o.weight)
+        nn.init.zeros_(self.down_proj.bias)
+        nn.init.zeros_(self.up_proj_a.bias)
+        nn.init.zeros_(self.up_proj_o.bias)
+
+    def forward(self, x):
+        """
+        Args:
+            x: [L, B, C]  LND-format tokens (cls + patches) from a ViT layer.
+
+        Returns:
+            delta_x: [L, B, C]  adaptive feature residual (Eq. 7).
+            p_a:     [B, 1, C]  instance-aware attribute prompt (Eq. 9).
+            p_o:     [B, 1, C]  instance-aware object prompt (Eq. 9).
+        """
+        x_nld = x.permute(1, 0, 2)  # [B, L, C]
+
+        # Shared low-rank bottleneck
+        down = self.down_proj(x_nld)
+        down = F.relu(down)
+        down = F.dropout(down, p=self.dropout, training=self.training)
+
+        # Separate up-projections → ΔX^a, ΔX^o  (Eq. 6)
+        delta_a = self.up_proj_a(down)  # [B, L, C]
+        delta_o = self.up_proj_o(down)  # [B, L, C]
+
+        # Dynamic per-sample scaling  (Eq. 7-8)
+        s_a = torch.sigmoid(self.scale_a(x_nld))  # [B, L, 1]
+        s_o = torch.sigmoid(self.scale_o(x_nld))  # [B, L, 1]
+        delta_x = s_a * delta_a + s_o * delta_o
+        delta_x = delta_x * self.adapter_scalar
+
+        # Instance-aware prompts via avg-pool + learnable affine  (Eq. 9)
+        p_a = self.gamma_a * delta_a.mean(dim=1, keepdim=True) + self.beta_a.view(1, 1, -1)
+        p_o = self.gamma_o * delta_o.mean(dim=1, keepdim=True) + self.beta_o.view(1, 1, -1)
+
+        # Back to LND
+        delta_x = delta_x.permute(1, 0, 2)
+
+        return delta_x, p_a, p_o
+
+
 class Adapter(nn.Module):
     # Reference: https://github.com/ShoufaChen/AdaptFormer
     def __init__(self,
@@ -199,18 +284,19 @@ class CLIP2(nn.Module):
 
         # 统一视觉微调方式: "none" | "partial" | "adapter" | "lora"
         self.visual_finetune_method = visual_finetune_method.lower()
-        if self.visual_finetune_method not in ("none", "partial", "adapter", "lora"):
+        if self.visual_finetune_method not in ("none", "partial", "adapter", "lora", "lrpm"):
             raise ValueError(
                 f"Unknown visual_finetune_method={visual_finetune_method!r}, expected one of "
-                "('none', 'partial', 'adapter', 'lora')"
+                "('none', 'partial', 'adapter', 'lora', 'lrpm')"
             )
         if self.visual_finetune_method == "partial" and finetune_layers <= 0:
             raise ValueError(
                 "visual_finetune_method='partial' requires finetune_layers >= 1"
             )
         self.finetune_layers = finetune_layers
-        self.use_adapter = self.visual_finetune_method == "adapter"
-        self.use_lora = self.visual_finetune_method == "lora"
+        # self.use_adapter = self.visual_finetune_method == "adapter"
+        # self.use_lora = self.visual_finetune_method == "lora"
+        # self.use_lrpm = self.visual_finetune_method == "lrpm"
 
         # 文本 prompt 微调方式: "none" | "prompt"
         self.text_finetune_method = text_finetune_method.lower()
@@ -253,7 +339,7 @@ class CLIP2(nn.Module):
                     p.requires_grad = True
 
         # LoRA: 对 ViT 每层的 QKV 和 out_proj 施加低秩增量
-        if self.use_lora:
+        if self.visual_finetune_method == "lora":
             # 每层需要4个 LoRA 模块: q_proj, k_proj, v_proj, out_proj
             # 实际 CLIP 使用 in_proj_weight 合并了 QKV，但这里我们直接对
             # MultiheadAttention 的 in_proj 和 out_proj 应用 LoRA
@@ -280,7 +366,7 @@ class CLIP2(nn.Module):
                 ))  # out_proj
 
         # Adapter 参数高效微调
-        if self.use_adapter:
+        if self.visual_finetune_method == "adapter":
             adapter_num = 2 * self.num_layers  # MHA后 + FFN后，每层2个
             self.additional_visual_params = nn.ModuleList([
                 Adapter(
@@ -289,6 +375,17 @@ class CLIP2(nn.Module):
                     dropout=adapter_dropout,
                     adapter_scalar=adapter_scalar,
                 ) for _ in range(adapter_num)
+            ])
+
+        # LRPM: 低秩原型调制器，每层一个（在 ViT block 之后施加）
+        if self.visual_finetune_method == "lrpm":
+            self.lrpm_modules = nn.ModuleList([
+                LRPM(
+                    d_model=self.embed_dim,
+                    bottleneck=adapter_dim,
+                    dropout=adapter_dropout,
+                    adapter_scalar=adapter_scalar,
+                ) for _ in range(self.num_layers)
             ])
     
     def train(self, mode: bool=True):
@@ -365,7 +462,7 @@ class CLIP2(nn.Module):
 
         return attn_out
 
-    def encode_image(self, x: torch.tensor):
+    def encode_image(self, x: torch.tensor, return_prompts: bool = False):
         x = self.clip.visual.conv1(x)  # shape = [*, width, grid, grid]
         x = x.reshape(x.shape[0], x.shape[1], -1)  # shape = [*, width, grid ** 2]
         x = x.permute(0, 2, 1)  # shape = [*, grid ** 2, width]
@@ -379,15 +476,21 @@ class CLIP2(nn.Module):
 
         # 逐层前向，收集指定层的 patch tokens
         patch_tokens_list = []
+        p_a, p_o = None, None  # LRPM prompts
         for i, block in enumerate(self.clip.visual.transformer.resblocks):
-            if self.use_lora:
+            if self.visual_finetune_method == "lora":
                 # 使用 LoRA 增强的 attention
                 residual = x
                 x = self._lora_attention(i, x)
                 x = x + residual
                 # FFN（冻结，无 LoRA）
                 x = x + block.mlp(block.ln_2(x))
-            elif self.use_adapter:
+            elif self.visual_finetune_method == "lrpm":
+                # 标准 ViT 前向 + LRPM 残差
+                x = block(x)
+                lrpm_x, p_a, p_o = self.lrpm_modules[i](x)
+                x = x + lrpm_x
+            elif self.visual_finetune_method == "adapter":
                 # MHA + Adapter
                 adapt_x = self.additional_visual_params[i](x, add_residual=False)
                 residual = x
@@ -426,7 +529,18 @@ class CLIP2(nn.Module):
             # 多尺度特征拼接：沿空间维度拼接 [B, num_layers * N_patches, dim]
             patch_feats = torch.cat(patch_tokens_list, dim=1)
 
-        return x[:, 0, :], patch_feats
+        img_cls, patch_feats = x[:, 0, :], patch_feats
+        if return_prompts and p_a is not None:
+            # LRPM prompts live in the transformer width; project them to the
+            # same space as img_cls / img_feat (ln_post + proj if present).
+            p_a = self.clip.visual.ln_post(p_a)
+            p_o = self.clip.visual.ln_post(p_o)
+            if self.clip.visual.proj is not None:
+                p_a = p_a @ self.clip.visual.proj
+                p_o = p_o @ self.clip.visual.proj
+        if return_prompts:
+            return img_cls, patch_feats, p_a, p_o
+        return img_cls, patch_feats
 
     def encode_text(self, token_ids, token_tensors=None, dtype=None):
         t, _ = self.text_encoder(token_ids, token_tensors, True, dtype=dtype)
