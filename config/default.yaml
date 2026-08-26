@@ -111,7 +111,7 @@ gumbel_tau: 1.0      # Gumbel-Softmax/-TopK 温度
 
 ##########################################################################################
 # visual finetune
-visual_finetune_method: "adapter"  # "none" | "partial" | "adapter" | "lora"
+visual_finetune_method: "adapter"  # "none" | "partial" | "adapter" | "lora" | "lrpm"
 
 # 解冻后 k 层
 finetune_layers: 0  # 仅 visual_finetune_method="partial" 时生效
