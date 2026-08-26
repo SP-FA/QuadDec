@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -94,6 +96,18 @@ def composition_cycle_loss(composition, attr_label, obj_label):
     if not losses:
         return composition.new_zeros(())
     return torch.stack(losses).mean()
+
+
+def counterfactual_loss(z: torch.Tensor, temperature: float = 0.07) -> torch.Tensor:
+    """KL(softmax(z/τ) || Uniform) — push logits toward a uniform distribution.
+
+    KL(p || u) = −H(p) + log(K),  where K is the number of classes.
+    """
+    log_probs = F.log_softmax(z / temperature, dim=-1)
+    probs = F.softmax(z / temperature, dim=-1)
+    K = z.shape[-1]
+    entropy = -(probs * log_probs).sum(-1).mean()  # mean over batch
+    return math.log(K) - entropy
 
 
 class SetCriterion(nn.Module):
