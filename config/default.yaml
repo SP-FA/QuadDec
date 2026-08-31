@@ -70,9 +70,9 @@ cef:
   # Shared-support conditional evidence regularization.
   # It aligns primitive semantics across compositions without forcing the
   # attribute and object attention maps to be spatially disjoint.
-  use_primitive_consistency: true
+  use_primitive_consistency: false
   lambda_primitive_consistency: 0.1
-  use_composition_cycle: true
+  use_composition_cycle: false
   lambda_composition_cycle: 0.05
 
   # Use the new independent batch sampler to place an observed 2x2
