@@ -23,7 +23,7 @@ activation: "relu"  # "relu", "gelu", "glu", or "silu"
 n_heads: 8
 
 # Experiment model.  `quaddec` preserves the original implementation;
-model_name: "cef"  # "quaddec" | "artq" | "core" | "cspq" | "cef"
+model_name: "core"  # "quaddec" | "artq" | "core" | "cspq" | "cef"
 
 # ARTQ
 artq:
@@ -76,7 +76,7 @@ cef:
 
   # Use the new independent batch sampler to place an observed 2x2
   # attribute-object cycle in every per-GPU training batch.
-  use_cycle_sampler: true
+  use_cycle_sampler: false
   cycle_sampler_seed: 3407
   cycle_sampler_num_cycles: 1
 
