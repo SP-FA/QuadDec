@@ -38,39 +38,16 @@ class CORECriterion(SetCriterion):
             ld = (similarity.sum((1, 2)) - similarity.diagonal(dim1=1, dim2=2).sum(1)).mean() / (masks.shape[1] * (masks.shape[1] - 1))
 
         # --- 反事实损失 ---
+        # perm 已保证每个样本拿到不同类的 o_query（见 CORE.forward），
+        # 因此所有样本都应趋于均匀分布 → KL(Uniform)
         l_cf = torch.zeros((), device=d)
-        l_cf_same = torch.zeros((), device=d)
-        l_cf_diff = torch.zeros((), device=d)
         if self.use_counterfactual and "output_v_cf" in res:
-            output_v_cf = res["output_v_cf"]
-            perm = res["cf_perm"]
-            cf_obj_label = obj_label[perm]
-
-            same_mask = obj_label.eq(cf_obj_label)
-            diff_mask = ~same_mask
-
-            # 同 object: 应正确预测 → CE
-            if same_mask.any():
-                la_s, lo_s, lc_s = classification_loss(
-                    output_v_cf[same_mask],
-                    t_a, t_o, t_c,
-                    attr_label[same_mask],
-                    obj_label[same_mask],
-                    pair_label[same_mask],
-                    self.cfg.temperature,
-                )
-                l_cf_same = la_s + lo_s + lc_s
-
-            # 不同 object: 应无法预测 → KL(Uniform)
-            if diff_mask.any():
-                cf = output_v_cf[diff_mask]
-                l_cf_diff = (
-                    counterfactual_loss(cf[:, 0, :], self.cfg.temperature)
-                    + counterfactual_loss(cf[:, 1, :], self.cfg.temperature)
-                    + counterfactual_loss(cf[:, 2, :], self.cfg.temperature)
-                ) / 3.0
-
-            l_cf = l_cf_same + l_cf_diff
+            cf = res["output_v_cf"]
+            l_cf = (
+                counterfactual_loss(cf[:, 0, :], self.cfg.temperature)
+                + counterfactual_loss(cf[:, 1, :], self.cfg.temperature)
+                + counterfactual_loss(cf[:, 2, :], self.cfg.temperature)
+            ) / 3.0
 
         total = la + lo + lc + self.lambda_diversity * ld
         if self.use_counterfactual:
@@ -82,7 +59,5 @@ class CORECriterion(SetCriterion):
             "loss_comp": lc,
             "loss_diversity": ld,
             "loss_counterfactual": l_cf,
-            "loss_cf_same": l_cf_same,
-            "loss_cf_diff": l_cf_diff,
             "total_loss": total,
         }

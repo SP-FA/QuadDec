@@ -145,7 +145,15 @@ class CORE(nn.Module):
 
         # --- 反事实前向（仅训练时 + LRPM 启用） ---
         if p_o is not None and self.training:
-            perm = torch.randperm(B, device=p_o.device)
+            # 为每个样本随机选一个不同类的 o_query，保证反事实损失稳定
+            obj_label = batch["obj_label"].to(p_o.device)
+            perm = torch.zeros(B, dtype=torch.long, device=p_o.device)
+            for i in range(B):
+                diff_idx = (obj_label != obj_label[i]).nonzero(as_tuple=True)[0]
+                if len(diff_idx) > 0:
+                    perm[i] = diff_idx[torch.randint(0, len(diff_idx), (1,), device=p_o.device)]
+                else:
+                    perm[i] = i  # fallback: batch 内全是同一类
             p_o_cf = p_o[perm]  # [B, 1, C]
 
             o_feat_cf, _ = self.o_attn(p_o_cf, img_feat, img_feat)
