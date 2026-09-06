@@ -48,7 +48,7 @@ class CORECriterion(SetCriterion):
             #     + counterfactual_loss(cf[:, 1, :], self.cfg.temperature)
             #     + counterfactual_loss(cf[:, 2, :], self.cfg.temperature)
             # ) / 3.0
-            l_cf = counterfactual_loss(cf, self.cfg.temperature)
+            l_cf = counterfactual_loss(cf[:, 0, :], self.cfg.temperature)
 
         total = la + lo + lc + self.lambda_diversity * ld
         if self.use_counterfactual:
