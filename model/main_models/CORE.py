@@ -112,11 +112,12 @@ class CORE(nn.Module):
         """Build the output_v tensor from evidence features."""
         a_feat = torch.stack(round_feats, 1).mean(1)
         a = self.a_head(a_feat).squeeze(1)
-        o = self.o_head(o_feat).squeeze(1)
-        epsilon = self.c_head(
-            torch.cat([a, o, a_feat, o_feat, state, img_cls], -1)
-        )
-        return torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1)
+        # o = self.o_head(o_feat).squeeze(1)
+        # epsilon = self.c_head(
+        #     torch.cat([a, o, a_feat, o_feat, state, img_cls], -1)
+        # )
+        # return torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1)
+        return a
 
     def forward(self, batch, return_attention=False):
         image = batch["image"].to(next(self.parameters()).device)
