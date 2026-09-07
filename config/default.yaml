@@ -46,7 +46,7 @@ core:
   # Counterfactual loss: swaps object prompts across batch samples.
   # 要求模型在错误 object 条件下无法查询属性 → logits 趋向均匀分布。
   use_counterfactual_loss: true
-  lambda_counterfactual: 0.1
+  lambda_counterfactual: 0.3
 
 # CSPQ
 cspq:
