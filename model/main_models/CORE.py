@@ -69,6 +69,55 @@ class CORE(nn.Module):
     def set_epoch(self, epoch_id):
         self.current_epoch = epoch_id
 
+    def _decode_evidence(self, img_cls, img_feat, o_feat, a_query):
+        """Multi-round evidence retrieval with residual subtraction.
+
+        Args:
+            img_cls:   [B, C]  CLS token.
+            img_feat:  [B, N, C]  patch features.
+            o_feat:    [B, C]  object query features.
+            a_query:   [B, 1, C]  attribute query (instance-aware or static).
+
+        Returns:
+            state:       [B, C]  final GRU state.
+            masks:       list of [B, N]  per-round sparse-patch masks.
+            round_feats: list of [B, C]  per-round evidence features.
+        """
+        state, residual = img_cls, img_feat
+        masks, round_feats = [], []
+        for _ in range(self.rounds):
+            selected, mask = self.selector(residual, state)
+
+            ao_fusion = self.query_fusion_gate(
+                torch.cat([o_feat, state], dim=-1)
+            ).unsqueeze(-1)  # [B, 1, 1]
+            queries = (
+                ao_fusion * a_query
+                + (1 - ao_fusion) * o_feat.unsqueeze(1)
+                + state.unsqueeze(1)
+            ) / 2
+            evidence, _ = self.a_attn(queries, selected, selected)
+            evidence = evidence.squeeze(1)  # [B, C]
+
+            gate = self.residual_gate(
+                torch.cat([evidence, o_feat], -1)
+            ).unsqueeze(1)  # [B, 1, C]
+            residual = residual - mask.unsqueeze(-1) * gate * evidence.unsqueeze(1)
+            state = self.state_cell(torch.cat([evidence, o_feat], -1), state)
+            masks.append(mask)
+            round_feats.append(evidence)
+        return state, masks, round_feats
+
+    def _build_output(self, round_feats, o_feat, state, img_cls):
+        """Build the output_v tensor from evidence features."""
+        a_feat = torch.stack(round_feats, 1).mean(1)
+        a = self.a_head(a_feat).squeeze(1)
+        o = self.o_head(o_feat).squeeze(1)
+        epsilon = self.c_head(
+            torch.cat([a, o, a_feat, o_feat, state, img_cls], -1)
+        )
+        return torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1)
+
     def forward(self, batch, return_attention=False):
         image = batch["image"].to(next(self.parameters()).device)
         img_cls, img_feat, p_a, p_o = self.backbone.encode_image(
@@ -81,42 +130,50 @@ class CORE(nn.Module):
         o_query = p_o if p_o is not None else self.o_query.expand(B, -1, -1)
         a_query = p_a if p_a is not None else self.a_query.expand(B, -1, -1)
 
+        # --- 正常前向 ---
         o_feat, attn_o = self.o_attn(o_query, img_feat, img_feat)
         o_feat = o_feat.squeeze(1)  # [B, C]
 
-        state, residual = img_cls, img_feat
-        masks, attns_a, round_feats = [], [], []
-        for _ in range(self.rounds):
-            selected, mask = self.selector(residual, state)
-
-            ao_fusion = self.query_fusion_gate(torch.cat([o_feat, state], dim=-1)).unsqueeze(-1)  # [B, 1, 1]
-            queries = (ao_fusion * a_query + (1 - ao_fusion) * o_feat.unsqueeze(1) + state.unsqueeze(1)) / 2
-            evidence, attn_a = self.a_attn(queries, selected, selected)  # [B, 2, C]
-            # evidence = evidence.mean(1)
-            evidence = evidence.squeeze(1)  # [B, C]
-
-            # A conditional gate makes subtraction conservative and differentiable
-            gate = self.residual_gate(torch.cat([evidence, o_feat], -1)).unsqueeze(1)  # [B, 1, C]
-            residual = residual - mask.unsqueeze(-1) * gate * evidence.unsqueeze(1)
-            state = self.state_cell(torch.cat([evidence, o_feat], -1), state)
-            masks.append(mask)
-            attns_a.append(attn_a)
-            round_feats.append(evidence)
-
-        a_feat = torch.stack(round_feats, 1).mean(1)
-        a = self.a_head(a_feat).squeeze(1)
-        o = self.o_head(o_feat).squeeze(1)
-        epsilon = self.c_head(torch.cat([a, o, a_feat, o_feat, state, img_cls], -1))
+        state, masks, round_feats = self._decode_evidence(
+            img_cls, img_feat, o_feat, a_query
+        )
 
         result = {
-            "output_v": torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1), 
-            "patch_masks": torch.stack(masks, 1)
+            "output_v": self._build_output(round_feats, o_feat, state, img_cls),
+            "patch_masks": torch.stack(masks, 1),
         }
-        if return_attention: 
+
+        # --- 反事实前向（仅训练时 + LRPM 启用） ---
+        if p_o is not None and self.training:
+            # 为每个样本随机选一个不同类的 o_query，保证反事实损失稳定
+            obj_label = batch["obj_label"].to(p_o.device)
+            perm = torch.zeros(B, dtype=torch.long, device=p_o.device)
+            for i in range(B):
+                diff_idx = (obj_label != obj_label[i]).nonzero(as_tuple=True)[0]
+                if len(diff_idx) > 0:
+                    perm[i] = diff_idx[torch.randint(0, len(diff_idx), (1,), device=p_o.device)]
+                else:
+                    perm[i] = i  # fallback: batch 内全是同一类
+            p_o_cf = p_o[perm]  # [B, 1, C]
+
+            o_feat_cf, _ = self.o_attn(p_o_cf, img_feat, img_feat)
+            o_feat_cf = o_feat_cf.squeeze(1)
+
+            state_cf, _, round_feats_cf = self._decode_evidence(
+                img_cls, img_feat, o_feat_cf, a_query
+            )
+
+            result["output_v_cf"] = self._build_output(
+                round_feats_cf, o_feat_cf, state_cf, img_cls
+            )
+            result["cf_perm"] = perm
+            result["obj_label"] = batch["obj_label"]
+
+        if return_attention:
             result.update({
-                "attention": {"object": attn_o, "attribute": attns_a}, 
-                "img_feat": img_feat, 
-                "img_paths": batch.get("image_paths", [])
+                "attention": {"object": attn_o, "attribute": []},
+                "img_feat": img_feat,
+                "img_paths": batch.get("image_paths", []),
             })
 
         vocab_text = self.backbone.get_vocab_text_features(self.current_epoch)
