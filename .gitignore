@@ -5,9 +5,9 @@ output/*
 **/__pycache__
 **/*.log
 nohup.*
-*.sh
 
 paper/
 log/
 experiments/
 docs/
+config/ablation/

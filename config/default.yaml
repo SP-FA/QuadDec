@@ -24,11 +24,11 @@ n_heads: 8
 
 # Experiment model.  `quaddec` preserves the original implementation;
 model_name: "core"  # "quaddec" | "artq" | "core" | "cspq" | "cef"
+sparse_patch_mode: "none"  # "none" | "random" | "learned"
 
 # ARTQ
 artq:
   num_layers: 2
-  sparse_patch_mode: "none"  # "none" | "random" | "learned"
   sparse_patch_ratio: 0.5
   num_attr_types: 6
   attr_type_names: ["color", "material", "state", "shape", "action", "other"]
@@ -39,19 +39,17 @@ artq:
 
 # CORE
 core:
-  sparse_patch_mode: "none"  # "none" | "random" | "learned"
   sparse_patch_ratio: 0.5
   refinement_steps: 2
   lambda_mask_diversity: 0.05
   # Counterfactual loss: swaps object prompts across batch samples.
   # 要求模型在错误 object 条件下无法查询属性 → logits 趋向均匀分布。
   use_counterfactual_loss: true
-  lambda_counterfactual: 0.5
+  lambda_counterfactual: 0.3
 
 # CSPQ
 cspq:
   num_layers: 2
-  sparse_patch_mode: "none"  # "none" | "random" | "learned"
   sparse_patch_ratio: 0.1
   num_attr_types: 6
   attr_type_names: ["color", "material", "state", "shape", "action", "other"]
