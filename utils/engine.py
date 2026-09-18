@@ -1,3 +1,4 @@
+import os
 import torch
 import torch.distributed as dist
 import time
@@ -5,6 +6,7 @@ if torch.__version__ >= "2.0.0": from torch.amp import autocast
 else:                            from torch.cuda.amp import autocast
 
 from utils import get_logger
+from utils.vis_sparse import visualize_sparse_patches
 
 logger1 = get_logger(__name__, "./log/engine", "train.log")
 logger2 = get_logger(__name__, "./log/engine", "eval.log")
@@ -113,12 +115,17 @@ def evaluate(
             "o_label": [],
             "c_label": [],
         }
+        last_batch = None
+        last_res = None
 
     logger2.start_timer(rank, "eval time")
     for i, batch in enumerate(data_loader):
         logger2.start_timer(rank, "batch time")
         with torch.no_grad():
             res = model(batch)
+            if rank == 0:
+                last_batch = batch
+                last_res = res
             logits_dict = evaluator.final_logits(res)
             logits = logits_dict["pair"]
             logits_a = logits_dict["attr"]
@@ -244,6 +251,25 @@ def evaluate(
             f"    Attr Head Acc: {stats['a_head_acc']:.4f}\n"
             f"    Obj Head Acc: {stats['o_head_acc']:.4f}"
         )
+
+        # --- SparsePatchSelector 可视化：最后一个样本 ---
+        if last_batch is not None and last_res is not None:
+            patch_masks = last_res.get("patch_masks", None)
+            if patch_masks is not None:
+                # 取最后一个样本
+                image_tensor = last_batch["image"][-1]            # [3, 224, 224]
+                mask = patch_masks[-1].cpu()                      # [rounds, 294]
+                attr_id = last_batch["attr_label"][-1].item()
+                obj_id  = last_batch["obj_label"][-1].item()
+                vocab = evaluator.data.vocab
+                attr_str = vocab["attr"]["id2str"][attr_id]
+                obj_str  = vocab["obj"]["id2str"][obj_id]
+                save_path = os.path.join(
+                    cfg.output_dir, "vis_sparse_patches",
+                    f"last_sample_{attr_str.replace(' ', '_')}_{obj_str.replace(' ', '_')}.png",
+                )
+                visualize_sparse_patches(image_tensor, mask, attr_str, obj_str, save_path)
+                logger2.info(f"Sparse patch visualization saved to {save_path}")
     else:
         stats = None
     return stats

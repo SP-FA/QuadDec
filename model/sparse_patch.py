@@ -15,7 +15,11 @@ class SparsePatchSelector(nn.Module):
         super().__init__()
         if mode not in {"none", "random", "learned"}: raise ValueError(f"Unknown sparse patch mode: {mode}")
         self.ratio, self.mode = ratio, mode
-        self.score = nn.Sequential(nn.Linear(dim * 2, dim // 2), nn.GELU(), nn.Linear(dim // 2, 1))
+        self.score = nn.Sequential(
+            nn.Linear(dim * 2, dim // 2), 
+            nn.GELU(), 
+            nn.Linear(dim // 2, 1)
+        )
 
     def forward(self, patches, state):
         b, n, d = patches.shape
