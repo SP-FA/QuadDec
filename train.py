@@ -198,7 +198,7 @@ def main(rank, world_size, cfg):
     else:
         criterion = SetCriterion(cfg).to(rank)
     criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
-    
+
     optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
 
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
@@ -313,6 +313,12 @@ if __name__ == "__main__":
 
     os.makedirs(cfg.output_dir, exist_ok=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = cfg.gpus
+
+    # Blackwell (RTX 5090) + P2P kernel patch 导致 NCCL broadcast
+    # 在接收方 GPU 上永远无法完成的 bug。禁用 NCCL P2P 强制走 host
+    # memory 中转，避免训练过程中 CUDA sync 死锁。
+    # 参考: https://github.com/aikitoria/open-gpu-kernel-modules
+    os.environ.setdefault("NCCL_P2P_DISABLE", "1")
 
     WORLD_SIZE = torch.cuda.device_count()
     mp.spawn(
