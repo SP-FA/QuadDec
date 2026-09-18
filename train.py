@@ -260,6 +260,7 @@ def main(rank, world_size, cfg):
                 data_loader = eval_dataloader,
                 rank=rank,
                 cfg=cfg,
+                epoch_label=str(E + 1),
             )
 
             # 保存最佳模型

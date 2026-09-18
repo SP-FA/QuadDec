@@ -122,34 +122,33 @@ def visualize_sparse_patches(
     else:
         coverage = 1.0
 
-    # --- 绘图：L 行 × R 列 ---
+    # --- 绘图：R 行（rounds）× L 列（layers） ---
     fig, axes = plt.subplots(
-        num_layers, rounds,
-        figsize=(2.5 * rounds, 2.5 * num_layers),
+        rounds, num_layers,
+        figsize=(2.5 * num_layers, 2.5 * rounds),
         squeeze=False,
     )
 
-    for l in range(num_layers):
-        for r in range(rounds):
-            ax = axes[l, r]
+    for r in range(rounds):
+        for l in range(num_layers):
+            ax = axes[r, l]
             layer_mask = _per_layer_mask(patch_masks[r], l, num_layers)
             _draw_cell(ax, image, layer_mask)
 
-        # 行标签：左侧标注层索引
-        layer_label = f"L{layer_indices[l]}"
-        axes[l, 0].set_ylabel(
-            layer_label, fontsize=10, fontweight="bold",
+        # 行标签：左侧标注 round
+        axes[r, 0].set_ylabel(
+            f"Round {r + 1}", fontsize=10, fontweight="bold",
             rotation=0, labelpad=20, va="center",
         )
 
-    # 列标题
-    for r in range(rounds):
-        axes[0, r].set_title(f"Round {r + 1}", fontsize=11)
+    # 列标题：层索引
+    for l in range(num_layers):
+        axes[0, l].set_title(f"L{layer_indices[l]}", fontsize=11)
 
     # 底部文字：GT + 覆盖率
     gt_text = f"GT: {attr_str} {obj_str}"
     if rounds > 1:
-        cov_text = f"Coverage (|R1∩...∩R{rounds}| / |R1∪...∪R{rounds}|): {coverage:.1%}"
+        cov_text = f"Coverage: {coverage:.1%}"
     else:
         cov_text = f"Coverage: {coverage:.1%}"
     fig.text(0.5, 0.01, f"{gt_text}    |    {cov_text}",

@@ -1,4 +1,6 @@
 import os
+from datetime import date
+
 import torch
 import torch.distributed as dist
 import time
@@ -103,6 +105,7 @@ def evaluate(
     data_loader,
     rank,
     cfg,
+    epoch_label="val",
 ):
     model.eval()
     num_batches = len(data_loader)
@@ -266,7 +269,7 @@ def evaluate(
                 obj_str  = vocab["obj"]["id2str"][obj_id]
                 save_path = os.path.join(
                     cfg.output_dir, "vis_sparse_patches",
-                    f"last_sample_{attr_str.replace(' ', '_')}_{obj_str.replace(' ', '_')}.png",
+                    f"sparse_patches_{date.today().strftime('%Y%m%d')}_{epoch_label}.png",
                 )
                 visualize_sparse_patches(
                     image_tensor, mask, cfg.layer_indices,

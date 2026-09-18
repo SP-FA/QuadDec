@@ -29,7 +29,7 @@ model_name: "core"  # "quaddec" | "artq" | "core" | "cspq" | "cef"
 artq:
   num_layers: 2
   sparse_patch_mode: "learned"  # "none" | "random" | "learned"
-  sparse_patch_ratio: 0.25
+  sparse_patch_ratio: 0.2
   num_attr_types: 6
   attr_type_names: ["color", "material", "state", "shape", "action", "other"]
   attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
