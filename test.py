@@ -81,8 +81,6 @@ def main(rank, world_size, cfg):
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
-    torch.cuda.synchronize(rank)
-
     fsdp_model = FSDP(
         model,
         device_id=rank,

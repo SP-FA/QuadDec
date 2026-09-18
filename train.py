@@ -167,10 +167,6 @@ def main(rank, world_size, cfg):
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
-    # 确保所有 GPU 异步操作完成后再进入 FSDP 包装，
-    # 避免 rank 0（执行了 vocab 编码）和 rank 1 之间的 NCCL broadcast 死锁。
-    torch.cuda.synchronize(rank)
-
     fsdp_model = FSDP(
         model,
         device_id=rank,
@@ -179,7 +175,7 @@ def main(rank, world_size, cfg):
         sync_module_states=True,
         backward_prefetch=BackwardPrefetch.BACKWARD_POST,
         limit_all_gathers=True,
-        cpu_offload=CPUOffload(offload_params=True)
+        cpu_offload=CPUOffload(offload_params=False)
     )
     logger.stop_timer(rank, "load model", "Model architecture initialized")
 
