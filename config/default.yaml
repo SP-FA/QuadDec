@@ -24,11 +24,11 @@ n_heads: 8
 
 # Experiment model.  `quaddec` preserves the original implementation;
 model_name: "core"  # "quaddec" | "artq" | "core" | "cspq" | "cef"
-sparse_patch_mode: "none"  # "none" | "random" | "learned"
 
 # ARTQ
 artq:
   num_layers: 2
+  sparse_patch_mode: "learned"  # "none" | "random" | "learned"
   sparse_patch_ratio: 0.5
   num_attr_types: 6
   attr_type_names: ["color", "material", "state", "shape", "action", "other"]
@@ -39,6 +39,7 @@ artq:
 
 # CORE
 core:
+  sparse_patch_mode: "learned"  # "none" | "random" | "learned"
   sparse_patch_ratio: 0.5
   refinement_steps: 2
   lambda_mask_diversity: 0.05
@@ -50,6 +51,7 @@ core:
 # CSPQ
 cspq:
   num_layers: 2
+  sparse_patch_mode: "learned"  # "none" | "random" | "learned"
   sparse_patch_ratio: 0.1
   num_attr_types: 6
   attr_type_names: ["color", "material", "state", "shape", "action", "other"]
