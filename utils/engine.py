@@ -268,7 +268,10 @@ def evaluate(
                     cfg.output_dir, "vis_sparse_patches",
                     f"last_sample_{attr_str.replace(' ', '_')}_{obj_str.replace(' ', '_')}.png",
                 )
-                visualize_sparse_patches(image_tensor, mask, attr_str, obj_str, save_path)
+                visualize_sparse_patches(
+                    image_tensor, mask, cfg.layer_indices,
+                    attr_str, obj_str, save_path,
+                )
                 logger2.info(f"Sparse patch visualization saved to {save_path}")
     else:
         stats = None
