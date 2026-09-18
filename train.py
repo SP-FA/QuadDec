@@ -167,6 +167,10 @@ def main(rank, world_size, cfg):
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
+    # 确保所有 GPU 异步操作完成后再进入 FSDP 包装，
+    # 避免 rank 0（执行了 vocab 编码）和 rank 1 之间的 NCCL broadcast 死锁。
+    torch.cuda.synchronize(rank)
+
     fsdp_model = FSDP(
         model,
         device_id=rank,
