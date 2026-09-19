@@ -43,7 +43,12 @@ class CORE(nn.Module):
         self.o_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
         self.a_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
 
-        self.selector = SparsePatchSelector(self.dim, cfg.get("sparse_patch_ratio", 1.), cfg.get("sparse_patch_mode", "none"))
+        self.selector = SparsePatchSelector(
+            self.dim,
+            cfg.get("sparse_patch_ratio", 1.),
+            cfg.get("sparse_patch_mode", "none"),
+            cfg.get("sparse_patch_temperature", 1.0),
+        )
         self.state_cell = nn.GRUCell(self.dim * 2, self.dim)
         self.residual_gate = nn.Sequential(
             nn.Linear(self.dim * 2, self.dim), 

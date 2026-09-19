@@ -7,17 +7,20 @@ selection (for attention efficiency) or the mask for auxiliary losses.
 import math
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 
 class SparsePatchSelector(nn.Module):
-    def __init__(self, dim, ratio=1.0, mode="none"):
+    def __init__(self, dim, ratio=1.0, mode="none", tau=1.0):
         super().__init__()
-        if mode not in {"none", "random", "learned"}: raise ValueError(f"Unknown sparse patch mode: {mode}")
+        if mode not in {"none", "random", "learned", "ste", "gumbel"}:
+            raise ValueError(f"Unknown sparse patch mode: {mode}")
         self.ratio, self.mode = ratio, mode
+        self.tau = tau
         self.score = nn.Sequential(
-            nn.Linear(dim * 2, dim // 2), 
-            nn.GELU(), 
+            nn.Linear(dim * 2, dim // 2),
+            nn.GELU(),
             nn.Linear(dim // 2, 1)
         )
 
@@ -34,9 +37,27 @@ class SparsePatchSelector(nn.Module):
                 # while remaining a genuine random-patch control.
                 base = torch.arange(n, device=patches.device, dtype=torch.float32)
                 scores = torch.frac(torch.sin(base * 12.9898) * 43758.5453).expand(b, -1)
-        else:
-            scores = self.score(torch.cat([patches, state.unsqueeze(1).expand(-1, n, -1)], -1)).squeeze(-1)
+            indices = scores.topk(k, -1).indices
+            mask = torch.zeros(b, n, dtype=torch.bool, device=patches.device)
+            mask.scatter_(1, indices, True)
+            return torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d)), mask
+        # --- learned / ste / gumbel ---
+        scores = self.score(torch.cat([patches, state.unsqueeze(1).expand(-1, n, -1)], -1)).squeeze(-1)
         indices = scores.topk(k, -1).indices
         mask = torch.zeros(b, n, dtype=torch.bool, device=patches.device)
         mask.scatter_(1, indices, True)
-        return torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d)), mask
+        hard_selected = torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d))
+        if self.mode == "learned":
+            return hard_selected, mask
+        if self.mode == "ste":
+            soft_weights = F.softmax(scores / self.tau, dim=-1)
+        else:  # gumbel
+            soft_weights = F.gumbel_softmax(scores, tau=self.tau, hard=False, dim=-1)
+        gathered_soft = torch.gather(soft_weights, 1, indices)  # [B, K]
+        # STE: forward == hard selection, backward gradient flows via gathered_soft
+        selected = (
+            hard_selected
+            + gathered_soft.unsqueeze(-1) * hard_selected.detach()
+            - gathered_soft.detach().unsqueeze(-1) * hard_selected.detach()
+        )
+        return selected, mask
