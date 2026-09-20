@@ -98,7 +98,7 @@ class CORE(nn.Module):
             if r_idx == 0:
                 selected, mask, soft_w, scores = self.selector(residual, state, return_scores=True)
             else:
-                selected, mask, soft_w, _ = self.selector(residual, state)
+                selected, mask, soft_w = self.selector(residual, state)
 
             ao_fusion = self.query_fusion_gate(
                 torch.cat([o_feat, state], dim=-1)
