@@ -87,11 +87,12 @@ class CORE(nn.Module):
             state:       [B, C]  final GRU state.
             masks:       list of [B, N]  per-round sparse-patch masks.
             round_feats: list of [B, C]  per-round evidence features.
+            soft_weights: list of [B, N] or None  per-round softmax weights.
         """
         state, residual = img_cls, img_feat
-        masks, round_feats = [], []
+        masks, round_feats, soft_weights_list = [], [], []
         for _ in range(self.rounds):
-            selected, mask = self.selector(residual, state)
+            selected, mask, soft_w = self.selector(residual, state)
 
             ao_fusion = self.query_fusion_gate(
                 torch.cat([o_feat, state], dim=-1)
@@ -111,7 +112,8 @@ class CORE(nn.Module):
             state = self.state_cell(torch.cat([evidence, o_feat], -1), state)
             masks.append(mask)
             round_feats.append(evidence)
-        return state, masks, round_feats
+            soft_weights_list.append(soft_w)
+        return state, masks, round_feats, soft_weights_list
 
     def _build_output(self, round_feats, o_feat, state, img_cls):
         """Build the output_v tensor from evidence features."""
@@ -139,13 +141,14 @@ class CORE(nn.Module):
         o_feat, attn_o = self.o_attn(o_query, img_feat, img_feat)
         o_feat = o_feat.squeeze(1)  # [B, C]
 
-        state, masks, round_feats = self._decode_evidence(
+        state, masks, round_feats, soft_weights_list = self._decode_evidence(
             img_cls, img_feat, o_feat, a_query
         )
 
         result = {
             "output_v": self._build_output(round_feats, o_feat, state, img_cls),
             "patch_masks": torch.stack(masks, 1),
+            "soft_weights": torch.stack(soft_weights_list, 1) if soft_weights_list[0] is not None else None,
         }
 
         # --- 反事实前向（仅训练时 + LRPM 启用） ---
@@ -164,7 +167,7 @@ class CORE(nn.Module):
             o_feat_cf, _ = self.o_attn(p_o_cf, img_feat, img_feat)
             o_feat_cf = o_feat_cf.squeeze(1)
 
-            state_cf, _, round_feats_cf = self._decode_evidence(
+            state_cf, _, round_feats_cf, _ = self._decode_evidence(
                 img_cls, img_feat, o_feat_cf, a_query
             )
 

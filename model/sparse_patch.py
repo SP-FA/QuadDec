@@ -3,6 +3,10 @@
 The selector deliberately has no dependency on QuadDec.  It exposes the
 selected patch sequence as well as its mask so models can use either hard
 selection (for attention efficiency) or the mask for auxiliary losses.
+
+All modes now return a (selected, mask, soft_weights) triple so that
+downstream losses can compute diversity on differentiable soft weights
+instead of the structurally-constant hard binary masks.
 """
 import math
 
@@ -28,7 +32,7 @@ class SparsePatchSelector(nn.Module):
         b, n, d = patches.shape
         k = max(1, min(n, math.ceil(n * self.ratio)))
         if self.mode == "none" or k == n:
-            return patches, torch.ones(b, n, dtype=torch.bool, device=patches.device)
+            return patches, torch.ones(b, n, dtype=torch.bool, device=patches.device), None
         if self.mode == "random":
             if self.training:
                 scores = torch.rand(b, n, device=patches.device)
@@ -40,7 +44,8 @@ class SparsePatchSelector(nn.Module):
             indices = scores.topk(k, -1).indices
             mask = torch.zeros(b, n, dtype=torch.bool, device=patches.device)
             mask.scatter_(1, indices, True)
-            return torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d)), mask
+            soft_weights = F.softmax(scores, dim=-1)
+            return torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d)), mask, soft_weights
         # --- learned / ste / gumbel ---
         scores = self.score(torch.cat([patches, state.unsqueeze(1).expand(-1, n, -1)], -1)).squeeze(-1)
         indices = scores.topk(k, -1).indices
@@ -48,7 +53,8 @@ class SparsePatchSelector(nn.Module):
         mask.scatter_(1, indices, True)
         hard_selected = torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d))
         if self.mode == "learned":
-            return hard_selected, mask
+            soft_weights = F.softmax(scores, dim=-1)
+            return hard_selected, mask, soft_weights
         if self.mode == "ste":
             soft_weights = F.softmax(scores / self.tau, dim=-1)
         else:  # gumbel
@@ -60,4 +66,4 @@ class SparsePatchSelector(nn.Module):
             + gathered_soft.unsqueeze(-1) * hard_selected.detach()
             - gathered_soft.detach().unsqueeze(-1) * hard_selected.detach()
         )
-        return selected, mask
+        return selected, mask, soft_weights
