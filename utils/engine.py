@@ -79,11 +79,23 @@ def train_one_epoch(
                     loss_str += f"{k}: {v:.3f} "
                 loss_str += ")"
 
+                gate_info = ""
+                gs = res.get("gate_stats", None)
+                if gs is not None and len(gs) >= 2:
+                    g0, g1 = gs[0], gs[1]
+                    gate_info = (
+                        f"gate_r0=[μ:{g0['gate_mean']:.3f} σ:{g0['gate_std']:.3f} "
+                        f"z:{g0['gate_zero_frac']:.2f} Δ:{g0['delta_norm']:.3f}] "
+                        f"gate_r1=[μ:{g1['gate_mean']:.3f} σ:{g1['gate_std']:.3f} "
+                        f"z:{g1['gate_zero_frac']:.2f} Δ:{g1['delta_norm']:.3f}]"
+                    )
+
                 logger1.info(
                     f"E: [{E}] [{i}/{num_batches - 1}] "
                     f"{loss_str} "
                     f"batch time: {elapsed:.3f}s "
                     f"lr: {optimizer.param_groups[0]['lr']:.6f} "
+                    f"{gate_info}"
                 )
     elapsed = logger1.stop_timer(rank, "train time")
 
