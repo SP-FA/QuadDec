@@ -19,6 +19,7 @@ class CORE(nn.Module):
         self.dim = cfg.dim
         self.current_epoch = -1
         self.rounds = cfg.get("refinement_steps", 2)
+        self.n_layers = len(cfg.get("layer_indices", [-1]))  # for per-layer score diagnostics
 
         self.backbone = CLIP2(
             cfg.clip_arch, 
@@ -92,8 +93,12 @@ class CORE(nn.Module):
         """
         state, residual = img_cls, img_feat
         masks, round_feats, soft_weights_list, gate_stats_list = [], [], [], []
-        for _ in range(self.rounds):
-            selected, mask, soft_w = self.selector(residual, state)
+        n_patches_per_layer = residual.shape[1] // self.n_layers  # 49 for ViT-B/32
+        for r_idx in range(self.rounds):
+            if r_idx == 0:
+                selected, mask, soft_w, scores = self.selector(residual, state, return_scores=True)
+            else:
+                selected, mask, soft_w, _ = self.selector(residual, state)
 
             ao_fusion = self.query_fusion_gate(
                 torch.cat([o_feat, state], dim=-1)
@@ -114,7 +119,33 @@ class CORE(nn.Module):
             masks.append(mask)
             round_feats.append(evidence)
             soft_weights_list.append(soft_w)
-            gate_stats_list.append(gate)
+
+            # --- gate / residual diagnostics ---
+            _gate_active = (gate * mask.unsqueeze(-1)).detach()
+            _delta = (mask.unsqueeze(-1) * gate * evidence.unsqueeze(1)).detach()
+            gs = dict(
+                gate_mean=round(_gate_active.mean().item(), 4),
+                gate_std=round(_gate_active.std().item(), 4),
+                gate_min=round(_gate_active.min().item(), 4),
+                gate_max=round(_gate_active.max().item(), 4),
+                gate_zero_frac=round((_gate_active < 1e-4).float().mean().item(), 4),
+                delta_norm=round(_delta.norm(dim=-1).mean().item(), 4),
+            )
+
+            # --- per-layer score distribution (2h) ---
+            if scores is not None and self.n_layers > 1:
+                # scores: [B, L*P] → [B, L, P]
+                scores_l = scores.detach().view(-1, self.n_layers, n_patches_per_layer)
+                layer_mean = scores_l.mean(-1)  # [B, L]
+                layer_std = scores_l.std(-1)    # [B, L]
+                layer_k_frac = mask.float().view(-1, self.n_layers, n_patches_per_layer).sum(-1) / mask.float().sum(-1, keepdim=True)
+                for li in range(self.n_layers):
+                    gs[f"L{li}_mean"] = round(layer_mean[:, li].mean().item(), 4)
+                    gs[f"L{li}_std"]  = round(layer_std[:, li].mean().item(), 4)
+                    gs[f"L{li}_k%"]   = round(layer_k_frac[:, li].mean().item(), 3)
+                scores = None  # only compute for round 0
+
+            gate_stats_list.append(gs)
         return state, masks, round_feats, soft_weights_list, gate_stats_list
 
     def _build_output(self, round_feats, o_feat, state, img_cls):

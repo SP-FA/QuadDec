@@ -28,11 +28,12 @@ class SparsePatchSelector(nn.Module):
             nn.Linear(dim // 2, 1)
         )
 
-    def forward(self, patches, state):
+    def forward(self, patches, state, return_scores=False):
         b, n, d = patches.shape
         k = max(1, min(n, math.ceil(n * self.ratio)))
         if self.mode == "none" or k == n:
-            return patches, torch.ones(b, n, dtype=torch.bool, device=patches.device), None
+            out = patches, torch.ones(b, n, dtype=torch.bool, device=patches.device), None
+            return (*out, None) if return_scores else out
         if self.mode == "random":
             if self.training:
                 scores = torch.rand(b, n, device=patches.device)
@@ -45,7 +46,8 @@ class SparsePatchSelector(nn.Module):
             mask = torch.zeros(b, n, dtype=torch.bool, device=patches.device)
             mask.scatter_(1, indices, True)
             soft_weights = F.softmax(scores, dim=-1)
-            return torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d)), mask, soft_weights
+            out = torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d)), mask, soft_weights
+            return (*out, scores) if return_scores else out
         # --- learned / ste / gumbel ---
         scores = self.score(torch.cat([patches, state.unsqueeze(1).expand(-1, n, -1)], -1)).squeeze(-1)
         indices = scores.topk(k, -1).indices
@@ -54,7 +56,8 @@ class SparsePatchSelector(nn.Module):
         hard_selected = torch.gather(patches, 1, indices.unsqueeze(-1).expand(-1, -1, d))
         if self.mode == "learned":
             soft_weights = F.softmax(scores, dim=-1)
-            return hard_selected, mask, soft_weights
+            out = hard_selected, mask, soft_weights
+            return (*out, scores) if return_scores else out
         if self.mode == "ste":
             soft_weights = F.softmax(scores / self.tau, dim=-1)
         else:  # gumbel
@@ -66,4 +69,5 @@ class SparsePatchSelector(nn.Module):
             + gathered_soft.unsqueeze(-1) * hard_selected.detach()
             - gathered_soft.detach().unsqueeze(-1) * hard_selected.detach()
         )
-        return selected, mask, soft_weights
+        out = selected, mask, soft_weights
+        return (*out, scores) if return_scores else out

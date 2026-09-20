@@ -89,6 +89,12 @@ def train_one_epoch(
                         f"gate_r1=[μ:{g1['gate_mean']:.3f} σ:{g1['gate_std']:.3f} "
                         f"z:{g1['gate_zero_frac']:.2f} Δ:{g1['delta_norm']:.3f}]"
                     )
+                    # Per-layer score distribution (round 0 only)
+                    n_layers = sum(1 for k in g0 if k.startswith("L") and k.endswith("_mean"))
+                    if n_layers >= 2:
+                        means = [f"{g0[f'L{li}_mean']:.3f}" for li in range(n_layers)]
+                        kfracs = [f"{g0[f'L{li}_k%']:.2f}" for li in range(n_layers)]
+                        gate_info += f" layer_μ=[{','.join(means)}] layer_k%=[{','.join(kfracs)}]"
 
                 logger1.info(
                     f"E: [{E}] [{i}/{num_batches - 1}] "
