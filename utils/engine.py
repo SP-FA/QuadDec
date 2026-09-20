@@ -1,5 +1,5 @@
 import os
-from datetime import date
+from datetime import datetime
 
 import torch
 import torch.distributed as dist
@@ -287,7 +287,7 @@ def evaluate(
                 obj_str  = vocab["obj"]["id2str"][obj_id]
                 save_path = os.path.join(
                     cfg.output_dir, "vis_sparse_patches",
-                    f"sparse_patches_{date.today().strftime('%Y%m%d')}_{epoch_label}.png",
+                    f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
                 visualize_sparse_patches(
                     image_tensor, mask, cfg.layer_indices,
