@@ -7,7 +7,7 @@ import time
 if torch.__version__ >= "2.0.0": from torch.amp import autocast
 else:                            from torch.cuda.amp import autocast
 
-from utils import get_logger
+from utils import get_logger, get_viz_path
 from utils.vis_sparse import visualize_sparse_patches
 
 logger1 = get_logger(__name__, "./log/engine", "train.log")
@@ -286,7 +286,7 @@ def evaluate(
                 attr_str = vocab["attr"]["id2str"][attr_id]
                 obj_str  = vocab["obj"]["id2str"][obj_id]
                 save_path = os.path.join(
-                    cfg.output_dir, "vis_sparse_patches",
+                    get_viz_path(cfg.output_dir, "vis_sparse_patches"),
                     f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
                 visualize_sparse_patches(

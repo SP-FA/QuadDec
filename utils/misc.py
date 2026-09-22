@@ -1,5 +1,8 @@
+import os
 import yaml
 import copy
+import subprocess
+from functools import lru_cache
 from easydict import EasyDict
 
 import torch
@@ -75,3 +78,25 @@ def vocab_logits(
     """
     z = F.normalize(z.float(), dim=-1, eps=1e-8)
     return (z @ vocab_emb.float().t()) / float(temperature)
+
+
+@lru_cache(maxsize=1)
+def get_git_branch() -> str:
+    """返回当前 git 分支名，若不可用则返回 'unknown'。结果会被缓存。"""
+    try:
+        result = subprocess.run(
+            ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+            capture_output=True, text=True, timeout=5,
+        )
+        if result.returncode == 0:
+            branch = result.stdout.strip()
+            if branch and branch != "HEAD":
+                return branch
+        return "unknown"
+    except (subprocess.TimeoutExpired, FileNotFoundError, OSError):
+        return "unknown"
+
+
+def get_viz_path(output_dir: str, viz_name: str) -> str:
+    """返回可视化保存目录：output_dir / <git_branch> / viz_name"""
+    return os.path.join(output_dir, get_git_branch(), viz_name)
