@@ -105,7 +105,7 @@ class CORE(nn.Module):
             soft_weights: list of [B, N] or None  per-round softmax weights.
             gate_stats:  list of dict  per-round gate statistics (mean/std/min/max/zero_frac/delta_norm).
         """
-        state, residual = img_cls, img_feat
+        state, residual = o_feat, img_feat
         masks, round_feats, soft_weights_list, gate_stats_list = [], [], [], []
         n_patches_per_layer = residual.shape[1] // self.n_layers  # 49 for ViT-B/32
         for r_idx in range(self.rounds):
