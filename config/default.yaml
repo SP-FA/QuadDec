@@ -45,7 +45,7 @@ core:
   lambda_mask_diversity: 0.05
   # Counterfactual loss: swaps object prompts across batch samples.
   # 要求模型在错误 object 条件下无法查询属性 → logits 趋向均匀分布。
-  use_counterfactual_loss: true
+  use_counterfactual_loss: false
   lambda_counterfactual: 0.3
 
 # CSPQ
