@@ -174,19 +174,40 @@ class CORE(nn.Module):
         o_feat, attn_o = self.o_attn(o_query, img_feat, img_feat)
         o_feat = o_feat.squeeze(1)  # [B, C]
 
-        state, masks, round_feats, soft_weights_list, gate_stats_list = self._decode_evidence(
-            img_cls, img_feat, o_feat, a_query
-        )
+        if self.rounds == 1:
+            # === 退化路径：单轮 attribute attention，无 GRU/gate/selector/residual ===
+            ao_fusion = self.query_fusion_gate(
+                torch.cat([o_feat, img_cls], dim=-1)
+            ).unsqueeze(-1)  # [B, 1, 1]
+            queries = (
+                ao_fusion * a_query
+                + (1 - ao_fusion) * o_feat.unsqueeze(1)
+                + img_cls.unsqueeze(1)
+            ) / 2
+            evidence, _ = self.a_attn(queries, img_feat, img_feat)
+            evidence = evidence.squeeze(1)  # [B, C]
 
-        result = {
-            "output_v": self._build_output(round_feats, o_feat, state, img_cls),
-            "patch_masks": torch.stack(masks, 1),
-            "soft_weights": torch.stack(soft_weights_list, 1) if soft_weights_list[0] is not None else None,
-            "gate_stats": gate_stats_list,
-        }
+            # Dummy mask for criterion compatibility (ld=0 when mode=none or shape[1]<2)
+            dummy_mask = torch.ones(B, 1, img_feat.shape[1], dtype=torch.bool, device=img_feat.device)
 
-        # --- 反事实前向（仅训练时 + LRPM 启用） ---
-        if p_o is not None and self.training:
+            result = {
+                "output_v": self._build_output([evidence], o_feat, img_cls, img_cls),
+                "patch_masks": dummy_mask,
+            }
+        else:
+            state, masks, round_feats, soft_weights_list, gate_stats_list = self._decode_evidence(
+                img_cls, img_feat, o_feat, a_query
+            )
+
+            result = {
+                "output_v": self._build_output(round_feats, o_feat, state, img_cls),
+                "patch_masks": torch.stack(masks, 1),
+                "soft_weights": torch.stack(soft_weights_list, 1) if soft_weights_list[0] is not None else None,
+                "gate_stats": gate_stats_list,
+            }
+
+        # --- 反事实前向（仅训练时 + LRPM 启用 + rounds>1） ---
+        if p_o is not None and self.training and self.rounds > 1:
             # 为每个样本随机选一个不同类的 o_query，保证反事实损失稳定
             obj_label = batch["obj_label"].to(p_o.device)
             perm = torch.zeros(B, dtype=torch.long, device=p_o.device)
