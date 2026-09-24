@@ -96,6 +96,11 @@ def train_one_epoch(
                         kfracs = [f"{g0[f'L{li}_k%']:.2f}" for li in range(n_layers)]
                         gate_info += f" layer_μ=[{','.join(means)}] layer_k%=[{','.join(kfracs)}]"
 
+                # Query fusion gate diagnostics (rounds==1 minimal model)
+                af_mean = res.get("ao_fusion_mean", None)
+                if af_mean is not None:
+                    gate_info += f" ao_fusion=[μ:{af_mean:.3f} σ:{res['ao_fusion_std']:.3f}]"
+
                 logger1.info(
                     f"E: [{E}] [{i}/{num_batches - 1}] "
                     f"{loss_str} "

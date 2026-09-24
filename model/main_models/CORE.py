@@ -193,6 +193,8 @@ class CORE(nn.Module):
             result = {
                 "output_v": self._build_output([evidence], o_feat, img_cls, img_cls),
                 "patch_masks": dummy_mask,
+                "ao_fusion_mean": ao_fusion.detach().mean().item(),
+                "ao_fusion_std": ao_fusion.detach().std().item(),
             }
         else:
             state, masks, round_feats, soft_weights_list, gate_stats_list = self._decode_evidence(
