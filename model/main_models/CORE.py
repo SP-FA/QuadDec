@@ -75,6 +75,20 @@ class CORE(nn.Module):
     def set_epoch(self, epoch_id):
         self.current_epoch = epoch_id
 
+    def _perlayer_score_stats(self, scores, mask):
+        """Compute per-layer score statistics for diagnostics."""
+        n_patches_per_layer = mask.shape[1] // self.n_layers  # 49 for ViT-B/32
+        scores_l = scores.detach().view(-1, self.n_layers, n_patches_per_layer)
+        layer_mean = scores_l.mean(-1)  # [B, L]
+        layer_std = scores_l.std(-1)    # [B, L]
+        layer_k_frac = mask.float().view(-1, self.n_layers, n_patches_per_layer).sum(-1) / mask.float().sum(-1, keepdim=True)
+        stats = {}
+        for li in range(self.n_layers):
+            stats[f"L{li}_mean"] = round(layer_mean[:, li].mean().item(), 4)
+            stats[f"L{li}_std"]  = round(layer_std[:, li].mean().item(), 4)
+            stats[f"L{li}_k%"]   = round(layer_k_frac[:, li].mean().item(), 3)
+        return stats
+
     def _decode_evidence(self, img_cls, img_feat, o_feat, a_query):
         """Multi-round evidence retrieval with residual subtraction.
 
@@ -98,6 +112,7 @@ class CORE(nn.Module):
             if r_idx == 0:
                 selected, mask, soft_w, scores = self.selector(residual, state, return_scores=True)
             else:
+                scores = None
                 selected, mask, soft_w = self.selector(residual, state)
 
             ao_fusion = self.query_fusion_gate(
@@ -134,16 +149,7 @@ class CORE(nn.Module):
 
             # --- per-layer score distribution (2h) ---
             if scores is not None and self.n_layers > 1:
-                # scores: [B, L*P] → [B, L, P]
-                scores_l = scores.detach().view(-1, self.n_layers, n_patches_per_layer)
-                layer_mean = scores_l.mean(-1)  # [B, L]
-                layer_std = scores_l.std(-1)    # [B, L]
-                layer_k_frac = mask.float().view(-1, self.n_layers, n_patches_per_layer).sum(-1) / mask.float().sum(-1, keepdim=True)
-                for li in range(self.n_layers):
-                    gs[f"L{li}_mean"] = round(layer_mean[:, li].mean().item(), 4)
-                    gs[f"L{li}_std"]  = round(layer_std[:, li].mean().item(), 4)
-                    gs[f"L{li}_k%"]   = round(layer_k_frac[:, li].mean().item(), 3)
-                scores = None  # only compute for round 0
+                gs.update(self._perlayer_score_stats(scores, mask))
 
             gate_stats_list.append(gs)
         return state, masks, round_feats, soft_weights_list, gate_stats_list
@@ -184,17 +190,23 @@ class CORE(nn.Module):
                 + (1 - ao_fusion) * o_feat.unsqueeze(1)
                 + img_cls.unsqueeze(1)
             ) / 2
-            evidence, _ = self.a_attn(queries, img_feat, img_feat)
+
+            selected, mask, soft_w, scores = self.selector(img_feat, img_cls, return_scores=True)
+            evidence, _ = self.a_attn(queries, selected, selected)
             evidence = evidence.squeeze(1)  # [B, C]
 
-            # Dummy mask for criterion compatibility (ld=0 when mode=none or shape[1]<2)
-            dummy_mask = torch.ones(B, 1, img_feat.shape[1], dtype=torch.bool, device=img_feat.device)
+            if scores is not None and self.n_layers > 1:
+                gs = self._perlayer_score_stats(scores, mask)
+            else:
+                gs = {}
 
             result = {
                 "output_v": self._build_output([evidence], o_feat, img_cls, img_cls),
-                "patch_masks": dummy_mask,
+                "patch_masks": torch.stack([mask], 1),
+                "soft_weights": torch.stack([soft_w], 1) if soft_w is not None else None,
                 "ao_fusion_mean": ao_fusion.detach().mean().item(),
                 "ao_fusion_std": ao_fusion.detach().std().item(),
+                "gate_stats": [gs],
             }
         else:
             state, masks, round_feats, soft_weights_list, gate_stats_list = self._decode_evidence(
