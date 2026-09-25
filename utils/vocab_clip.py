@@ -59,4 +59,8 @@ def build_and_sync_vocab_text_embeddings(
         dist.broadcast(t_a, src=0)
         dist.broadcast(t_o, src=0)
         dist.broadcast(t_c, src=0)
+        # 确保 NCCL broadcast 的异步写入完成，再允许后续代码读取 tensor。
+        # 避免 Blackwell (RTX 5090) + P2P 下，NCCL 的 stream 与默认 CUDA stream
+        # 之间缺少隐式同步导致后续读取死锁。
+        torch.cuda.synchronize(D)
     return t_a, t_o, t_c

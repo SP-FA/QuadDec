@@ -29,13 +29,25 @@ class CORECriterion(SetCriterion):
         )
 
         # --- mask diversity 损失 ---
-        masks = res["patch_masks"].float()
-        if masks.shape[1] < 2 or self.cfg.get("sparse_patch_mode", "none") == "none":
-            ld = torch.zeros((), device=d)
+        # Prefer soft continuous weights (ste / gumbel / learned) so
+        # diversity is a genuinely optimisable signal.  Fall back to
+        # the old hard-mask computation for backward compatibility.
+        soft_weights = res.get("soft_weights", None)
+        if soft_weights is not None and soft_weights.shape[1] >= 2:
+            sw_norm = torch.nn.functional.normalize(soft_weights, dim=-1)
+            sim_matrix = sw_norm @ sw_norm.transpose(1, 2)
+            ld = (
+                sim_matrix.sum((1, 2))
+                - sim_matrix.diagonal(dim1=1, dim2=2).sum(1)
+            ).mean() / (soft_weights.shape[1] * (soft_weights.shape[1] - 1))
         else:
-            normalized = masks / masks.sum(-1, keepdim=True).clamp_min(1.)
-            similarity = normalized @ normalized.transpose(1, 2)
-            ld = (similarity.sum((1, 2)) - similarity.diagonal(dim1=1, dim2=2).sum(1)).mean() / (masks.shape[1] * (masks.shape[1] - 1))
+            masks = res["patch_masks"].float()
+            if masks.shape[1] < 2 or self.cfg.get("sparse_patch_mode", "none") == "none":
+                ld = torch.zeros((), device=d)
+            else:
+                normalized = masks / masks.sum(-1, keepdim=True).clamp_min(1.)
+                similarity = normalized @ normalized.transpose(1, 2)
+                ld = (similarity.sum((1, 2)) - similarity.diagonal(dim1=1, dim2=2).sum(1)).mean() / (masks.shape[1] * (masks.shape[1] - 1))
 
         # --- 反事实损失 ---
         # perm 已保证每个样本拿到不同类的 o_query（见 CORE.forward），

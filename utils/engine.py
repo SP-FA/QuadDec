@@ -1,10 +1,14 @@
+import os
+from datetime import datetime
+
 import torch
 import torch.distributed as dist
 import time
 if torch.__version__ >= "2.0.0": from torch.amp import autocast
 else:                            from torch.cuda.amp import autocast
 
-from utils import get_logger
+from utils import get_logger, get_viz_path
+from utils.vis_sparse import visualize_sparse_patches
 
 logger1 = get_logger(__name__, "./log/engine", "train.log")
 logger2 = get_logger(__name__, "./log/engine", "eval.log")
@@ -75,11 +79,34 @@ def train_one_epoch(
                     loss_str += f"{k}: {v:.3f} "
                 loss_str += ")"
 
+                gate_info = ""
+                gs = res.get("gate_stats", None)
+                if gs is not None and len(gs) >= 2:
+                    g0, g1 = gs[0], gs[1]
+                    gate_info = (
+                        f"gate_r0=[μ:{g0['gate_mean']:.3f} σ:{g0['gate_std']:.3f} "
+                        f"z:{g0['gate_zero_frac']:.2f} Δ:{g0['delta_norm']:.3f}] "
+                        f"gate_r1=[μ:{g1['gate_mean']:.3f} σ:{g1['gate_std']:.3f} "
+                        f"z:{g1['gate_zero_frac']:.2f} Δ:{g1['delta_norm']:.3f}]"
+                    )
+                    # Per-layer score distribution (round 0 only)
+                    n_layers = sum(1 for k in g0 if k.startswith("L") and k.endswith("_mean"))
+                    if n_layers >= 2:
+                        means = [f"{g0[f'L{li}_mean']:.3f}" for li in range(n_layers)]
+                        kfracs = [f"{g0[f'L{li}_k%']:.2f}" for li in range(n_layers)]
+                        gate_info += f" layer_μ=[{','.join(means)}] layer_k%=[{','.join(kfracs)}]"
+
+                # Query fusion gate diagnostics (rounds==1 minimal model)
+                af_mean = res.get("ao_fusion_mean", None)
+                if af_mean is not None:
+                    gate_info += f" ao_fusion=[μ:{af_mean:.3f} σ:{res['ao_fusion_std']:.3f}]"
+
                 logger1.info(
                     f"E: [{E}] [{i}/{num_batches - 1}] "
                     f"{loss_str} "
                     f"batch time: {elapsed:.3f}s "
                     f"lr: {optimizer.param_groups[0]['lr']:.6f} "
+                    f"{gate_info}"
                 )
     elapsed = logger1.stop_timer(rank, "train time")
 
@@ -101,6 +128,7 @@ def evaluate(
     data_loader,
     rank,
     cfg,
+    epoch_label="val",
 ):
     model.eval()
     num_batches = len(data_loader)
@@ -113,12 +141,17 @@ def evaluate(
             "o_label": [],
             "c_label": [],
         }
+        last_batch = None
+        last_res = None
 
     logger2.start_timer(rank, "eval time")
     for i, batch in enumerate(data_loader):
         logger2.start_timer(rank, "batch time")
         with torch.no_grad():
             res = model(batch)
+            if rank == 0:
+                last_batch = batch
+                last_res = res
             logits_dict = evaluator.final_logits(res)
             logits = logits_dict["pair"]
             logits_a = logits_dict["attr"]
@@ -244,6 +277,28 @@ def evaluate(
             f"    Attr Head Acc: {stats['a_head_acc']:.4f}\n"
             f"    Obj Head Acc: {stats['o_head_acc']:.4f}"
         )
+
+        # --- SparsePatchSelector 可视化：最后一个样本 ---
+        if last_batch is not None and last_res is not None:
+            patch_masks = last_res.get("patch_masks", None)
+            if patch_masks is not None:
+                # 取最后一个样本
+                image_tensor = last_batch["image"][-1]            # [3, 224, 224]
+                mask = patch_masks[-1].cpu()                      # [rounds, 294]
+                attr_id = last_batch["attr_label"][-1].item()
+                obj_id  = last_batch["obj_label"][-1].item()
+                vocab = evaluator.data.vocab
+                attr_str = vocab["attr"]["id2str"][attr_id]
+                obj_str  = vocab["obj"]["id2str"][obj_id]
+                save_path = os.path.join(
+                    get_viz_path(cfg.output_dir, "vis_sparse_patches"),
+                    f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
+                )
+                visualize_sparse_patches(
+                    image_tensor, mask, cfg.layer_indices,
+                    attr_str, obj_str, save_path,
+                )
+                logger2.info(f"Sparse patch visualization saved to {save_path}")
     else:
         stats = None
     return stats

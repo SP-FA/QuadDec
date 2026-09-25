@@ -19,6 +19,7 @@ class CORE(nn.Module):
         self.dim = cfg.dim
         self.current_epoch = -1
         self.rounds = cfg.get("refinement_steps", 2)
+        self.n_layers = len(cfg.get("layer_indices", [-1]))  # for per-layer score diagnostics
 
         self.backbone = CLIP2(
             cfg.clip_arch, 
@@ -43,7 +44,12 @@ class CORE(nn.Module):
         self.o_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
         self.a_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
 
-        self.selector = SparsePatchSelector(self.dim, cfg.get("sparse_patch_ratio", 1.), cfg.get("sparse_patch_mode", "none"))
+        self.selector = SparsePatchSelector(
+            self.dim,
+            cfg.get("sparse_patch_ratio", 1.),
+            cfg.get("sparse_patch_mode", "none"),
+            cfg.get("sparse_patch_temperature", 1.0),
+        )
         self.state_cell = nn.GRUCell(self.dim * 2, self.dim)
         self.residual_gate = nn.Sequential(
             nn.Linear(self.dim * 2, self.dim), 
@@ -82,11 +88,17 @@ class CORE(nn.Module):
             state:       [B, C]  final GRU state.
             masks:       list of [B, N]  per-round sparse-patch masks.
             round_feats: list of [B, C]  per-round evidence features.
+            soft_weights: list of [B, N] or None  per-round softmax weights.
+            gate_stats:  list of dict  per-round gate statistics (mean/std/min/max/zero_frac/delta_norm).
         """
         state, residual = img_cls, img_feat
-        masks, round_feats = [], []
-        for _ in range(self.rounds):
-            selected, mask = self.selector(residual, state)
+        masks, round_feats, soft_weights_list, gate_stats_list = [], [], [], []
+        n_patches_per_layer = residual.shape[1] // self.n_layers  # 49 for ViT-B/32
+        for r_idx in range(self.rounds):
+            if r_idx == 0:
+                selected, mask, soft_w, scores = self.selector(residual, state, return_scores=True)
+            else:
+                selected, mask, soft_w = self.selector(residual, state)
 
             ao_fusion = self.query_fusion_gate(
                 torch.cat([o_feat, state], dim=-1)
@@ -106,7 +118,35 @@ class CORE(nn.Module):
             state = self.state_cell(torch.cat([evidence, o_feat], -1), state)
             masks.append(mask)
             round_feats.append(evidence)
-        return state, masks, round_feats
+            soft_weights_list.append(soft_w)
+
+            # --- gate / residual diagnostics ---
+            _gate_active = (gate * mask.unsqueeze(-1)).detach()
+            _delta = (mask.unsqueeze(-1) * gate * evidence.unsqueeze(1)).detach()
+            gs = dict(
+                gate_mean=round(_gate_active.mean().item(), 4),
+                gate_std=round(_gate_active.std().item(), 4),
+                gate_min=round(_gate_active.min().item(), 4),
+                gate_max=round(_gate_active.max().item(), 4),
+                gate_zero_frac=round((_gate_active < 1e-4).float().mean().item(), 4),
+                delta_norm=round(_delta.norm(dim=-1).mean().item(), 4),
+            )
+
+            # --- per-layer score distribution (2h) ---
+            if scores is not None and self.n_layers > 1:
+                # scores: [B, L*P] → [B, L, P]
+                scores_l = scores.detach().view(-1, self.n_layers, n_patches_per_layer)
+                layer_mean = scores_l.mean(-1)  # [B, L]
+                layer_std = scores_l.std(-1)    # [B, L]
+                layer_k_frac = mask.float().view(-1, self.n_layers, n_patches_per_layer).sum(-1) / mask.float().sum(-1, keepdim=True)
+                for li in range(self.n_layers):
+                    gs[f"L{li}_mean"] = round(layer_mean[:, li].mean().item(), 4)
+                    gs[f"L{li}_std"]  = round(layer_std[:, li].mean().item(), 4)
+                    gs[f"L{li}_k%"]   = round(layer_k_frac[:, li].mean().item(), 3)
+                scores = None  # only compute for round 0
+
+            gate_stats_list.append(gs)
+        return state, masks, round_feats, soft_weights_list, gate_stats_list
 
     def _build_output(self, round_feats, o_feat, state, img_cls):
         """Build the output_v tensor from evidence features."""
@@ -134,17 +174,42 @@ class CORE(nn.Module):
         o_feat, attn_o = self.o_attn(o_query, img_feat, img_feat)
         o_feat = o_feat.squeeze(1)  # [B, C]
 
-        state, masks, round_feats = self._decode_evidence(
-            img_cls, img_feat, o_feat, a_query
-        )
+        if self.rounds == 1:
+            # === 退化路径：单轮 attribute attention，无 GRU/gate/selector/residual ===
+            ao_fusion = self.query_fusion_gate(
+                torch.cat([o_feat, img_cls], dim=-1)
+            ).unsqueeze(-1)  # [B, 1, 1]
+            queries = (
+                ao_fusion * a_query
+                + (1 - ao_fusion) * o_feat.unsqueeze(1)
+                + img_cls.unsqueeze(1)
+            ) / 2
+            evidence, _ = self.a_attn(queries, img_feat, img_feat)
+            evidence = evidence.squeeze(1)  # [B, C]
 
-        result = {
-            "output_v": self._build_output(round_feats, o_feat, state, img_cls),
-            "patch_masks": torch.stack(masks, 1),
-        }
+            # Dummy mask for criterion compatibility (ld=0 when mode=none or shape[1]<2)
+            dummy_mask = torch.ones(B, 1, img_feat.shape[1], dtype=torch.bool, device=img_feat.device)
 
-        # --- 反事实前向（仅训练时 + LRPM 启用） ---
-        if p_o is not None and self.training:
+            result = {
+                "output_v": self._build_output([evidence], o_feat, img_cls, img_cls),
+                "patch_masks": dummy_mask,
+                "ao_fusion_mean": ao_fusion.detach().mean().item(),
+                "ao_fusion_std": ao_fusion.detach().std().item(),
+            }
+        else:
+            state, masks, round_feats, soft_weights_list, gate_stats_list = self._decode_evidence(
+                img_cls, img_feat, o_feat, a_query
+            )
+
+            result = {
+                "output_v": self._build_output(round_feats, o_feat, state, img_cls),
+                "patch_masks": torch.stack(masks, 1),
+                "soft_weights": torch.stack(soft_weights_list, 1) if soft_weights_list[0] is not None else None,
+                "gate_stats": gate_stats_list,
+            }
+
+        # --- 反事实前向（仅训练时 + LRPM 启用 + rounds>1） ---
+        if p_o is not None and self.training and self.rounds > 1:
             # 为每个样本随机选一个不同类的 o_query，保证反事实损失稳定
             obj_label = batch["obj_label"].to(p_o.device)
             perm = torch.zeros(B, dtype=torch.long, device=p_o.device)
@@ -159,7 +224,7 @@ class CORE(nn.Module):
             o_feat_cf, _ = self.o_attn(p_o_cf, img_feat, img_feat)
             o_feat_cf = o_feat_cf.squeeze(1)
 
-            state_cf, _, round_feats_cf = self._decode_evidence(
+            state_cf, _, round_feats_cf, _, _ = self._decode_evidence(
                 img_cls, img_feat, o_feat_cf, a_query
             )
 
