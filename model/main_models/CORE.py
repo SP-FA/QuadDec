@@ -191,7 +191,7 @@ class CORE(nn.Module):
                 + img_cls.unsqueeze(1)
             ) / 2
 
-            selected, mask, soft_w, scores = self.selector(img_feat, img_cls, return_scores=True)
+            selected, mask, soft_w, scores = self.selector(img_feat, o_query, return_scores=True)
             evidence, _ = self.a_attn(queries, selected, selected)
             evidence = evidence.squeeze(1)  # [B, C]
 
