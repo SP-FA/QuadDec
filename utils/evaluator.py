@@ -50,6 +50,10 @@ class SetEvaluator(nn.Module):
         logits_o = vocab_logits(z_o, t_o, self.temperature)  # [B, K_o]
         logits_c = vocab_logits(z_c, t_c, self.temperature)  # [B, K_c]
 
+        # epsilon head output alone (without a+o), for Comp Head Acc diagnostic
+        z_eps = output_v[:, 2, :]
+        logits_c_head = vocab_logits(z_eps, t_c, self.temperature)  # [B, K_c]
+
         pred_a = F.softmax(logits_a, dim=-1)
         pred_o = F.softmax(logits_o, dim=-1)
 
@@ -68,6 +72,7 @@ class SetEvaluator(nn.Module):
             "pair": logits_c,
             "attr": logits_a,
             "obj": logits_o,
+            "comp_head": logits_c_head,
         }
     
     def generate_predictions(self, logits, bias=0.0, topk=1):
@@ -242,7 +247,7 @@ class SetEvaluator(nn.Module):
             "AUC": area,
         }
 
-    def forward(self, logits, all_gt, logits_a=None, logits_o=None):
+    def forward(self, logits, all_gt, logits_a=None, logits_o=None, logits_c=None):
         """
         Args:
             logits: [B, N], B 是测试样本数量，N 是当前任务的所有测试组合，闭世界任务中 N 为测试集，开世界任务中 N 为属性和对象的笛卡尔积
@@ -253,6 +258,7 @@ class SetEvaluator(nn.Module):
             }
             logits_a: [B, K_a]，可选，属性头的原始 logits，用于计算属性头自身的 top-1 准确率
             logits_o: [B, K_o]，可选，对象头的原始 logits，用于计算对象头自身的 top-1 准确率
+            logits_c: [B, K_c]，可选，组合头 (epsilon) 的原始 logits，用于计算组合头自身的 top-1 准确率
         """
         pred_res = self.score_model(logits, bias=1e3, topk=1)
         a_acc = float(torch.mean(
@@ -271,5 +277,9 @@ class SetEvaluator(nn.Module):
         if logits_o is not None:
             res["o_head_acc"] = float(torch.mean(
                 (logits_o.argmax(dim=-1) == all_gt["o_label"]).float()
+            ))
+        if logits_c is not None:
+            res["c_head_acc"] = float(torch.mean(
+                (logits_c.argmax(dim=-1) == all_gt["c_label"]).float()
             ))
         return res
