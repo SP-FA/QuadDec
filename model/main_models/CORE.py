@@ -185,11 +185,7 @@ class CORE(nn.Module):
             ao_fusion = self.query_fusion_gate(
                 torch.cat([o_feat, img_cls], dim=-1)
             ).unsqueeze(-1)  # [B, 1, 1]
-            queries = (
-                ao_fusion * a_query
-                + (1 - ao_fusion) * o_feat.unsqueeze(1)
-                + img_cls.unsqueeze(1)
-            ) / 2
+            queries = a_query
 
             selected, mask, soft_w, scores = self.selector(img_feat, o_query.squeeze(1), return_scores=True)
             evidence, _ = self.a_attn(queries, selected, selected)
