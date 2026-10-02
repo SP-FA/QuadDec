@@ -35,11 +35,12 @@ class SetEvaluator(nn.Module):
 
         a = output_v[:, 0, :]
         o = output_v[:, 1, :]
-        interaction = output_v[:, 2, :]
+        c = output_v[:, 2, :]
 
         z_a = a
         z_o = o
-        z_c = res.get("composition_feature", a + o + interaction)
+        # z_c = res.get("composition_feature", a + o + interaction)
+        z_c = c
 
         # prompt 开启时优先使用模型 forward 里按最新 prompt 重算的词表特征
         t_a = res.get("vocab_t_a", self.vocab_t_a)
@@ -49,10 +50,11 @@ class SetEvaluator(nn.Module):
         logits_a = vocab_logits(z_a, t_a, self.temperature)  # [B, K_a]
         logits_o = vocab_logits(z_o, t_o, self.temperature)  # [B, K_o]
         logits_c = vocab_logits(z_c, t_c, self.temperature)  # [B, K_c]
+        logits_c_head = logits_c.clone()  # 仅用于 Comp Head Acc 诊断
 
         # epsilon head output alone (without a+o), for Comp Head Acc diagnostic
-        z_eps = output_v[:, 2, :]
-        logits_c_head = vocab_logits(z_eps, t_c, self.temperature)  # [B, K_c]
+        # z_eps = output_v[:, 2, :]
+        # logits_c_head = vocab_logits(z_eps, t_c, self.temperature)  # [B, K_c]
 
         pred_a = F.softmax(logits_a, dim=-1)
         pred_o = F.softmax(logits_o, dim=-1)

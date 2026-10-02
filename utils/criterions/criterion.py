@@ -42,7 +42,8 @@ def classification_loss(
     o = out[:, 1, :]
     z_a = a
     z_o = o
-    z_c = out[:, 2, :] if out.shape[1] == 3 else a + o + out[:, 2, :]
+    # z_c = out[:, 2, :] if out.shape[1] == 3 else a + o + out[:, 2, :]
+    z_c = out[:, 2, :]
 
     ce = CrossEntropyLoss()
     l_a = ce(vocab_logits(z_a, t_a, temperature), attr_label)

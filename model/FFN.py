@@ -44,13 +44,14 @@ class PredictHead(nn.Module):
         self.linear1 = nn.Linear(dim, dim)
         self.linear2 = nn.Linear(dim, dim)
         self.relu = nn.ReLU()
-        self.norm = nn.LayerNorm(dim)
+        self.norm = nn.BatchNorm1d(dim)
+        # self.norm = nn.LayerNorm(dim)
 
-        self.pool = nn.Sequential(
-            nn.Linear(dim, dim),
-            nn.Tanh(),
-            nn.Linear(dim, 1)
-        )
+        # self.pool = nn.Sequential(
+        #     nn.Linear(dim, dim),
+        #     nn.Tanh(),
+        #     nn.Linear(dim, 1)
+        # )
     
     def forward(self, x):
         """
@@ -58,19 +59,18 @@ class PredictHead(nn.Module):
             x (torch.tensor): [B, N, C] 或 [B, C]
 
         Returns:
-            torch.tensor: [B, 1, C]
+            torch.tensor: [B, C]
         """
-        if x.dim() == 2: x = x.unsqueeze(1)
-        N = x.shape[1]
+        # if x.dim() == 2: x = x.unsqueeze(1)
 
-        x = self.relu(self.linear1(x))
-        x = self.norm(x)
+        x = self.linear1(x)
+        x = self.relu(self.norm(x))
         x = self.linear2(x)
 
-        if N != 1:
-            scores = self.pool(x)
-            w = F.softmax(scores, dim=1)
-            x = torch.sum(w * x, dim=1, keepdim=True)
+        # if N != 1:
+        #     scores = self.pool(x)
+        #     w = F.softmax(scores, dim=1)
+        #     x = torch.sum(w * x, dim=1, keepdim=True)
         return x
 
 
