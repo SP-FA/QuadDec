@@ -58,11 +58,18 @@ class CORE(nn.Module):
 
         self.a_head = PredictHead(self.dim)
         self.o_head = PredictHead(self.dim)
+        # self.c_head = nn.Sequential(
+        #     nn.Linear(self.dim * 6, self.dim),
+        #     nn.LayerNorm(self.dim),
+        #     nn.GELU(),
+        #     nn.Linear(self.dim, self.dim)
+        # )
         self.c_head = nn.Sequential(
-            nn.Linear(self.dim * 6, self.dim),
-            nn.LayerNorm(self.dim),
-            nn.GELU(),
-            nn.Linear(self.dim, self.dim)
+            nn.Linear(self.dim * 2, self.dim * 4),
+            nn.BatchNorm1d(self.dim * 4),
+            nn.ReLU(0.1),
+            nn.Dropout(p=0.2),
+            nn.Linear(self.dim * 4, self.dim),
         )
 
         self.query_fusion_gate = nn.Sequential(
@@ -155,13 +162,27 @@ class CORE(nn.Module):
         return state, masks, round_feats, soft_weights_list, gate_stats_list
 
     def _build_output(self, round_feats, o_feat, state, img_cls):
-        """Build the output_v tensor from evidence features."""
-        a_feat = torch.stack(round_feats, 1).mean(1)
-        a = self.a_head(a_feat).squeeze(1)
-        o = self.o_head(o_feat).squeeze(1)
-        epsilon = self.c_head(
-            torch.cat([a, o, a_feat, o_feat, state, img_cls], -1)
-        )
+        """Build the output_v tensor from evidence features.
+        
+        Args:
+            round_feats: list of [B, C]  per-round evidence features.
+            o_feat:      [B, C]  object query features.
+            state:       [B, C]  final GRU state.
+            img_cls:     [B, C]  CLS token.
+        """
+        a_feat = torch.stack(round_feats, 1).mean(1)  # [B, C]
+        # a_feat = a_feat / a_feat.norm(dim=-1, keepdim=True)
+        # o_feat = o_feat / o_feat.norm(dim=-1, keepdim=True)
+
+        a = self.a_head(a_feat)
+        o = self.o_head(o_feat)  # [B, C]
+
+        c_feat = torch.cat([a, o], dim=-1)
+        c_feat = c_feat / c_feat.norm(dim=-1, keepdim=True)
+        # epsilon = self.c_head(
+        #     torch.cat([a, o, a_feat, o_feat, state, img_cls], -1)
+        # )
+        epsilon = self.c_head(c_feat)
         return torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1)
 
     def forward(self, batch, return_attention=False):
