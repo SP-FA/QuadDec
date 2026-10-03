@@ -201,6 +201,7 @@ class CORE(nn.Module):
         # --- 正常前向 ---
         o_feat, attn_o = self.o_attn(o_query, img_feat, img_feat)
         o_feat = o_feat.squeeze(1)  # [B, C]
+        
 
         if self.rounds == 1:
             # === 退化路径：单轮 attribute attention，无 GRU/gate/selector/residual ===
@@ -209,7 +210,7 @@ class CORE(nn.Module):
             ).unsqueeze(-1)  # [B, 1, 1]
             queries = ao_fusion * a_query + (1 - ao_fusion) * o_feat.unsqueeze(1)
 
-            selected, mask, soft_w, scores = self.selector(img_feat, o_feat.squeeze(1), return_scores=True)
+            selected, mask, soft_w, scores = self.selector(img_feat, o_feat, return_scores=True)
             evidence, _ = self.a_attn(queries, selected, selected)
             evidence = evidence.squeeze(1)  # [B, C]
 
