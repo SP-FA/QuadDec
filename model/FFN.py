@@ -45,6 +45,7 @@ class PredictHead(nn.Module):
         self.linear2 = nn.Linear(dim, dim)
         self.relu = nn.ReLU()
         self.norm = nn.BatchNorm1d(dim)
+        self.drop = nn.Dropout(p=0.2)
         # self.norm = nn.LayerNorm(dim)
 
         # self.pool = nn.Sequential(
@@ -65,6 +66,7 @@ class PredictHead(nn.Module):
 
         x = self.linear1(x)
         x = self.relu(self.norm(x))
+        x = self.drop(x)
         x = self.linear2(x)
 
         # if N != 1:
