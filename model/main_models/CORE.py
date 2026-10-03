@@ -64,14 +64,13 @@ class CORE(nn.Module):
         #     nn.GELU(),
         #     nn.Linear(self.dim, self.dim)
         # )
-        # self.c_head = nn.Sequential(
-        #     nn.Linear(self.dim * 2, self.dim * 4),
-        #     nn.BatchNorm1d(self.dim * 4),
-        #     nn.ReLU(0.1),
-        #     nn.Dropout(p=0.2),
-        #     nn.Linear(self.dim * 4, self.dim),
-        # )
-        self.c_head = PredictHead(self.dim)
+        self.c_head = nn.Sequential(
+            nn.Linear(self.dim * 2, self.dim * 4),
+            nn.BatchNorm1d(self.dim * 4),
+            nn.ReLU(0.1),
+            nn.Dropout(p=0.2),
+            nn.Linear(self.dim * 4, self.dim),
+        )
 
         self.query_fusion_gate = nn.Sequential(
             nn.Linear(self.dim * 2, self.dim),

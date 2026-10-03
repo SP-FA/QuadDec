@@ -41,10 +41,10 @@ class FeedForwardNetwork(nn.Module):
 class PredictHead(nn.Module):
     def __init__(self, dim):
         super().__init__()
-        self.linear1 = nn.Linear(dim, dim)
-        self.linear2 = nn.Linear(dim, dim)
+        self.linear1 = nn.Linear(dim, dim * 2)
+        self.linear2 = nn.Linear(dim * 2, dim)
         self.relu = nn.ReLU()
-        self.norm = nn.BatchNorm1d(dim)
+        self.norm = nn.BatchNorm1d(dim * 2)
         self.drop = nn.Dropout(p=0.2)
         # self.norm = nn.LayerNorm(dim)
 
