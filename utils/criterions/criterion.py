@@ -111,6 +111,31 @@ def counterfactual_loss(z: torch.Tensor, temperature: float = 0.07) -> torch.Ten
     return math.log(K) - entropy
 
 
+def distribution_focal_loss(pred, target, gamma=2.0, reduction='mean'):
+    """Distribution Focal Loss for soft-label regression.
+
+    DFL(p, y) = −|y − p|^γ * (y·log(p) + (1−y)·log(1−p))
+
+    Heavily penalises predictions far from the target while being tolerant
+    of small errors.  Suitable for bbox overlap soft labels where the goal
+    is to rank patches correctly rather than hit exact overlap values.
+
+    Args:
+        pred:  [*]  predicted probabilities in (0,1), typically sigmoid(logits).
+        target: [*]  soft labels in [0,1].
+        gamma: focusing parameter (default 2.0).
+        reduction: 'mean' | 'none'.
+
+    Returns:
+        scalar loss (reduction='mean') or element-wise loss tensor.
+    """
+    pred = pred.clamp(1e-7, 1.0 - 1e-7)
+    weight = (target - pred).abs().pow(gamma)
+    bce = F.binary_cross_entropy(pred, target, reduction='none')
+    loss = weight * bce
+    return loss.mean() if reduction == 'mean' else loss
+
+
 class SetCriterion(nn.Module):
     def __init__(self, cfg):
         super().__init__()

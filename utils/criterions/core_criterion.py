@@ -1,8 +1,10 @@
 import torch
+import torch.nn.functional as F
 from utils.criterions.criterion import (
     SetCriterion,
     classification_loss,
     counterfactual_loss,
+    distribution_focal_loss,
 )
 
 
@@ -12,6 +14,10 @@ class CORECriterion(SetCriterion):
         self.lambda_diversity = cfg.get("lambda_mask_diversity", .05)
         self.use_counterfactual = cfg.get("use_counterfactual_loss", False)
         self.lambda_counterfactual = cfg.get("lambda_counterfactual", 0.1)
+        # --- Scheme 3: two-stage GQA bbox training ---
+        self.two_stage_mode = cfg.get("two_stage_mode", "none")  # "none" | "stage1" | "stage2"
+        self.lambda_bbox = cfg.get("lambda_bbox", 1.0)
+        self.bbox_loss_gamma = cfg.get("bbox_loss_gamma", 2.0)
 
     def forward(self, res, batch, model):
         d = res["output_v"].device
@@ -29,9 +35,6 @@ class CORECriterion(SetCriterion):
         )
 
         # --- mask diversity 损失 ---
-        # Prefer soft continuous weights (ste / gumbel / learned) so
-        # diversity is a genuinely optimisable signal.  Fall back to
-        # the old hard-mask computation for backward compatibility.
         soft_weights = res.get("soft_weights", None)
         if soft_weights is not None and soft_weights.shape[1] >= 2:
             sw_norm = torch.nn.functional.normalize(soft_weights, dim=-1)
@@ -50,16 +53,35 @@ class CORECriterion(SetCriterion):
                 ld = (similarity.sum((1, 2)) - similarity.diagonal(dim1=1, dim2=2).sum(1)).mean() / (masks.shape[1] * (masks.shape[1] - 1))
 
         # --- 反事实损失 ---
-        # perm 已保证每个样本拿到不同类的 o_query（见 CORE.forward），
-        # 因此所有样本都应趋于均匀分布 → KL(Uniform)
         l_cf = torch.zeros((), device=d)
         if self.use_counterfactual and "output_v_cf" in res:
             cf = res["output_v_cf"]
             l_cf = counterfactual_loss(cf[:, 0, :], self.cfg.temperature)
 
-        total = la + lo + lc + self.lambda_diversity * ld
-        if self.use_counterfactual:
-            total = total + self.lambda_counterfactual * l_cf
+        # --- Stage 1: bbox Distribution Focal Loss ---
+        l_bbox = torch.zeros((), device=d)
+        if self.two_stage_mode == "stage1":
+            has_bbox = batch.get("has_bbox", None)
+            scores = res.get("selector_scores")
+            bbox_overlap = batch.get("bbox_overlap")
+
+            if has_bbox is not None and scores is not None and bbox_overlap is not None:
+                has_mask = has_bbox.to(d).bool()  # [B]
+                if has_mask.any():
+                    pred = torch.sigmoid(scores[has_mask])       # [M, N]
+                    target = bbox_overlap[has_mask].to(d)        # [M, N]
+                    l_bbox = distribution_focal_loss(
+                        pred, target, gamma=self.bbox_loss_gamma,
+                    )
+
+        if self.two_stage_mode == "stage1":
+            # Stage 1: only object classification + bbox localization
+            total = lo + self.lambda_bbox * l_bbox
+        else:
+            # Stage 2 / normal: full CZSL loss
+            total = la + lo + lc + self.lambda_diversity * ld
+            if self.use_counterfactual:
+                total = total + self.lambda_counterfactual * l_cf
 
         return {
             "loss_attr": la,
@@ -67,5 +89,6 @@ class CORECriterion(SetCriterion):
             "loss_comp": lc,
             "loss_diversity": ld,
             "loss_counterfactual": l_cf,
+            "loss_bbox": l_bbox,
             "total_loss": total,
         }

@@ -31,17 +31,20 @@ class SparsePatchSelector(nn.Module):
     def forward(self, patches, state, return_scores=False):
         b, n, d = patches.shape
         k = max(1, min(n, math.ceil(n * self.ratio)))
-        if self.mode == "none" or k == n:
+        if self.mode == "none":
             out = patches, torch.ones(b, n, dtype=torch.bool, device=patches.device), None
             return (*out, None) if return_scores else out
         if self.mode == "random":
             if self.training:
                 scores = torch.rand(b, n, device=patches.device)
             else:
-                # Deterministic pseudo-random ordering keeps evaluation repeatable
-                # while remaining a genuine random-patch control.
                 base = torch.arange(n, device=patches.device, dtype=torch.float32)
                 scores = torch.frac(torch.sin(base * 12.9898) * 43758.5453).expand(b, -1)
+            if k == n:
+                mask = torch.ones(b, n, dtype=torch.bool, device=patches.device)
+                soft_w = F.softmax(scores, dim=-1)
+                out = patches, mask, soft_w
+                return (*out, scores) if return_scores else out
             indices = scores.topk(k, -1).indices
             mask = torch.zeros(b, n, dtype=torch.bool, device=patches.device)
             mask.scatter_(1, indices, True)
@@ -50,6 +53,17 @@ class SparsePatchSelector(nn.Module):
             return (*out, scores) if return_scores else out
         # --- learned / ste / gumbel ---
         scores = self.score(torch.cat([patches, state.unsqueeze(1).expand(-1, n, -1)], -1)).squeeze(-1)
+        # k == n: return all patches, still compute scores for auxiliary losses (e.g. DFL bbox)
+        if k == n:
+            mask = torch.ones(b, n, dtype=torch.bool, device=patches.device)
+            if self.mode == "ste":
+                soft_w = F.softmax(scores / self.tau, dim=-1)
+            elif self.mode == "gumbel":
+                soft_w = F.gumbel_softmax(scores, tau=self.tau, hard=False, dim=-1)
+            else:
+                soft_w = F.softmax(scores, dim=-1)
+            out = patches, mask, soft_w
+            return (*out, scores) if return_scores else out
         indices = scores.topk(k, -1).indices
         mask = torch.zeros(b, n, dtype=torch.bool, device=patches.device)
         mask.scatter_(1, indices, True)

@@ -48,6 +48,14 @@ core:
   # 要求模型在错误 object 条件下无法查询属性 → logits 趋向均匀分布。
   use_counterfactual_loss: false
   lambda_counterfactual: 0.3
+  # Scheme 3: two-stage GQA bbox training for SparsePatchSelector
+  two_stage_mode: "none"           # "none" | "stage1" | "stage2"
+  stage1_checkpoint: ""            # Stage1 checkpoint 路径 (stage2 时使用)
+  gqa_scene_graph_dir: "/home/data/GQA/sceneGraphs"
+  lambda_bbox: 1.0                  # bbox DFL loss 权重
+  bbox_loss_gamma: 2.0              # DFL gamma (focusing parameter)
+  bbox_low_threshold: 0.3           # IoA 软标签下阈值
+  bbox_high_threshold: 0.7          # IoA 软标签上阈值
 
 # CSPQ
 cspq:

@@ -19,7 +19,14 @@ class CORE(nn.Module):
         self.dim = cfg.dim
         self.current_epoch = -1
         self.rounds = cfg.get("refinement_steps", 2)
-        self.n_layers = len(cfg.get("layer_indices", [-1]))  # for per-layer score diagnostics
+        self.layer_indices = cfg.get("layer_indices", [-1])
+        self.n_layers = len(self.layer_indices)  # for per-layer score diagnostics
+        self.two_stage_mode = cfg.get("two_stage_mode", "none")
+
+        # Scheme 3 Stage 1: force all patches (DFL needs scores for every patch)
+        sparse_patch_ratio = cfg.get("sparse_patch_ratio", 1.)
+        if self.two_stage_mode == "stage1":
+            sparse_patch_ratio = 1.0
 
         self.backbone = CLIP2(
             cfg.clip_arch, 
@@ -46,7 +53,7 @@ class CORE(nn.Module):
 
         self.selector = SparsePatchSelector(
             self.dim,
-            cfg.get("sparse_patch_ratio", 1.),
+            sparse_patch_ratio,
             cfg.get("sparse_patch_mode", "none"),
             cfg.get("sparse_patch_temperature", 1.0),
         )
@@ -78,6 +85,24 @@ class CORE(nn.Module):
             nn.Linear(self.dim, 1),
             nn.Sigmoid()
         )
+
+    def load_stage1_pretrained(self, ckpt_path):
+        """Load Stage-1 pretrained weights for selector, o_attn, o_head, and o_query.
+
+        Only loads parameters whose names exist in both the checkpoint and the
+        current model, leaving other parameters (backbone, a_attn, a_head, etc.)
+        at their initialized values.
+        """
+        ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+        state_dict = ckpt.get("model_state_dict", ckpt)
+        model_dict = self.state_dict()
+        # Filter to keys present in both
+        matched = {k: v for k, v in state_dict.items()
+                   if k in model_dict and model_dict[k].shape == v.shape}
+        model_dict.update(matched)
+        self.load_state_dict(model_dict)
+        num_params = sum(v.numel() for v in matched.values())
+        return len(matched), num_params
 
     def set_epoch(self, epoch_id):
         self.current_epoch = epoch_id
@@ -111,13 +136,16 @@ class CORE(nn.Module):
             round_feats: list of [B, C]  per-round evidence features.
             soft_weights: list of [B, N] or None  per-round softmax weights.
             gate_stats:  list of dict  per-round gate statistics (mean/std/min/max/zero_frac/delta_norm).
+        r0_scores:   [B, N] or None  raw selector scores from round 0 (for auxiliary losses).
         """
         state, residual = o_feat, img_feat
         masks, round_feats, soft_weights_list, gate_stats_list = [], [], [], []
+        r0_scores = None
         n_patches_per_layer = residual.shape[1] // self.n_layers  # 49 for ViT-B/32
         for r_idx in range(self.rounds):
             if r_idx == 0:
                 selected, mask, soft_w, scores = self.selector(residual, state, return_scores=True)
+                r0_scores = scores
             else:
                 scores = None
                 selected, mask, soft_w = self.selector(residual, state)
@@ -159,7 +187,7 @@ class CORE(nn.Module):
                 gs.update(self._perlayer_score_stats(scores, mask))
 
             gate_stats_list.append(gs)
-        return state, masks, round_feats, soft_weights_list, gate_stats_list
+        return state, masks, round_feats, soft_weights_list, gate_stats_list, r0_scores
 
     def _build_output(self, round_feats, o_feat, state, img_cls):
         """Build the output_v tensor from evidence features.
@@ -226,9 +254,12 @@ class CORE(nn.Module):
                 "ao_fusion_mean": ao_fusion.detach().mean().item(),
                 "ao_fusion_std": ao_fusion.detach().std().item(),
                 "gate_stats": [gs],
+                "img_feat": img_feat,
+                "selector_scores": scores,
+                "layer_indices": self.layer_indices,
             }
         else:
-            state, masks, round_feats, soft_weights_list, gate_stats_list = self._decode_evidence(
+            state, masks, round_feats, soft_weights_list, gate_stats_list, r0_scores = self._decode_evidence(
                 img_cls, img_feat, o_feat, a_query
             )
 
@@ -237,6 +268,9 @@ class CORE(nn.Module):
                 "patch_masks": torch.stack(masks, 1),
                 "soft_weights": torch.stack(soft_weights_list, 1) if soft_weights_list[0] is not None else None,
                 "gate_stats": gate_stats_list,
+                "img_feat": img_feat,
+                "selector_scores": r0_scores,
+                "layer_indices": self.layer_indices,
             }
 
         # --- 反事实前向（仅训练时 + LRPM 启用 + rounds>1） ---
@@ -255,7 +289,7 @@ class CORE(nn.Module):
             o_feat_cf, _ = self.o_attn(p_o_cf, img_feat, img_feat)
             o_feat_cf = o_feat_cf.squeeze(1)
 
-            state_cf, _, round_feats_cf, _, _ = self._decode_evidence(
+            state_cf, _, round_feats_cf, _, _, _ = self._decode_evidence(
                 img_cls, img_feat, o_feat_cf, a_query
             )
 

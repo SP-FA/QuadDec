@@ -152,6 +152,44 @@ def main(rank, world_size, cfg):
     elif cfg.model_name == "cef": model = CEF(cfg).to(rank)
     else: model = QuadDec(cfg).to(rank)
 
+    # --- Scheme 3: two-stage GQA bbox training setup ---
+    if cfg.model_name == "core" and cfg.get("two_stage_mode", "none") != "none":
+        two_stage = cfg.get("two_stage_mode")
+        if two_stage == "stage1":
+            # Freeze everything except selector, o_attn, o_head, o_query, backbone.lrpm
+            trainable_prefixes = ("selector", "o_attn", "o_head", "o_query")
+            for name, param in model.named_parameters():
+                if not any(name.startswith(p) for p in trainable_prefixes) \
+                   and "backbone.lrpm" not in name:
+                    param.requires_grad = False
+            if rank == 0:
+                n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+                n_total = sum(p.numel() for p in model.parameters())
+                logger.info(
+                    f"Stage 1: frozen {n_total - n_trainable:,}/{n_total:,} params "
+                    f"({100*(n_total-n_trainable)/n_total:.1f}%), "
+                    f"trainable: {n_trainable:,}"
+                )
+            # Set up GQA bbox lookup on the train dataset
+            from utils.gqa_bbox import GQABboxLookup
+            gqa_dir = cfg.get("gqa_scene_graph_dir", "/home/data/GQA/sceneGraphs")
+            bbox_lookup = GQABboxLookup(gqa_dir)
+            train_dataset.gqa_bbox_lookup = bbox_lookup
+            if rank == 0:
+                logger.info(f"Stage 1: GQA bbox lookup initialized at {gqa_dir}")
+        elif two_stage == "stage2":
+            # Load Stage 1 checkpoint for selector + o_attn + o_head + o_query
+            ckpt_path = cfg.get("stage1_checkpoint", "")
+            if ckpt_path and os.path.exists(ckpt_path):
+                n_keys, n_params = model.load_stage1_pretrained(ckpt_path)
+                if rank == 0:
+                    logger.info(
+                        f"Stage 2: loaded {n_keys} keys ({n_params:,} params) "
+                        f"from {ckpt_path}"
+                    )
+            elif rank == 0:
+                logger.warning(f"Stage 2: checkpoint not found at {ckpt_path}")
+
     logger.start_timer(rank, "vocab embedding")
     visual_backbone = model.image.backbone if hasattr(model, "image") else model.backbone
     if hasattr(visual_backbone, "set_text_vocab"):
