@@ -83,12 +83,47 @@ def save_model(
         logger.info(f"Model saved to {checkpoint_path}")
 
 
+def setup_stage1_optimizer(model, cfg):
+    """Stage 1 optimizer: only trainable params, higher lr from stage1_lr."""
+    params = [p for p in model.parameters() if p.requires_grad]
+    optimizer = optim.AdamW(params, lr=float(cfg.stage1_lr), weight_decay=float(cfg.stage1_weight_decay))
+    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+    scaler = GradScaler() if cfg.use_amp else None
+    return optimizer, scheduler
+
+
+def _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size):
+    """Build and sync CLIP text vocab embeddings for a given model."""
+    visual_backbone = model.backbone
+    if hasattr(visual_backbone, "set_text_vocab"):
+        visual_backbone.set_text_vocab(eval_dataset.vocab)
+    t_a, t_o, t_c = build_and_sync_vocab_text_embeddings(
+        visual_backbone, eval_dataset, cfg.dim, rank, world_size,
+    )
+    train_dataset.set_vocab_embeddings(t_a, t_o, t_c)
+    eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
+
+
+def _wrap_fsdp(model, rank):
+    """FSDP-wrap a model with standard settings."""
+    return FSDP(
+        model,
+        device_id=rank,
+        sharding_strategy=ShardingStrategy.FULL_SHARD,
+        use_orig_params=True,
+        sync_module_states=True,
+        backward_prefetch=BackwardPrefetch.BACKWARD_POST,
+        limit_all_gathers=True,
+        cpu_offload=CPUOffload(offload_params=False),
+    )
+
+
 def main(rank, world_size, cfg):
     setup(rank, world_size)
 
     logger.start_timer(rank, "load data")
     train_dataset, eval_dataset = make_dataset("C_GQA", cfg.dataset, cfg.train_split, cfg.eval_split, cfg.ow)
-    
+
     if rank == 0:
         logger.info(
             f"train all set size: {len(eval_dataset.vocab['train_pair']['set'])}\n"
@@ -145,77 +180,152 @@ def main(rank, world_size, cfg):
         drop_last=False,
     )
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
+
+    # ------------------------------------------------------------------
+    #  Two-stage setup: GQA bbox lookup
+    # ------------------------------------------------------------------
+    stage1_epochs = cfg.get("stage1_epochs", 0)
+    stage1_ckpt_path = None
+
+    if stage1_epochs > 0 and cfg.model_name == "core":
+        from utils.gqa_bbox import GQABboxLookup
+        gqa_dir = cfg.get("gqa_scene_graph_dir", "/home/data/GQA/sceneGraphs")
+        bbox_lookup = GQABboxLookup(gqa_dir)
+        train_dataset.gqa_bbox_lookup = bbox_lookup
+        if rank == 0:
+            logger.info(f"GQA bbox lookup initialized at {gqa_dir}")
+
+    # ==================================================================
+    #  Stage 1: Bbox 定位训练
+    # ==================================================================
+    if stage1_epochs > 0 and cfg.model_name == "core":
+        logger.start_timer(rank, "load model")
+        # Create Stage 1 model with sparse_patch_ratio=1.0 (DFL needs all scores)
+        s1_cfg = copy.deepcopy(cfg)
+        s1_cfg["sparse_patch_ratio"] = 1.0
+        model = CORE(s1_cfg).to(rank)
+
+        # CLIP2 already freezes all CLIP params internally.
+        # Additionally freeze CORE-level params that should NOT train in Stage 1.
+        trainable_prefixes = ("selector", "o_attn", "o_head", "o_query")
+        for name, param in model.named_parameters():
+            if param.requires_grad \
+               and not any(name.startswith(p) for p in trainable_prefixes) \
+               and "backbone.lrpm" not in name:
+                param.requires_grad = False
+        if rank == 0:
+            n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+            n_total = sum(p.numel() for p in model.parameters())
+            logger.info(
+                f"Stage 1: frozen {n_total - n_trainable:,}/{n_total:,} params "
+                f"({100*(n_total-n_trainable)/n_total:.1f}%), "
+                f"trainable: {n_trainable:,}"
+            )
+
+        # Vocab embeddings
+        logger.start_timer(rank, "vocab embedding")
+        _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size)
+        logger.stop_timer(rank, "vocab embedding", "Stage 1 vocab embeddings built")
+
+        # FSDP
+        fsdp_model = _wrap_fsdp(model, rank)
+        logger.stop_timer(rank, "load model", "Stage 1 model initialized")
+
+        # Criterion (stage1: only obj classification + bbox regression)
+        criterion = CORECriterion(cfg).to(rank)
+        criterion.current_stage = "stage1"
+        criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
+
+        # Stage 1 optimizer (higher lr)
+        s1_optimizer, s1_scheduler = setup_stage1_optimizer(fsdp_model, cfg)
+
+        # Evaluator (used for logging; not the primary Stage 1 metric)
+        evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
+        evaluator.set_vocab_embeddings(eval_dataset.vocab_embed["all"])
+
+        # --- Stage 1 training loop ---
+        if rank == 0:
+            logger.info(f"=== Stage 1: {stage1_epochs} epochs of bbox localization ===")
+        best_s1_loss = float('inf')
+        for E in range(stage1_epochs):
+            train_sampler.set_epoch(E)
+            avg_loss = train_one_epoch(
+                model=fsdp_model,
+                criterion=criterion,
+                optimizer=s1_optimizer,
+                data_loader=train_dataloader,
+                E=E,
+                rank=rank,
+                cfg=cfg,
+            )
+            s1_scheduler.step()
+
+            # Save best Stage 1 checkpoint by total_loss
+            total = avg_loss.get("total_loss", float('inf'))
+            if total < best_s1_loss:
+                best_s1_loss = total
+                save_model(E, rank, fsdp_model, s1_optimizer, s1_scheduler,
+                           defaultdict(list), {}, "stage1_best.pth", cfg)
+
+        stage1_ckpt_path = os.path.join(
+            cfg.output_dir, "checkpoint/C_GQA/close_world/stage1_best.pth")
+        if rank == 0:
+            logger.info(f"Stage 1 completed. Best loss: {best_s1_loss:.4f}")
+
+        # Clean up Stage 1
+        del fsdp_model, model, criterion, s1_optimizer, s1_scheduler, evaluator
+        torch.cuda.empty_cache()
+        dist.barrier()
+        if rank == 0:
+            logger.info("Stage 1 resources cleaned up")
+
+    # Clear GQA bbox lookup (no longer needed in Stage 2)
+    train_dataset.gqa_bbox_lookup = None
+
+    # ==================================================================
+    #  Stage 2: Full CZSL training
+    # ==================================================================
     logger.start_timer(rank, "load model")
-    if cfg.model_name == "artq": model = ARTQ(cfg).to(rank)
+    if cfg.model_name == "artq":   model = ARTQ(cfg).to(rank)
     elif cfg.model_name == "core": model = CORE(cfg).to(rank)
     elif cfg.model_name == "cspq": model = CSPQ(cfg).to(rank)
-    elif cfg.model_name == "cef": model = CEF(cfg).to(rank)
-    else: model = QuadDec(cfg).to(rank)
+    elif cfg.model_name == "cef":  model = CEF(cfg).to(rank)
+    else:                          model = QuadDec(cfg).to(rank)
 
-    # --- Scheme 3: two-stage GQA bbox training setup ---
-    if cfg.model_name == "core" and cfg.get("two_stage_mode", "none") != "none":
-        two_stage = cfg.get("two_stage_mode")
-        if two_stage == "stage1":
-            # Freeze everything except selector, o_attn, o_head, o_query, backbone.lrpm
-            trainable_prefixes = ("selector", "o_attn", "o_head", "o_query")
-            for name, param in model.named_parameters():
-                if not any(name.startswith(p) for p in trainable_prefixes) \
-                   and "backbone.lrpm" not in name:
-                    param.requires_grad = False
+    # Load Stage 1 pretrained weights (selector, o_attn, o_head, o_query)
+    if stage1_epochs > 0 and stage1_ckpt_path:
+        if cfg.model_name == "core":
+            n_keys, n_params = model.load_stage1_pretrained(stage1_ckpt_path)
             if rank == 0:
-                n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
-                n_total = sum(p.numel() for p in model.parameters())
                 logger.info(
-                    f"Stage 1: frozen {n_total - n_trainable:,}/{n_total:,} params "
-                    f"({100*(n_total-n_trainable)/n_total:.1f}%), "
-                    f"trainable: {n_trainable:,}"
+                    f"Stage 2: loaded {n_keys} keys ({n_params:,} params) "
+                    f"from {stage1_ckpt_path}"
                 )
-            # Set up GQA bbox lookup on the train dataset
-            from utils.gqa_bbox import GQABboxLookup
-            gqa_dir = cfg.get("gqa_scene_graph_dir", "/home/data/GQA/sceneGraphs")
-            bbox_lookup = GQABboxLookup(gqa_dir)
-            train_dataset.gqa_bbox_lookup = bbox_lookup
+        else:
             if rank == 0:
-                logger.info(f"Stage 1: GQA bbox lookup initialized at {gqa_dir}")
-        elif two_stage == "stage2":
-            # Load Stage 1 checkpoint for selector + o_attn + o_head + o_query
-            ckpt_path = cfg.get("stage1_checkpoint", "")
-            if ckpt_path and os.path.exists(ckpt_path):
-                n_keys, n_params = model.load_stage1_pretrained(ckpt_path)
-                if rank == 0:
-                    logger.info(
-                        f"Stage 2: loaded {n_keys} keys ({n_params:,} params) "
-                        f"from {ckpt_path}"
-                    )
-            elif rank == 0:
-                logger.warning(f"Stage 2: checkpoint not found at {ckpt_path}")
+                logger.warning(
+                    f"Stage 1 checkpoint exists but model is {cfg.model_name!r}, "
+                    f"not CORE — skipping load."
+                )
+
+    # CLIP2 already freezes all CLIP backbone params internally.
+    # visual_finetune_method controls which params are unfrozen (none / partial / lora / lrpm).
+    # CORE-level params (a_attn, a_head, c_head, state_cell, etc.) start trainable by default
+    # and are NOT part of CLIP2, so they are correctly trainable in Stage 2.
+    if rank == 0:
+        n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
+        n_total = sum(p.numel() for p in model.parameters())
+        logger.info(
+            f"Stage 2: {n_trainable:,}/{n_total:,} params trainable "
+            f"({100*n_trainable/n_total:.1f}%)"
+        )
 
     logger.start_timer(rank, "vocab embedding")
-    visual_backbone = model.image.backbone if hasattr(model, "image") else model.backbone
-    if hasattr(visual_backbone, "set_text_vocab"):
-        visual_backbone.set_text_vocab(eval_dataset.vocab)
-    t_a, t_o, t_c = build_and_sync_vocab_text_embeddings(
-        visual_backbone,
-        eval_dataset,
-        cfg.dim,
-        rank,
-        world_size,
-    )
-    train_dataset.set_vocab_embeddings(t_a, t_o, t_c)
-    eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
-    logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
+    _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size)
+    logger.stop_timer(rank, "vocab embedding", "Stage 2 vocab embeddings built")
 
-    fsdp_model = FSDP(
-        model,
-        device_id=rank,
-        sharding_strategy=ShardingStrategy.FULL_SHARD,
-        use_orig_params=True,
-        sync_module_states=True,
-        backward_prefetch=BackwardPrefetch.BACKWARD_POST,
-        limit_all_gathers=True,
-        cpu_offload=CPUOffload(offload_params=False)
-    )
-    logger.stop_timer(rank, "load model", "Model architecture initialized")
+    fsdp_model = _wrap_fsdp(model, rank)
+    logger.stop_timer(rank, "load model", "Stage 2 model initialized")
 
     if cfg.model_name == "artq":
         criterion = ARTQCriterion(cfg).to(rank)
@@ -226,11 +336,12 @@ def main(rank, world_size, cfg):
         ))
     elif cfg.model_name == "core":
         criterion = CORECriterion(cfg).to(rank)
+        criterion.current_stage = "stage2" if stage1_epochs > 0 else "stage2"
     elif cfg.model_name == "cspq":
         criterion = CSPQCriterion(cfg).to(rank)
         criterion.set_attr_type_ids(build_attr_type_ids(
-            eval_dataset.vocab["attr"]["id2str"], 
-            tuple(cfg.attr_type_names), 
+            eval_dataset.vocab["attr"]["id2str"],
+            tuple(cfg.attr_type_names),
             cfg.attr_type_map
         ))
     else:
@@ -269,7 +380,9 @@ def main(rank, world_size, cfg):
         history = checkpoint["loss"]
         best_metric = checkpoint["best_metric"]
 
-    if rank == 0: logger.info(f"Start training on {world_size} GPUs with FSDP...")
+    if rank == 0:
+        stage_label = " (Stage 2)" if stage1_epochs > 0 else ""
+        logger.info(f"Start training on {world_size} GPUs with FSDP...{stage_label}")
 
     for E in range(start_epoch, cfg.epochs):
         train_sampler.set_epoch(E)
@@ -288,7 +401,7 @@ def main(rank, world_size, cfg):
         if rank == 0:
             for k, v in avg_loss.items():
                 history[k].append(v)
-        
+
         if (E + 1) % cfg.eval_freq == 0 or (E + 1) == cfg.epochs:
             if rank == 0:
                 logger.info(f"Evaluating...")
@@ -325,7 +438,7 @@ def main(rank, world_size, cfg):
                 f"checkpoint_epoch_{E}.pth",
                 cfg,
             )
-                    
+
     if len(history) > 0 and rank == 0:
         plot_loss_history(history, cfg.output_dir)
 

@@ -15,7 +15,8 @@ class CORECriterion(SetCriterion):
         self.use_counterfactual = cfg.get("use_counterfactual_loss", False)
         self.lambda_counterfactual = cfg.get("lambda_counterfactual", 0.1)
         # --- Scheme 3: two-stage GQA bbox training ---
-        self.two_stage_mode = cfg.get("two_stage_mode", "none")  # "none" | "stage1" | "stage2"
+        self.current_stage = cfg.get("current_stage", "stage2")  # "stage1" | "stage2"
+        self.stage1_epochs = cfg.get("stage1_epochs", 0)
         self.lambda_bbox = cfg.get("lambda_bbox", 1.0)
         self.bbox_loss_gamma = cfg.get("bbox_loss_gamma", 2.0)
 
@@ -60,7 +61,7 @@ class CORECriterion(SetCriterion):
 
         # --- Stage 1: bbox Distribution Focal Loss ---
         l_bbox = torch.zeros((), device=d)
-        if self.two_stage_mode == "stage1":
+        if self.current_stage == "stage1":
             has_bbox = batch.get("has_bbox", None)
             scores = res.get("selector_scores")
             bbox_overlap = batch.get("bbox_overlap")
@@ -74,7 +75,7 @@ class CORECriterion(SetCriterion):
                         pred, target, gamma=self.bbox_loss_gamma,
                     )
 
-        if self.two_stage_mode == "stage1":
+        if self.current_stage == "stage1":
             # Stage 1: only object classification + bbox localization
             total = lo + self.lambda_bbox * l_bbox
         else:

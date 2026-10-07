@@ -21,12 +21,6 @@ class CORE(nn.Module):
         self.rounds = cfg.get("refinement_steps", 2)
         self.layer_indices = cfg.get("layer_indices", [-1])
         self.n_layers = len(self.layer_indices)  # for per-layer score diagnostics
-        self.two_stage_mode = cfg.get("two_stage_mode", "none")
-
-        # Scheme 3 Stage 1: force all patches (DFL needs scores for every patch)
-        sparse_patch_ratio = cfg.get("sparse_patch_ratio", 1.)
-        if self.two_stage_mode == "stage1":
-            sparse_patch_ratio = 1.0
 
         self.backbone = CLIP2(
             cfg.clip_arch, 
@@ -53,7 +47,7 @@ class CORE(nn.Module):
 
         self.selector = SparsePatchSelector(
             self.dim,
-            sparse_patch_ratio,
+            cfg.get("sparse_patch_ratio", 1.),
             cfg.get("sparse_patch_mode", "none"),
             cfg.get("sparse_patch_temperature", 1.0),
         )
