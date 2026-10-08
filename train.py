@@ -21,7 +21,7 @@ else:                            from torch.cuda.amp import GradScaler
 
 from model import QuadDec, CORE, ARTQ, CSPQ, CEF
 from utils import load_yaml, get_logger, plot_loss_history
-from utils.engine import train_one_epoch, evaluate
+from utils.engine import train_one_epoch, evaluate, stage1_evaluate
 
 from utils.criterions.criterion import SetCriterion
 from utils.criterions.artq_criterion import ARTQCriterion
@@ -283,7 +283,7 @@ def main(rank, world_size, cfg):
             if (E + 1) % cfg.eval_freq == 0 or (E + 1) == stage1_epochs:
                 if rank == 0:
                     logger.info("Stage 1 evaluating...")
-                stats = evaluate(
+                stats = stage1_evaluate(
                     model=fsdp_model,
                     evaluator=evaluator,
                     data_loader=eval_dataloader,
@@ -296,9 +296,6 @@ def main(rank, world_size, cfg):
                     logger.info(
                         f"--- Stage 1 Eval Epoch: [{E + 1}/{stage1_epochs}] ---\n"
                         f"    Obj Head Acc: {stats['o_head_acc']:.4f}\n"
-                        f"    Obj Acc:      {stats['o_acc']:.4f}\n"
-                        f"    Attr Head Acc:{stats['a_head_acc']:.4f}\n"
-                        f"    Comp Head Acc:{stats['c_head_acc']:.4f}\n"
                         f"    loss_obj:     {avg_loss.get('loss_obj', 0):.4f}\n"
                         f"    loss_bbox:    {avg_loss.get('loss_bbox', 0):.4f}\n"
                         f"    total_loss:   {avg_loss.get('total_loss', 0):.4f}"

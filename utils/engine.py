@@ -7,7 +7,7 @@ import time
 if torch.__version__ >= "2.0.0": from torch.amp import autocast
 else:                            from torch.cuda.amp import autocast
 
-from utils import get_logger, get_viz_path
+from utils import get_logger, get_viz_path, vocab_logits
 from utils.vis_sparse import visualize_sparse_patches
 
 logger1 = get_logger(__name__, "./log/engine", "train.log")
@@ -311,6 +311,124 @@ def evaluate(
                 r0_scores = last_res.get("selector_scores", None)
                 if r0_scores is not None:
                     r0_scores = r0_scores[-1].cpu()  # [N] 最后一个样本
+                visualize_sparse_patches(
+                    image_tensor, mask, cfg.layer_indices,
+                    attr_str, obj_str, save_path,
+                    selector_scores=r0_scores,
+                )
+                logger2.info(f"Sparse patch visualization saved to {save_path}")
+    else:
+        stats = None
+    return stats
+
+
+def stage1_evaluate(
+    model,
+    evaluator,
+    data_loader,
+    rank,
+    cfg,
+    epoch_label="s1",
+):
+    """Stage 1 lightweight evaluation: only compute o_head_acc.
+
+    Skips the full CZSL metric pipeline (AUC, HM, Seen, Unseen, etc.)
+    since attribute and composition heads are frozen/untrained in Stage 1.
+    Still generates sparse patch visualizations.
+    """
+    model.eval()
+    num_batches = len(data_loader)
+
+    if rank == 0:
+        all_logits_o = []
+        all_obj_labels = []
+        last_batch = None
+        last_res = None
+
+    logger2.start_timer(rank, "eval time")
+    for i, batch in enumerate(data_loader):
+        logger2.start_timer(rank, "batch time")
+        with torch.no_grad():
+            res = model(batch)
+            if rank == 0:
+                last_batch = batch
+                last_res = res
+
+            # Only compute object head logits
+            output_v = res["output_v"]
+            o_feat = output_v[:, 1, :]  # [B, C]
+            t_o = evaluator.vocab_t_o   # [K_o, C]
+            logits_o = vocab_logits(o_feat, t_o, cfg.temperature)
+
+            obj_label = batch["obj_label"]
+
+            # Gather across GPUs
+            local_bs = logits_o.shape[0]
+            bs_tensor = torch.tensor([local_bs], device=logits_o.device, dtype=torch.long)
+            gathered_bs = [torch.zeros_like(bs_tensor) for _ in range(dist.get_world_size())]
+            dist.all_gather(gathered_bs, bs_tensor)
+            gathered_bs = [x.item() for x in gathered_bs]
+            max_bs = max(gathered_bs)
+
+            def pad_tensor(x):
+                if x.shape[0] == max_bs:
+                    return x
+                pad_shape = (max_bs - x.shape[0], *x.shape[1:])
+                return torch.cat([x, torch.zeros(pad_shape, dtype=x.dtype, device=x.device)], dim=0)
+
+            logits_o_pad = pad_tensor(logits_o)
+            obj_pad = pad_tensor(obj_label).to(logits_o.device)
+
+            gathered_logits_o = [torch.zeros_like(logits_o_pad) for _ in range(dist.get_world_size())]
+            gathered_obj = [torch.zeros_like(obj_pad) for _ in range(dist.get_world_size())]
+            dist.all_gather(gathered_logits_o, logits_o_pad)
+            dist.all_gather(gathered_obj, obj_pad)
+
+            if rank == 0:
+                for j in range(dist.get_world_size()):
+                    bs = gathered_bs[j]
+                    all_logits_o.append(gathered_logits_o[j][:bs])
+                    all_obj_labels.append(gathered_obj[j][:bs])
+
+        elapsed = logger2.stop_timer(rank, "batch time")
+        if rank == 0:
+            if i % cfg.print_freq == 0 or i == num_batches - 1:
+                logger2.info(f"[{i}/{num_batches - 1}] batch time: {elapsed:.3f}s")
+
+    elapsed = logger2.stop_timer(rank, "eval time")
+
+    if rank == 0:
+        all_logits_o = torch.cat(all_logits_o, dim=0)
+        all_obj_labels = torch.cat(all_obj_labels, dim=0).to(all_logits_o.device)
+        o_head_acc = float(torch.mean(
+            (all_logits_o.argmax(dim=-1) == all_obj_labels).float()
+        ))
+
+        stats = {"o_head_acc": o_head_acc}
+        logger2.info(
+            f"--- Stage 1 Evaluation ---\n"
+            f"    Eval time: {elapsed:.3f}\n"
+            f"    Obj Head Acc: {stats['o_head_acc']:.4f}"
+        )
+
+        # --- SparsePatchSelector 可视化 ---
+        if last_batch is not None and last_res is not None:
+            patch_masks = last_res.get("patch_masks", None)
+            if patch_masks is not None:
+                image_tensor = last_batch["image"][-1]
+                mask = patch_masks[-1].cpu()
+                attr_id = last_batch["attr_label"][-1].item()
+                obj_id = last_batch["obj_label"][-1].item()
+                vocab = evaluator.data.vocab
+                attr_str = vocab["attr"]["id2str"][attr_id]
+                obj_str = vocab["obj"]["id2str"][obj_id]
+                save_path = os.path.join(
+                    get_viz_path(cfg.output_dir, "vis_sparse_patches"),
+                    f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
+                )
+                r0_scores = last_res.get("selector_scores", None)
+                if r0_scores is not None:
+                    r0_scores = r0_scores[-1].cpu()
                 visualize_sparse_patches(
                     image_tensor, mask, cfg.layer_indices,
                     attr_str, obj_str, save_path,
