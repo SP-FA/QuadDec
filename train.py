@@ -54,6 +54,13 @@ def setup_optimizer(model, cfg):
     return optimizer, scheduler
 
 
+def _checkpoint_path(cfg, name):
+    """Build checkpoint path consistent with save_model()."""
+    dataset_name = cfg.dataset.split("/")[-1]
+    ow = "open_world" if cfg.ow else "close_world"
+    return os.path.join(cfg.output_dir, f"checkpoint/{dataset_name}/{ow}/{name}")
+
+
 def save_model(
     E, rank, model,
     optimizer, scheduler,
@@ -67,9 +74,7 @@ def save_model(
         cpu_state = model.state_dict()
 
     if rank == 0:
-        ow = "open_world" if cfg.ow else "close_world"
-        dataset_name = cfg.dataset.split("/")[-1]
-        checkpoint_path = os.path.join(cfg.output_dir, f"checkpoint/{dataset_name}/{ow}/{name}")
+        checkpoint_path = _checkpoint_path(cfg, name)
         os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
         torch.save({
             "epoch": E,
@@ -192,6 +197,7 @@ def main(rank, world_size, cfg):
         gqa_dir = cfg.get("gqa_scene_graph_dir", "/home/data/GQA")
         bbox_lookup = GQABboxLookup(gqa_dir)
         train_dataset.gqa_bbox_lookup = bbox_lookup
+        eval_dataset.gqa_bbox_lookup = bbox_lookup  # for visualization in stage1_evaluate
         if rank == 0:
             logger.info(f"GQA bbox lookup initialized at {gqa_dir}")
 
@@ -309,8 +315,7 @@ def main(rank, world_size, cfg):
                         save_model(E, rank, fsdp_model, s1_optimizer, s1_scheduler,
                                    stage1_history, best_s1_metric, "stage1_best.pth", cfg)
 
-        stage1_ckpt_path = os.path.join(
-            cfg.output_dir, "checkpoint/C_GQA/close_world/stage1_best.pth")
+        stage1_ckpt_path = _checkpoint_path(cfg, "stage1_best.pth")
         if rank == 0:
             best_o_head = best_s1_metric.get('o_head_acc', float('nan'))
             logger.info(

@@ -426,10 +426,30 @@ def stage1_evaluate(
                     get_viz_path(cfg.output_dir, "vis_sparse_patches"),
                     f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
+
+                # --- GQA bbox 查询（用于绘制 ground truth 框） ---
+                bboxes = None
+                bbox_lookup = getattr(evaluator.data, "gqa_bbox_lookup", None)
+                if bbox_lookup is not None:
+                    img_paths = last_batch.get("image_paths", None)
+                    if img_paths is not None:
+                        orig_w, orig_h, raw_bboxes = bbox_lookup.query(
+                            img_paths[-1], obj_str,
+                        )
+                        if raw_bboxes:
+                            clip_size = 224.0
+                            scale_x = clip_size / max(orig_w, 1)
+                            scale_y = clip_size / max(orig_h, 1)
+                            bboxes = [
+                                [bx1 * scale_x, by1 * scale_y, bx2 * scale_x, by2 * scale_y]
+                                for bx1, by1, bx2, by2 in raw_bboxes
+                            ]
+
                 visualize_sparse_patches(
                     image_tensor, None, cfg.layer_indices,
                     attr_str, obj_str, save_path,
                     selector_scores=r0_scores,
+                    bboxes=bboxes,
                 )
                 logger2.info(f"Sparse patch visualization saved to {save_path}")
     else:

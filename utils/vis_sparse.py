@@ -68,6 +68,24 @@ def _per_layer_scores(scores: np.ndarray, layer_idx: int, num_layers: int,
     return scores[start:end].reshape(grid, grid)
 
 
+def _draw_bbox(ax: plt.Axes, bboxes: list, linewidth: float = 2.0):
+    """在 cell 上叠加 GQA bbox 绿色矩形框。
+
+    Args:
+        ax: matplotlib Axes
+        bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 pixel coords（已缩放）。
+    """
+    for bx1, by1, bx2, by2 in bboxes:
+        rect = mpatches.Rectangle(
+            (bx1, by1), bx2 - bx1, by2 - by1,
+            linewidth=linewidth,
+            edgecolor="#00ff00",
+            facecolor="none",
+            linestyle="-",
+        )
+        ax.add_patch(rect)
+
+
 def _draw_cell(ax: plt.Axes, image: np.ndarray, layer_mask: np.ndarray,
                grid: int, patch_size: int):
     """在单个 cell 上绘制原图 + 网格线 + 选中 patch 高亮。
@@ -158,6 +176,7 @@ def visualize_sparse_patches(
     obj_str: str,
     save_path: str,
     selector_scores: torch.Tensor = None,
+    bboxes: list = None,
 ):
     """生成并保存 sparse patch 选择可视化图。
 
@@ -177,6 +196,8 @@ def visualize_sparse_patches(
         selector_scores: [total_patches] float32 原始 selector logits（可选）。
             提供时绘制 coolwarm 热力图行（0=白, 负=蓝/背景, 正=红/前景）。
             至少需要 patch_masks 或 selector_scores 之一非 None。
+        bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 pixel coords（可选）。
+            提供时在所有 cell 上叠加绿色 GQA bbox 矩形框。
     """
     draw_mask = patch_masks is not None
     draw_score = selector_scores is not None
@@ -231,12 +252,14 @@ def visualize_sparse_patches(
     row_idx = 0
 
     # --- mask 选择行 ---
+    draw_bboxes = bboxes if bboxes else []
     if draw_mask:
         for r in range(rounds):
             for l in range(num_layers):
                 ax = axes[row_idx + r, l]
                 layer_mask = _per_layer_mask(patch_masks[r], l, num_layers, grid)
                 _draw_cell(ax, image, layer_mask, grid, patch_size)
+                _draw_bbox(ax, draw_bboxes)
             axes[row_idx + r, 0].set_ylabel(
                 f"Round {r + 1}", fontsize=10, fontweight="bold",
                 rotation=0, labelpad=20, va="center",
@@ -253,6 +276,7 @@ def visualize_sparse_patches(
             ax = axes[row_idx, l]
             layer_scores = _per_layer_scores(scores_np, l, num_layers, grid)
             _draw_score_cell(ax, image, layer_scores, grid, patch_size, vmin, vmax)
+            _draw_bbox(ax, draw_bboxes)
         axes[row_idx, 0].set_ylabel(
             "Scores", fontsize=10, fontweight="bold",
             rotation=0, labelpad=20, va="center",
