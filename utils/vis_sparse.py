@@ -105,19 +105,23 @@ def _draw_cell(ax: plt.Axes, image: np.ndarray, layer_mask: np.ndarray,
 
 
 def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
-                     grid: int, patch_size: int):
+                     grid: int, patch_size: int, vmin: float, vmax: float):
     """在单个 cell 上绘制原图 + 网格线 + selector scores 热力图叠加。
 
-    热力图使用 RdYlGn 颜色映射：低分→绿，高分→红。
-    叠加在原图上，alpha 控制透明度。
+    使用 coolwarm 发散色条：蓝(低/背景) → 白(0) → 红(高/前景)。
+    以 0 为中心做 TwoSlopeNorm，确保背景/前景分化清晰可见。
 
     Args:
         ax: matplotlib Axes
         image: HWC uint8 图像
-        layer_scores: [grid, grid] float32，sigmoid 后的 score (0~1)
+        layer_scores: [grid, grid] float32，原始 selector logit（不经过 sigmoid）
         grid: patch grid 尺寸
         patch_size: 每个 patch 的像素尺寸
+        vmin: 全局最低 score（用于颜色归一化）
+        vmax: 全局最高 score（用于颜色归一化）
     """
+    import matplotlib.colors as mcolors
+
     ax.imshow(image)
     ax.set_xticks([])
     ax.set_yticks([])
@@ -128,12 +132,14 @@ def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
         ax.axhline(y=pos, color="white", linewidth=0.5, alpha=0.5)
         ax.axvline(x=pos, color="white", linewidth=0.5, alpha=0.5)
 
-    # 分数热力图：每个 patch cell 叠加对应颜色
-    cmap = plt.cm.RdYlGn
+    # 以 0 为中心的 diverging norm，低分→蓝，0→白，高分→红
+    norm = mcolors.TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+    cmap = plt.cm.coolwarm
+
     for r in range(grid):
         for c in range(grid):
             score = float(layer_scores[r, c])
-            color = cmap(score)  # RGBA
+            color = cmap(norm(score))  # RGBA
             rect = mpatches.Rectangle(
                 (c * patch_size, r * patch_size),
                 patch_size, patch_size,
@@ -161,17 +167,25 @@ def visualize_sparse_patches(
 
     Args:
         image_tensor: [3, 224, 224] 归一化后的图像张量
-        patch_masks: [rounds, total_patches] boolean mask
+        patch_masks: [rounds, total_patches] boolean mask（可选）。
+            提供时绘制 mask 选择行（Stage 2 top-k 选择）。
+            None 时只绘制 score 热力图（Stage 1 全选无信息量）。
         layer_indices: 特征层索引列表，如 [1, 2, 3, -3, -2, -1]
         attr_str: 属性名称
         obj_str: 物体名称
         save_path: 输出图片路径
         selector_scores: [total_patches] float32 原始 selector logits（可选）。
-            提供时会在 mask 行下方追加一行 score 热力图，
-            对 Stage 1（ratio=1.0, mask 全选）尤其有用。
+            提供时绘制 coolwarm 热力图行（0=白, 负=蓝/背景, 正=红/前景）。
+            至少需要 patch_masks 或 selector_scores 之一非 None。
     """
-    rounds = patch_masks.shape[0]
-    total_patches = patch_masks.shape[1]
+    draw_mask = patch_masks is not None
+    draw_score = selector_scores is not None
+    if not draw_mask and not draw_score:
+        raise ValueError("至少需要 patch_masks 或 selector_scores 之一非 None")
+
+    total_patches = (
+        patch_masks.shape[1] if draw_mask else len(selector_scores)
+    )
     num_layers = len(layer_indices) if layer_indices else total_patches // (7 * 7)
 
     # --- 从数据中动态推导 grid 尺寸 ---
@@ -185,60 +199,61 @@ def visualize_sparse_patches(
         )
     patch_size = IMAGE_SIZE // grid
 
-    has_scores = selector_scores is not None
-
     image = _denormalize(image_tensor)
 
-    # --- 覆盖率：所有轮次交集/并集（空间聚合后，任意 layer 选中即算） ---
-    spatial_bool_per_round = []
-    for r in range(rounds):
-        agg = np.zeros((grid, grid), dtype=bool)
-        for l in range(num_layers):
-            agg = agg | _per_layer_mask(patch_masks[r], l, num_layers, grid)
-        spatial_bool_per_round.append(agg)
+    # --- 覆盖率（仅 mask 模式计算） ---
+    coverage = 1.0
+    rounds = 1
+    if draw_mask:
+        rounds = patch_masks.shape[0]
+        spatial_bool_per_round = []
+        for r in range(rounds):
+            agg = np.zeros((grid, grid), dtype=bool)
+            for l in range(num_layers):
+                agg = agg | _per_layer_mask(patch_masks[r], l, num_layers, grid)
+            spatial_bool_per_round.append(agg)
+        if rounds > 1:
+            intersection = np.ones((grid, grid), dtype=bool)
+            union = np.zeros((grid, grid), dtype=bool)
+            for sb in spatial_bool_per_round:
+                intersection = intersection & sb
+                union = union | sb
+            coverage = intersection.sum() / max(union.sum(), 1)
 
-    if rounds > 1:
-        intersection = np.ones((grid, grid), dtype=bool)
-        union = np.zeros((grid, grid), dtype=bool)
-        for sb in spatial_bool_per_round:
-            intersection = intersection & sb
-            union = union | sb
-        coverage = intersection.sum() / max(union.sum(), 1)
-    else:
-        coverage = 1.0
-
-    # --- 布局：mask 行 + 可选的 score 行 ---
-    n_rows = rounds + (1 if has_scores else 0)
+    # --- 布局：mask 行（可选）+ score 行（可选） ---
+    n_rows = (rounds if draw_mask else 0) + (1 if draw_score else 0)
     fig, axes = plt.subplots(
         n_rows, num_layers,
         figsize=(2.5 * num_layers, 2.5 * n_rows),
         squeeze=False,
     )
 
-    # --- 行 0..rounds-1：mask 可视化 ---
-    for r in range(rounds):
-        for l in range(num_layers):
-            ax = axes[r, l]
-            layer_mask = _per_layer_mask(patch_masks[r], l, num_layers, grid)
-            _draw_cell(ax, image, layer_mask, grid, patch_size)
+    row_idx = 0
 
-        axes[r, 0].set_ylabel(
-            f"Round {r + 1}", fontsize=10, fontweight="bold",
-            rotation=0, labelpad=20, va="center",
-        )
+    # --- mask 选择行 ---
+    if draw_mask:
+        for r in range(rounds):
+            for l in range(num_layers):
+                ax = axes[row_idx + r, l]
+                layer_mask = _per_layer_mask(patch_masks[r], l, num_layers, grid)
+                _draw_cell(ax, image, layer_mask, grid, patch_size)
+            axes[row_idx + r, 0].set_ylabel(
+                f"Round {r + 1}", fontsize=10, fontweight="bold",
+                rotation=0, labelpad=20, va="center",
+            )
+        row_idx += rounds
 
-    # --- 最后一行（可选）：selector scores 热力图 ---
-    if has_scores:
-        scores_np = selector_scores.detach().cpu().float()
-        # 对 logits 做 sigmoid 得到 [0,1] 概率（patch 属于前景的置信度）
-        scores_np = torch.sigmoid(scores_np).numpy()
-        score_row = n_rows - 1
+    # --- selector scores 热力图 ---
+    if draw_score:
+        scores_np = selector_scores.detach().cpu().float().numpy()
+        vmax = max(abs(scores_np.min()), abs(scores_np.max()))
+        vmin = -vmax if vmax > 0 else -1.0
+        vmax = vmax if vmax > 0 else 1.0
         for l in range(num_layers):
-            ax = axes[score_row, l]
+            ax = axes[row_idx, l]
             layer_scores = _per_layer_scores(scores_np, l, num_layers, grid)
-            _draw_score_cell(ax, image, layer_scores, grid, patch_size)
-
-        axes[score_row, 0].set_ylabel(
+            _draw_score_cell(ax, image, layer_scores, grid, patch_size, vmin, vmax)
+        axes[row_idx, 0].set_ylabel(
             "Scores", fontsize=10, fontweight="bold",
             rotation=0, labelpad=20, va="center",
         )
@@ -247,14 +262,15 @@ def visualize_sparse_patches(
     for l in range(num_layers):
         axes[0, l].set_title(f"L{layer_indices[l]}", fontsize=11)
 
-    # 底部文字：GT + 覆盖率 + score 范围
-    gt_text = f"GT: {attr_str} {obj_str}"
-    cov_text = f"Coverage: {coverage:.1%}"
-    score_range = ""
-    if has_scores:
-        smin, smax = scores_np.min(), scores_np.max()
-        score_range = f"    |    Score: [{smin:.2f}, {smax:.2f}]"
-    fig.text(0.5, 0.01, f"{gt_text}    |    {cov_text}{score_range}",
+    # 底部文字：GT + 覆盖率（仅 mask 模式）+ score 范围（仅 score 模式）
+    bottom_parts = [f"GT: {attr_str} {obj_str}"]
+    if draw_mask:
+        bottom_parts.append(f"Coverage: {coverage:.1%}")
+    if draw_score:
+        scores_np = selector_scores.detach().cpu().float().numpy()
+        smin, smax = float(scores_np.min()), float(scores_np.max())
+        bottom_parts.append(f"Score (logit): [{smin:.2f}, {smax:.2f}]")
+    fig.text(0.5, 0.01, "    |    ".join(bottom_parts),
              ha="center", va="bottom", fontsize=11, family="monospace")
 
     plt.tight_layout(rect=[0.08, 0.04, 1, 1])

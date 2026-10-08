@@ -411,12 +411,12 @@ def stage1_evaluate(
             f"    Obj Head Acc: {stats['o_head_acc']:.4f}"
         )
 
-        # --- SparsePatchSelector 可视化 ---
+        # --- SparsePatchSelector 可视化（Stage 1：仅 score 热力图，无 mask） ---
         if last_batch is not None and last_res is not None:
-            patch_masks = last_res.get("patch_masks", None)
-            if patch_masks is not None:
+            r0_scores = last_res.get("selector_scores", None)
+            if r0_scores is not None:
                 image_tensor = last_batch["image"][-1]
-                mask = patch_masks[-1].cpu()
+                r0_scores = r0_scores[-1].cpu()
                 attr_id = last_batch["attr_label"][-1].item()
                 obj_id = last_batch["obj_label"][-1].item()
                 vocab = evaluator.data.vocab
@@ -426,11 +426,8 @@ def stage1_evaluate(
                     get_viz_path(cfg.output_dir, "vis_sparse_patches"),
                     f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
-                r0_scores = last_res.get("selector_scores", None)
-                if r0_scores is not None:
-                    r0_scores = r0_scores[-1].cpu()
                 visualize_sparse_patches(
-                    image_tensor, mask, cfg.layer_indices,
+                    image_tensor, None, cfg.layer_indices,
                     attr_str, obj_str, save_path,
                     selector_scores=r0_scores,
                 )

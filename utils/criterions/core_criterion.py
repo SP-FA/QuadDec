@@ -17,7 +17,7 @@ class CORECriterion(SetCriterion):
         # --- Scheme 3: two-stage GQA bbox training ---
         self.current_stage = cfg.get("current_stage", "stage2")  # "stage1" | "stage2"
         self.stage1_epochs = cfg.get("stage1_epochs", 0)
-        self.lambda_bbox = cfg.get("lambda_bbox", 1.0)
+        self.lambda_bbox = cfg.get("lambda_bbox", 10.0)
         self.bbox_loss_gamma = cfg.get("bbox_loss_gamma", 2.0)
 
     def forward(self, res, batch, model):
@@ -71,7 +71,7 @@ class CORECriterion(SetCriterion):
             bbox_overlap = batch.get("bbox_overlap")
 
             if has_bbox is not None and scores is not None and bbox_overlap is not None:
-                bbox_overlap = bbox_overlap.to(d)          # [B, N] — move to GPU first
+                bbox_overlap = bbox_overlap.to(d)          # [B, N]
                 has_mask = has_bbox.to(d).bool()            # [B]
                 if has_mask.any():
                     pred = torch.sigmoid(scores[has_mask])  # [M, N]
