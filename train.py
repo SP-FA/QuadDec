@@ -189,7 +189,7 @@ def main(rank, world_size, cfg):
 
     if stage1_epochs > 0 and cfg.model_name == "core":
         from utils.gqa_bbox import GQABboxLookup
-        gqa_dir = cfg.get("gqa_scene_graph_dir", "/home/data/GQA/sceneGraphs")
+        gqa_dir = cfg.get("gqa_scene_graph_dir", "/home/data/GQA")
         bbox_lookup = GQABboxLookup(gqa_dir)
         train_dataset.gqa_bbox_lookup = bbox_lookup
         if rank == 0:
@@ -222,10 +222,14 @@ def main(rank, world_size, cfg):
                 f"trainable: {n_trainable:,}"
             )
 
-        # Vocab embeddings
+        # Vocab embeddings (prompt-based, pre-computed once into static buffer)
         logger.start_timer(rank, "vocab embedding")
         _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size)
         logger.stop_timer(rank, "vocab embedding", "Stage 1 vocab embeddings built")
+
+        # ★ OOM 修复：CLIP frozen 时无需每 batch 重编码 5K+ 文本。
+        #    静态 buffer 已包含 prompt 文本特征，关闭 per-batch 重编码可节省 ~10GiB 显存。
+        model.backbone.text_finetune_method = "none"
 
         # FSDP
         fsdp_model = _wrap_fsdp(model, rank)
@@ -239,14 +243,27 @@ def main(rank, world_size, cfg):
         # Stage 1 optimizer (higher lr)
         s1_optimizer, s1_scheduler = setup_stage1_optimizer(fsdp_model, cfg)
 
-        # Evaluator (used for logging; not the primary Stage 1 metric)
+        # Evaluator
         evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
         evaluator.set_vocab_embeddings(eval_dataset.vocab_embed["all"])
 
         # --- Stage 1 training loop ---
         if rank == 0:
-            logger.info(f"=== Stage 1: {stage1_epochs} epochs of bbox localization ===")
-        best_s1_loss = float('inf')
+            logger.info(
+                f"\n{'='*60}\n"
+                f"  Stage 1: Bbox Localization Training\n"
+                f"  Epochs:    {stage1_epochs}\n"
+                f"  Trainable: selector, o_attn, o_head, o_query, LRPM\n"
+                f"  Losses:    loss_obj + λ·loss_bbox (λ={cfg.lambda_bbox})\n"
+                f"  LR:        {cfg.stage1_lr}\n"
+                f"  WD:        {cfg.stage1_weight_decay}\n"
+                f"  Data:      {len(eval_dataset.data_info['train'])} train samples, "
+                f"{len(train_dataloader)} batches/epoch\n"
+                f"  GPU B:     {cfg.B // world_size}/GPU × {world_size} GPUs\n"
+                f"{'='*60}"
+            )
+        stage1_history = defaultdict(list)
+        best_s1_metric = {}
         for E in range(stage1_epochs):
             train_sampler.set_epoch(E)
             avg_loss = train_one_epoch(
@@ -260,17 +277,53 @@ def main(rank, world_size, cfg):
             )
             s1_scheduler.step()
 
-            # Save best Stage 1 checkpoint by total_loss
-            total = avg_loss.get("total_loss", float('inf'))
-            if total < best_s1_loss:
-                best_s1_loss = total
-                save_model(E, rank, fsdp_model, s1_optimizer, s1_scheduler,
-                           defaultdict(list), {}, "stage1_best.pth", cfg)
+            if rank == 0:
+                for k, v in avg_loss.items():
+                    stage1_history[k].append(v)
+
+            # Eval every eval_freq epochs, or on the last epoch
+            if (E + 1) % cfg.eval_freq == 0 or (E + 1) == stage1_epochs:
+                if rank == 0:
+                    logger.info("Stage 1 evaluating...")
+                stats = evaluate(
+                    model=fsdp_model,
+                    evaluator=evaluator,
+                    data_loader=eval_dataloader,
+                    rank=rank,
+                    cfg=cfg,
+                    epoch_label=f"s1_{E + 1}",
+                )
+
+                if rank == 0 and stats is not None:
+                    logger.info(
+                        f"--- Stage 1 Eval Epoch: [{E + 1}/{stage1_epochs}] ---\n"
+                        f"    Obj Head Acc: {stats['o_head_acc']:.4f}\n"
+                        f"    Obj Acc:      {stats['o_acc']:.4f}\n"
+                        f"    Attr Head Acc:{stats['a_head_acc']:.4f}\n"
+                        f"    Comp Head Acc:{stats['c_head_acc']:.4f}\n"
+                        f"    loss_obj:     {avg_loss.get('loss_obj', 0):.4f}\n"
+                        f"    loss_bbox:    {avg_loss.get('loss_bbox', 0):.4f}\n"
+                        f"    total_loss:   {avg_loss.get('total_loss', 0):.4f}"
+                    )
+
+                    # Save best Stage 1 checkpoint by o_head_acc (primary Stage 1 metric)
+                    o_head = stats.get('o_head_acc', 0)
+                    if not best_s1_metric or o_head > best_s1_metric.get('o_head_acc', -1):
+                        best_s1_metric = copy.deepcopy(stats)
+                        best_s1_metric['stage1_epoch'] = E
+                        save_model(E, rank, fsdp_model, s1_optimizer, s1_scheduler,
+                                   stage1_history, best_s1_metric, "stage1_best.pth", cfg)
 
         stage1_ckpt_path = os.path.join(
             cfg.output_dir, "checkpoint/C_GQA/close_world/stage1_best.pth")
         if rank == 0:
-            logger.info(f"Stage 1 completed. Best loss: {best_s1_loss:.4f}")
+            best_o_head = best_s1_metric.get('o_head_acc', float('nan'))
+            logger.info(
+                f"Stage 1 completed.\n"
+                f"    Best o_head_acc: {best_o_head:.4f}  "
+                f"(epoch {best_s1_metric.get('stage1_epoch', -1) + 1})\n"
+                f"    Checkpoint:      {stage1_ckpt_path}"
+            )
 
         # Clean up Stage 1
         del fsdp_model, model, criterion, s1_optimizer, s1_scheduler, evaluator
@@ -309,9 +362,7 @@ def main(rank, world_size, cfg):
                 )
 
     # CLIP2 already freezes all CLIP backbone params internally.
-    # visual_finetune_method controls which params are unfrozen (none / partial / lora / lrpm).
-    # CORE-level params (a_attn, a_head, c_head, state_cell, etc.) start trainable by default
-    # and are NOT part of CLIP2, so they are correctly trainable in Stage 2.
+    # CORE-level params start trainable by default — correct for Stage 2.
     if rank == 0:
         n_trainable = sum(p.numel() for p in model.parameters() if p.requires_grad)
         n_total = sum(p.numel() for p in model.parameters())
@@ -336,7 +387,7 @@ def main(rank, world_size, cfg):
         ))
     elif cfg.model_name == "core":
         criterion = CORECriterion(cfg).to(rank)
-        criterion.current_stage = "stage2" if stage1_epochs > 0 else "stage2"
+        criterion.current_stage = "stage2"
     elif cfg.model_name == "cspq":
         criterion = CSPQCriterion(cfg).to(rank)
         criterion.set_attr_type_ids(build_attr_type_ids(

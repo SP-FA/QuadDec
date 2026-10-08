@@ -12,3 +12,4 @@ experiments/
 docs/
 config/ablation/
 scripts/
+.claude/

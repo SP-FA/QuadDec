@@ -50,12 +50,10 @@ core:
   lambda_counterfactual: 0.3
   # Two-stage GQA bbox training (Scheme 3)
   # Set stage1_epochs > 0 to enable automatic Stage 1 → Stage 2 training.
-  # Stage 1: freeze CLIP backbone, train selector+o_attn+o_head+LRPM with bbox DFL.
-  # Stage 2: freeze CLIP backbone, load Stage 1 weights, train full CZSL params.
   stage1_epochs: 30                # 0 = disabled
-  stage1_lr: 0.000025               # Stage 1 learning rate
+  stage1_lr: 0.000003125               # Stage 1 learning rate (higher than Stage 2)
   stage1_weight_decay: 0.00001
-  gqa_scene_graph_dir: "/home/data/GQA/sceneGraphs"
+  gqa_scene_graph_dir: "/home/data/GQA"  # GQA train_sceneGraphs.json / val_sceneGraphs.json
   lambda_bbox: 1.0                  # bbox DFL loss 权重
   bbox_loss_gamma: 2.0              # DFL gamma (focusing parameter)
   bbox_low_threshold: 0.3           # IoA 软标签下阈值
@@ -101,7 +99,7 @@ cef:
 # training
 B: 64
 epochs: 60
-lr: 0.000025
+lr: 0.000003125
 weight_decay: 0.00001
 step_size: 5
 gamma: 0.5
