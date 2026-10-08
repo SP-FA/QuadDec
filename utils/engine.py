@@ -307,9 +307,14 @@ def evaluate(
                     get_viz_path(cfg.output_dir, "vis_sparse_patches"),
                     f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
+                # Stage 1 (ratio=1.0) 时 mask 全选无信息量，score 热力图是关键
+                r0_scores = last_res.get("selector_scores", None)
+                if r0_scores is not None:
+                    r0_scores = r0_scores[-1].cpu()  # [N] 最后一个样本
                 visualize_sparse_patches(
                     image_tensor, mask, cfg.layer_indices,
                     attr_str, obj_str, save_path,
+                    selector_scores=r0_scores,
                 )
                 logger2.info(f"Sparse patch visualization saved to {save_path}")
     else:

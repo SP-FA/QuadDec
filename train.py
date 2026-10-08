@@ -250,17 +250,15 @@ def main(rank, world_size, cfg):
         # --- Stage 1 training loop ---
         if rank == 0:
             logger.info(
-                f"\n{'='*60}\n"
-                f"  Stage 1: Bbox Localization Training\n"
-                f"  Epochs:    {stage1_epochs}\n"
-                f"  Trainable: selector, o_attn, o_head, o_query, LRPM\n"
-                f"  Losses:    loss_obj + λ·loss_bbox (λ={cfg.lambda_bbox})\n"
-                f"  LR:        {cfg.stage1_lr}\n"
-                f"  WD:        {cfg.stage1_weight_decay}\n"
-                f"  Data:      {len(eval_dataset.data_info['train'])} train samples, "
+                f"Stage 1: Bbox Localization Training\n"
+                f"Epochs:    {stage1_epochs}\n"
+                f"Trainable: selector, o_attn, o_head, o_query, LRPM\n"
+                f"Losses:    loss_obj + λ·loss_bbox (λ={cfg.lambda_bbox})\n"
+                f"LR:        {cfg.stage1_lr}\n"
+                f"WD:        {cfg.stage1_weight_decay}\n"
+                f"Data:      {len(eval_dataset.data_info['train'])} train samples, "
                 f"{len(train_dataloader)} batches/epoch\n"
-                f"  GPU B:     {cfg.B // world_size}/GPU × {world_size} GPUs\n"
-                f"{'='*60}"
+                f"GPU B:     {cfg.B // world_size}/GPU × {world_size} GPUs\n"
             )
         stage1_history = defaultdict(list)
         best_s1_metric = {}
