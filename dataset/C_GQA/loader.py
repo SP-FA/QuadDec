@@ -10,6 +10,7 @@ class CGQADataset(DatasetLoader):
     def __init__(self, root, split, ow=False):
         super().__init__(root, split, ow)
         self.gqa_bbox_lookup = None  # set externally for Scheme 3 Stage 1
+        self.gqa_n_layers = 6        # set externally from len(cfg.layer_indices)
 
     def load_data_info(self):
         metas = torch.load(os.path.join(self.root, "annotation/metadata_compositional-split-natural.t7"))
@@ -35,7 +36,7 @@ class CGQADataset(DatasetLoader):
         batch = super().collate_fn(datas)
 
         if self.gqa_bbox_lookup is not None:
-            n_layers = 6  # ViT-B/32 6-layer extraction
+            n_layers = self.gqa_n_layers
             bbox_overlap = []
             has_bbox = []
             for d in datas:

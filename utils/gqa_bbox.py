@@ -64,7 +64,9 @@ class GQABboxLookup:
             (img_w, img_h, bboxes) where:
               img_w, img_h: original image dimensions (pixels).
               bboxes: list of [x1, y1, x2, y2] in original pixel coordinates.
-            If no match, returns (224, 224, []).
+            If scene graph is not found, returns (224, 224, []).
+            If scene graph exists but no object matches, falls back to
+            full-image bbox [[0, 0, width, height]].
         """
         image_id = self.parse_image_id(filename)
         sg = self._get_scene_graph(image_id)
@@ -80,7 +82,12 @@ class GQABboxLookup:
                 x, y, w, h = obj["x"], obj["y"], obj["w"], obj["h"]
                 bboxes.append([x, y, x + w, y + h])
 
-        return sg.get("width", 224), sg.get("height", 224), bboxes
+        w, h = sg.get("width", 224), sg.get("height", 224)
+        if not bboxes:
+            # No object matched: fall back to full-image bbox
+            bboxes = [[0, 0, w, h]]
+
+        return w, h, bboxes
 
     @staticmethod
     def clip_transform_bboxes(bboxes, orig_w, orig_h):
@@ -214,6 +221,11 @@ class GQABboxLookup:
         return single.repeat(n_layers)  # [n_layers * 49]
 
     def has_match(self, filename, obj_name):
-        """Check if the GQA scene graph contains a matching object."""
+        """Check if bbox supervision is available for this sample.
+
+        Returns True when the GQA scene graph exists (specific object match
+        or full-image fallback). Returns False only when the scene graph is
+        not found.
+        """
         _, _, bboxes = self.query(filename, obj_name)
         return len(bboxes) > 0

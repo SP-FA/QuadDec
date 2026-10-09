@@ -198,6 +198,9 @@ def main(rank, world_size, cfg):
         bbox_lookup = GQABboxLookup(gqa_dir)
         train_dataset.gqa_bbox_lookup = bbox_lookup
         eval_dataset.gqa_bbox_lookup = bbox_lookup  # for visualization in stage1_evaluate
+        n_layers = len(cfg.layer_indices)
+        train_dataset.gqa_n_layers = n_layers
+        eval_dataset.gqa_n_layers = n_layers
         if rank == 0:
             logger.info(f"GQA bbox lookup initialized at {gqa_dir}")
 
