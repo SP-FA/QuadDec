@@ -82,20 +82,60 @@ class GQABboxLookup:
 
         return sg.get("width", 224), sg.get("height", 224), bboxes
 
+    @staticmethod
+    def clip_transform_bboxes(bboxes, orig_w, orig_h):
+        """Transform bbox coords from original image → CLIP 224×224 input space.
+
+        CLIP preprocessing: Resize(shorter side → 224, BICUBIC) → CenterCrop(224).
+        This function applies the same geometric transformation to bbox coordinates:
+          s  = 224 / min(orig_w, orig_h)         # unified scale (preserves AR)
+          dx = (s * orig_w - 224) / 2            # center-crop x-offset
+          dy = (s * orig_h - 224) / 2            # center-crop y-offset
+          x' = x * s - dx,  y' = y * s - dy
+
+        Bboxes that fall entirely outside the 224×224 crop region are dropped.
+
+        Args:
+            bboxes: list of [x1, y1, x2, y2] in original pixel coordinates.
+            orig_w, orig_h: original image dimensions (pixels).
+
+        Returns:
+            list of [x1, y1, x2, y2] in CLIP 224×224 space (clamped to [0, 224]).
+        """
+        clip_size = 224.0
+        s = clip_size / min(orig_w, orig_h)      # shorter side → 224
+        dx = (s * orig_w - clip_size) / 2.0       # center-crop x-offset
+        dy = (s * orig_h - clip_size) / 2.0       # center-crop y-offset
+        result = []
+        for bx1, by1, bx2, by2 in bboxes:
+            cx1 = max(0.0, bx1 * s - dx)
+            cy1 = max(0.0, by1 * s - dy)
+            cx2 = min(clip_size, bx2 * s - dx)
+            cy2 = min(clip_size, by2 * s - dy)
+            if cx1 < cx2 and cy1 < cy2:
+                result.append([cx1, cy1, cx2, cy2])
+        return result
+
+    def query_clip_bboxes(self, filename, obj_name):
+        """query() → clip_transform_bboxes() in one step.
+
+        Returns:
+            list of [x1, y1, x2, y2] in CLIP 224×224 space.
+        """
+        orig_w, orig_h, bboxes = self.query(filename, obj_name)
+        return self.clip_transform_bboxes(bboxes, orig_w, orig_h)
+
     def bbox_to_overlap_mask(
         self, bboxes, orig_w, orig_h, grid=7,
         low_threshold=0.3, high_threshold=0.7,
     ):
         """Convert bbox list to a patch overlap mask with soft labels.
 
-        Bbox coordinates (in original image pixels) are scaled proportionally
-        to the CLIP input size (224×224).  This approximates the standard
-        CLIP preprocessing (resize + center-crop) while remaining simple and
-        sufficient for selector localization training.
-
-        For each bbox, computes the Intersection-over-Area (IoA) with each
-        grid cell — i.e., what fraction of the cell area overlaps the bbox.
-        When multiple bboxes match, the max IoA is taken per cell.
+        Applies the same geometric transform as CLIP preprocessing
+        (Resize shorter→224 + CenterCrop) to bbox coordinates, then computes
+        the Intersection-over-Area (IoA) of each transformed bbox with each
+        ViT grid cell in CLIP 224×224 space.  When multiple bboxes match,
+        the max IoA is taken per cell.
 
         Soft labels:
           IoA < low_threshold  → 0
@@ -117,11 +157,11 @@ class GQABboxLookup:
         cell_h = clip_size / grid  # 32.0
         cell_area = cell_w * cell_h
 
-        scale_x = clip_size / max(orig_w, 1)
-        scale_y = clip_size / max(orig_h, 1)
+        # Transform bbox coordinates to CLIP 224×224 space (resize + center-crop)
+        clip_bboxes = self.clip_transform_bboxes(bboxes, orig_w, orig_h)
 
         overlap = torch.zeros(grid * grid)
-        if not bboxes:
+        if not clip_bboxes:
             return overlap
 
         for gi in range(grid):
@@ -133,18 +173,12 @@ class GQABboxLookup:
                 cy2 = cy1 + cell_h
 
                 max_iou = 0.0
-                for bx1, by1, bx2, by2 in bboxes:
-                    # Scale bbox to CLIP 224×224 space
-                    sbx1 = bx1 * scale_x
-                    sby1 = by1 * scale_y
-                    sbx2 = bx2 * scale_x
-                    sby2 = by2 * scale_y
-
+                for bx1, by1, bx2, by2 in clip_bboxes:
                     # Intersection
-                    ix1 = max(cx1, sbx1)
-                    iy1 = max(cy1, sby1)
-                    ix2 = min(cx2, sbx2)
-                    iy2 = min(cy2, sby2)
+                    ix1 = max(cx1, bx1)
+                    iy1 = max(cy1, by1)
+                    ix2 = min(cx2, bx2)
+                    iy2 = min(cy2, by2)
                     if ix1 < ix2 and iy1 < iy2:
                         inter_area = (ix2 - ix1) * (iy2 - iy1)
                         iou = inter_area / cell_area
@@ -158,7 +192,7 @@ class GQABboxLookup:
                 else:
                     val = (max_iou - low_threshold) / (high_threshold - low_threshold)
 
-                overlap[gi * grid + gj] = val
+                overlap[gj * grid + gi] = val
 
         return overlap
 

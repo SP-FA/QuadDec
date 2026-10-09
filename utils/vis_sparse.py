@@ -163,7 +163,7 @@ def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
                 patch_size, patch_size,
                 linewidth=0,
                 facecolor=color,
-                alpha=0.55,
+                alpha=0.7,
             )
             ax.add_patch(rect)
 
