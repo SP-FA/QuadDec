@@ -207,7 +207,7 @@ class CORE(nn.Module):
         epsilon = self.c_head(c_feat)
         return torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1)
 
-    def forward(self, batch, return_attention=False):
+    def forward(self, batch, return_attention=False, verbose=False):
         image = batch["image"].to(next(self.parameters()).device)
         img_cls, img_feat, p_a, p_o = self.backbone.encode_image(
             image.type(self.backbone.dtype), return_prompts=True
@@ -245,9 +245,9 @@ class CORE(nn.Module):
                 "output_v": self._build_output([evidence], o_feat, img_cls, img_cls),
                 "patch_masks": torch.stack([mask], 1),
                 "soft_weights": torch.stack([soft_w], 1) if soft_w is not None else None,
-                "ao_fusion_mean": ao_fusion.detach().mean().item(),
-                "ao_fusion_std": ao_fusion.detach().std().item(),
-                "gate_stats": [gs],
+                "ao_fusion_mean": ao_fusion.detach().mean().item() if not verbose else None,
+                "ao_fusion_std": ao_fusion.detach().std().item() if not verbose else None,
+                "gate_stats": [gs] if not verbose else None,
                 "img_feat": img_feat,
                 "selector_scores": scores,
                 "layer_indices": self.layer_indices,
