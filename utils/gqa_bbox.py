@@ -71,7 +71,7 @@ class GQABboxLookup:
         image_id = self.parse_image_id(filename)
         sg = self._get_scene_graph(image_id)
         if sg is None:
-            print(f"[GQABboxLookup] WARNING: scene graph not found for image_id={image_id} (filename={filename})")
+            # print(f"[GQABboxLookup] WARNING: scene graph not found for image_id={image_id} (filename={filename})")
             return 224, 224, []
 
         bboxes = []
@@ -85,7 +85,7 @@ class GQABboxLookup:
 
         w, h = sg.get("width", 224), sg.get("height", 224)
         if not bboxes:
-            print(f"[GQABboxLookup] WARNING: object '{obj_name}' not found in scene graph for image_id={image_id} (filename={filename}), falling back to full-image bbox")
+            # print(f"[GQABboxLookup] WARNING: object '{obj_name}' not found in scene graph for image_id={image_id} (filename={filename}), falling back to full-image bbox")
             bboxes = [[0, 0, w, h]]
         return w, h, bboxes
 
