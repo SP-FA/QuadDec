@@ -299,6 +299,7 @@ def main(rank, world_size, cfg):
                     rank=rank,
                     cfg=cfg,
                     epoch_label=f"s1_{E + 1}",
+                    train_loader=train_dataloader,
                 )
 
                 if rank == 0 and stats is not None:

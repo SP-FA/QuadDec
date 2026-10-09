@@ -71,13 +71,18 @@ def _per_layer_scores(scores: np.ndarray, layer_idx: int, num_layers: int,
 def _draw_bbox(ax: plt.Axes, bboxes: list, linewidth: float = 2.0):
     """在 cell 上叠加 GQA bbox 绿色矩形框。
 
+    CLIP bbox 坐标 y 是从上往下量的（y=0 = image top）。
+    matplotlib imshow 默认 origin='upper'，y 轴也是从上往下，
+    但 Rectangle 的 (x, y) 是左下角坐标（y 从下往上）。
+    因此需要 y = IMAGE_SIZE - y2 翻转。
+
     Args:
         ax: matplotlib Axes
         bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 pixel coords（已缩放）。
     """
     for bx1, by1, bx2, by2 in bboxes:
         rect = mpatches.Rectangle(
-            (bx1, by1), bx2 - bx1, by2 - by1,
+            (bx1, IMAGE_SIZE - by2), bx2 - bx1, by2 - by1,
             linewidth=linewidth,
             edgecolor="#00ff00",
             facecolor="none",
@@ -168,6 +173,25 @@ def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
             ax.add_patch(rect)
 
 
+def _draw_score_row(axes, row_idx, image, scores_np, bboxes, num_layers,
+                    grid, patch_size, vmin, vmax):
+    """绘制一行 score 热力图（所有 layer 列）。
+
+    Args:
+        axes: 整个 subplots 数组
+        row_idx: 当前行索引
+        image: HWC uint8 图像
+        scores_np: [total_patches] float32 numpy 数组
+        bboxes: list of [x1, y1, x2, y2] for bbox overlay
+        num_layers, grid, patch_size, vmin, vmax: 通用参数
+    """
+    for l in range(num_layers):
+        ax = axes[row_idx, l]
+        layer_scores = _per_layer_scores(scores_np, l, num_layers, grid)
+        _draw_score_cell(ax, image, layer_scores, grid, patch_size, vmin, vmax)
+        _draw_bbox(ax, bboxes)
+
+
 def visualize_sparse_patches(
     image_tensor: torch.Tensor,
     patch_masks: torch.Tensor,
@@ -177,6 +201,12 @@ def visualize_sparse_patches(
     save_path: str,
     selector_scores: torch.Tensor = None,
     bboxes: list = None,
+    # --- 可选的 train 样本 ---
+    train_image_tensor: torch.Tensor = None,
+    train_selector_scores: torch.Tensor = None,
+    train_bboxes: list = None,
+    train_attr_str: str = "",
+    train_obj_str: str = "",
 ):
     """生成并保存 sparse patch 选择可视化图。
 
@@ -185,22 +215,24 @@ def visualize_sparse_patches(
     ViT-B/32 → 7×7, ViT-L/14 → 14×14.
 
     Args:
-        image_tensor: [3, 224, 224] 归一化后的图像张量
+        image_tensor: [3, 224, 224] 归一化后的 val 图像张量
         patch_masks: [rounds, total_patches] boolean mask（可选）。
             提供时绘制 mask 选择行（Stage 2 top-k 选择）。
-            None 时只绘制 score 热力图（Stage 1 全选无信息量）。
+            None 时只绘制 score 热力图。
         layer_indices: 特征层索引列表，如 [1, 2, 3, -3, -2, -1]
-        attr_str: 属性名称
-        obj_str: 物体名称
+        attr_str: val 属性名称
+        obj_str: val 物体名称
         save_path: 输出图片路径
-        selector_scores: [total_patches] float32 原始 selector logits（可选）。
-            提供时绘制 coolwarm 热力图行（0=白, 负=蓝/背景, 正=红/前景）。
-            至少需要 patch_masks 或 selector_scores 之一非 None。
-        bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 pixel coords（可选）。
-            提供时在所有 cell 上叠加绿色 GQA bbox 矩形框。
+        selector_scores: [total_patches] float32 selector logits（val 样本）。
+        bboxes: val GQA bbox in CLIP 224×224 space.
+        train_image_tensor: 可选，train 样本图像
+        train_selector_scores: 可选，train 样本 selector scores
+        train_bboxes: 可选，train 样本 bbox
+        train_attr_str, train_obj_str: 可选，train 样本 GT 标签
     """
     draw_mask = patch_masks is not None
     draw_score = selector_scores is not None
+    has_train = train_selector_scores is not None
     if not draw_mask and not draw_score:
         raise ValueError("至少需要 patch_masks 或 selector_scores 之一非 None")
 
@@ -241,8 +273,24 @@ def visualize_sparse_patches(
                 union = union | sb
             coverage = intersection.sum() / max(union.sum(), 1)
 
-    # --- 布局：mask 行（可选）+ score 行（可选） ---
-    n_rows = (rounds if draw_mask else 0) + (1 if draw_score else 0)
+    # --- 全局 vmin/vmax（train 和 val 共用，保证颜色可比） ---
+    all_scores_list = []
+    if draw_score:
+        all_scores_list.append(selector_scores.detach().cpu().float().numpy())
+    if has_train:
+        all_scores_list.append(train_selector_scores.detach().cpu().float().numpy())
+    if all_scores_list:
+        all_scores = np.concatenate(all_scores_list)
+        global_vmax = max(abs(all_scores.min()), abs(all_scores.max()))
+        global_vmin = -global_vmax if global_vmax > 0 else -1.0
+        global_vmax = global_vmax if global_vmax > 0 else 1.0
+    else:
+        global_vmin, global_vmax = -1.0, 1.0
+
+    # --- 布局 ---
+    mask_rows = rounds if draw_mask else 0
+    score_rows = (1 if draw_score else 0) + (1 if has_train else 0)
+    n_rows = mask_rows + score_rows
     fig, axes = plt.subplots(
         n_rows, num_layers,
         figsize=(2.5 * num_layers, 2.5 * n_rows),
@@ -252,33 +300,44 @@ def visualize_sparse_patches(
     row_idx = 0
 
     # --- mask 选择行 ---
-    draw_bboxes = bboxes if bboxes else []
+    draw_bboxes_val = bboxes if bboxes else []
     if draw_mask:
         for r in range(rounds):
             for l in range(num_layers):
                 ax = axes[row_idx + r, l]
                 layer_mask = _per_layer_mask(patch_masks[r], l, num_layers, grid)
                 _draw_cell(ax, image, layer_mask, grid, patch_size)
-                _draw_bbox(ax, draw_bboxes)
+                _draw_bbox(ax, draw_bboxes_val)
             axes[row_idx + r, 0].set_ylabel(
                 f"Round {r + 1}", fontsize=10, fontweight="bold",
                 rotation=0, labelpad=20, va="center",
             )
         row_idx += rounds
 
-    # --- selector scores 热力图 ---
+    # --- train score 热力图行 ---
+    if has_train:
+        train_image = _denormalize(train_image_tensor)
+        train_scores_np = train_selector_scores.detach().cpu().float().numpy()
+        train_draw_bboxes = train_bboxes if train_bboxes else []
+        _draw_score_row(axes, row_idx, train_image, train_scores_np,
+                        train_draw_bboxes, num_layers, grid, patch_size,
+                        global_vmin, global_vmax)
+        train_label = f"Train: {train_attr_str} {train_obj_str}"
+        axes[row_idx, 0].set_ylabel(
+            train_label, fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
+
+    # --- val score 热力图行 ---
     if draw_score:
         scores_np = selector_scores.detach().cpu().float().numpy()
-        vmax = max(abs(scores_np.min()), abs(scores_np.max()))
-        vmin = -vmax if vmax > 0 else -1.0
-        vmax = vmax if vmax > 0 else 1.0
-        for l in range(num_layers):
-            ax = axes[row_idx, l]
-            layer_scores = _per_layer_scores(scores_np, l, num_layers, grid)
-            _draw_score_cell(ax, image, layer_scores, grid, patch_size, vmin, vmax)
-            _draw_bbox(ax, draw_bboxes)
+        _draw_score_row(axes, row_idx, image, scores_np,
+                        draw_bboxes_val, num_layers, grid, patch_size,
+                        global_vmin, global_vmax)
+        val_label = f"Val: {attr_str} {obj_str}"
         axes[row_idx, 0].set_ylabel(
-            "Scores", fontsize=10, fontweight="bold",
+            val_label, fontsize=10, fontweight="bold",
             rotation=0, labelpad=20, va="center",
         )
 
@@ -286,13 +345,17 @@ def visualize_sparse_patches(
     for l in range(num_layers):
         axes[0, l].set_title(f"L{layer_indices[l]}", fontsize=11)
 
-    # 底部文字：GT + 覆盖率（仅 mask 模式）+ score 范围（仅 score 模式）
-    bottom_parts = [f"GT: {attr_str} {obj_str}"]
+    # 底部文字
+    bottom_parts = []
+    if has_train:
+        bottom_parts.append(f"Train GT: {train_attr_str} {train_obj_str}")
+    if draw_score:
+        bottom_parts.append(f"Val GT: {attr_str} {obj_str}")
     if draw_mask:
         bottom_parts.append(f"Coverage: {coverage:.1%}")
-    if draw_score:
-        scores_np = selector_scores.detach().cpu().float().numpy()
-        smin, smax = float(scores_np.min()), float(scores_np.max())
+    if all_scores_list:
+        smin = float(all_scores.min())
+        smax = float(all_scores.max())
         bottom_parts.append(f"Score (logit): [{smin:.2f}, {smax:.2f}]")
     fig.text(0.5, 0.01, "    |    ".join(bottom_parts),
              ha="center", va="bottom", fontsize=11, family="monospace")

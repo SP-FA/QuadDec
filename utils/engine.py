@@ -329,12 +329,17 @@ def stage1_evaluate(
     rank,
     cfg,
     epoch_label="s1",
+    train_loader=None,
 ):
     """Stage 1 lightweight evaluation: only compute o_head_acc.
 
     Skips the full CZSL metric pipeline (AUC, HM, Seen, Unseen, etc.)
     since attribute and composition heads are frozen/untrained in Stage 1.
     Still generates sparse patch visualizations.
+
+    Args:
+        train_loader: optional train DataLoader.  If provided, one train
+            sample is drawn and visualized alongside the val sample.
     """
     model.eval()
     num_batches = len(data_loader)
@@ -397,6 +402,18 @@ def stage1_evaluate(
 
     elapsed = logger2.stop_timer(rank, "eval time")
 
+    # --- Train 样本采集（所有 rank 参与，DistributedSampler 要求） ---
+    train_batch = None
+    train_res = None
+    if train_loader is not None:
+        try:
+            train_batch = next(iter(train_loader))
+        except StopIteration:
+            pass
+        if train_batch is not None:
+            with torch.no_grad():
+                train_res = model(train_batch)
+
     if rank == 0:
         all_logits_o = torch.cat(all_logits_o, dim=0)
         all_obj_labels = torch.cat(all_obj_labels, dim=0).to(all_logits_o.device)
@@ -411,37 +428,59 @@ def stage1_evaluate(
             f"    Obj Head Acc: {stats['o_head_acc']:.4f}"
         )
 
-        # --- SparsePatchSelector 可视化（Stage 1：仅 score 热力图，无 mask） ---
+        # --- SparsePatchSelector 可视化（train + val 双样本） ---
         if last_batch is not None and last_res is not None:
             r0_scores = last_res.get("selector_scores", None)
             if r0_scores is not None:
-                image_tensor = last_batch["image"][-1]
-                r0_scores = r0_scores[-1].cpu()
+                # --- Val 样本数据 ---
+                val_image = last_batch["image"][-1]
+                val_scores = r0_scores[-1].cpu()
                 attr_id = last_batch["attr_label"][-1].item()
                 obj_id = last_batch["obj_label"][-1].item()
                 vocab = evaluator.data.vocab
-                attr_str = vocab["attr"]["id2str"][attr_id]
-                obj_str = vocab["obj"]["id2str"][obj_id]
+                val_attr = vocab["attr"]["id2str"][attr_id]
+                val_obj = vocab["obj"]["id2str"][obj_id]
                 save_path = os.path.join(
                     get_viz_path(cfg.output_dir, "vis_sparse_patches"),
                     f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
 
-                # --- GQA bbox 查询（用于绘制 ground truth 框） ---
-                bboxes = None
+                # --- Val bbox 查询 ---
+                val_bboxes = None
                 bbox_lookup = getattr(evaluator.data, "gqa_bbox_lookup", None)
                 if bbox_lookup is not None:
-                    img_paths = last_batch.get("image_paths", None)
+                    img_paths = last_batch.get("image_paths")
                     if img_paths is not None:
-                        bboxes = bbox_lookup.query_clip_bboxes(
-                            img_paths[-1], obj_str,
-                        )
+                        val_bboxes = bbox_lookup.query_clip_bboxes(img_paths[-1], val_obj)
+
+                # --- Train 样本数据（已在所有 rank 上前向过） ---
+                train_kw = {}
+                if train_batch is not None and train_res is not None:
+                    t_scores = train_res.get("selector_scores")
+                    if t_scores is not None:
+                        train_img = train_batch["image"][-1]
+                        t_scores = t_scores[-1].cpu()
+                        t_a_id = train_batch["attr_label"][-1].item()
+                        t_o_id = train_batch["obj_label"][-1].item()
+                        train_kw = {
+                            "train_image_tensor": train_img,
+                            "train_selector_scores": t_scores,
+                            "train_attr_str": vocab["attr"]["id2str"][t_a_id],
+                            "train_obj_str": vocab["obj"]["id2str"][t_o_id],
+                        }
+                        if bbox_lookup is not None:
+                            t_paths = train_batch.get("image_paths")
+                            if t_paths is not None:
+                                train_kw["train_bboxes"] = bbox_lookup.query_clip_bboxes(
+                                    t_paths[-1], train_kw["train_obj_str"],
+                                )
 
                 visualize_sparse_patches(
-                    image_tensor, None, cfg.layer_indices,
-                    attr_str, obj_str, save_path,
-                    selector_scores=r0_scores,
-                    bboxes=bboxes,
+                    val_image, None, cfg.layer_indices,
+                    val_attr, val_obj, save_path,
+                    selector_scores=val_scores,
+                    bboxes=val_bboxes,
+                    **train_kw,
                 )
                 logger2.info(f"Sparse patch visualization saved to {save_path}")
     else:
