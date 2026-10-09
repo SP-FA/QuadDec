@@ -71,14 +71,19 @@ def _per_layer_scores(scores: np.ndarray, layer_idx: int, num_layers: int,
 def _draw_bbox(ax: plt.Axes, bboxes: list, linewidth: float = 2.0):
     """在 cell 上叠加 GQA bbox 绿色矩形框。
 
+    CLIP bbox 坐标 y 是从上往下量的（y=0 = image top）。
+    imshow 使用 origin='upper' + extent=(0, 224, 224, 0) 后，
+    data_y=224 对应图像顶部、data_y=0 对应图像底部。
+    Rectangle 的 (x,y) 是左下角 → y = IMAGE_SIZE - y2 翻转。
+
     Args:
         ax: matplotlib Axes
         bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 pixel coords（已缩放）。
     """
     for bx1, by1, bx2, by2 in bboxes:
-        print(f"绘制 bbox: ({bx1:.1f}, {by1:.1f}) → ({bx2:.1f}, {by2:.1f})")
+        print(f"Overlay bbox: ({bx1:.1f}, {by1:.1f}, {bx2:.1f}, {by2:.1f})")
         rect = mpatches.Rectangle(
-            (bx1, by2), bx2 - bx1, by2 - by1,
+            (bx1, IMAGE_SIZE - by2), bx2 - bx1, by2 - by1,
             linewidth=linewidth,
             edgecolor="#00ff00",
             facecolor="none",
@@ -91,6 +96,12 @@ def _draw_cell(ax: plt.Axes, image: np.ndarray, layer_mask: np.ndarray,
                grid: int, patch_size: int):
     """在单个 cell 上绘制原图 + 网格线 + 选中 patch 高亮。
 
+    使用 extent=(0, IMAGE_SIZE, IMAGE_SIZE, 0) 使 data 坐标与像素边界对齐。
+    配合 origin='upper'：data_y=IMAGE_SIZE=顶部，data_y=0=底部。
+
+    ViT patch 索引 row 0=图像顶部，但 origin='upper' 下 data_y=0=底部，
+    因此 overlay Rectangle 的 y 需翻转：y_pixel = (grid-1-r) * patch_size。
+
     Args:
         ax: matplotlib Axes
         image: HWC uint8 图像
@@ -98,11 +109,11 @@ def _draw_cell(ax: plt.Axes, image: np.ndarray, layer_mask: np.ndarray,
         grid: patch grid 尺寸
         patch_size: 每个 patch 的像素尺寸
     """
-    ax.imshow(image)
+    ax.imshow(image, extent=(0, IMAGE_SIZE, IMAGE_SIZE, 0))
     ax.set_xticks([])
     ax.set_yticks([])
 
-    # 网格线
+    # 网格线（与像素边界对齐）
     for i in range(grid + 1):
         pos = i * patch_size
         ax.axhline(y=pos, color="white", linewidth=0.5, alpha=0.4)
@@ -114,7 +125,7 @@ def _draw_cell(ax: plt.Axes, image: np.ndarray, layer_mask: np.ndarray,
             if not layer_mask[r, c]:
                 continue
             rect = mpatches.Rectangle(
-                (c * patch_size, r * patch_size),
+                (c * patch_size, (grid - 1 - r) * patch_size),
                 patch_size, patch_size,
                 linewidth=0,
                 facecolor="red",
@@ -130,6 +141,9 @@ def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
     使用 coolwarm 发散色条：蓝(低/背景) → 白(0) → 红(高/前景)。
     以 0 为中心做 TwoSlopeNorm，确保背景/前景分化清晰可见。
 
+    imshow extent 与 patch overlay y 坐标均对齐像素边界，
+    并翻转 y 使 ViT row 0（顶部）绘制在 data_y 顶部。
+
     Args:
         ax: matplotlib Axes
         image: HWC uint8 图像
@@ -141,11 +155,11 @@ def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
     """
     import matplotlib.colors as mcolors
 
-    ax.imshow(image)
+    ax.imshow(image, extent=(0, IMAGE_SIZE, IMAGE_SIZE, 0))
     ax.set_xticks([])
     ax.set_yticks([])
 
-    # 网格线
+    # 网格线（与像素边界对齐）
     for i in range(grid + 1):
         pos = i * patch_size
         ax.axhline(y=pos, color="white", linewidth=0.5, alpha=0.5)
@@ -160,7 +174,7 @@ def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
             score = float(layer_scores[r, c])
             color = cmap(norm(score))  # RGBA
             rect = mpatches.Rectangle(
-                (c * patch_size, r * patch_size),
+                (c * patch_size, (grid - 1 - r) * patch_size),
                 patch_size, patch_size,
                 linewidth=0,
                 facecolor=color,
