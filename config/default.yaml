@@ -54,6 +54,7 @@ core:
   stage1_lr: 0.0001               # Stage 1 learning rate (selector/o_attn/o_head from scratch)
   stage1_weight_decay: 0.00001
   gqa_scene_graph_dir: "/home/data/GQA"  # GQA train_sceneGraphs.json / val_sceneGraphs.json
+  vg_data_dir: "/home/spfa/data/VG"          # VG objects_v1_2.json / image_data.json
   lambda_bbox: 10.0                  # bbox DFL loss 权重
   bbox_loss_gamma: 2.0              # DFL gamma (focusing parameter)
   bbox_low_threshold: 0.3           # IoA 软标签下阈值

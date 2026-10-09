@@ -1,9 +1,7 @@
 """SparsePatchSelector 可视化工具。
 
-将每轮 refinement、每层特征图的 patch 选择叠加到原始图像上，
-布局为 L 层（行）× R 轮（列）的网格。
-
-grid 尺寸从数据中动态推导，支持 ViT-B/32 (7×7)、ViT-L/14 (14×14) 等。
+将每轮 refinement、每层特征图的 patch 选择叠加到原始图像上。
+布局：每行最左侧为原图，右侧为各层的纯色 patch + 网格（无底图）。
 """
 from __future__ import annotations
 
@@ -14,6 +12,7 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import matplotlib.patches as mpatches
+import matplotlib.colors as mcolors
 import numpy as np
 import torch
 
@@ -71,19 +70,13 @@ def _per_layer_scores(scores: np.ndarray, layer_idx: int, num_layers: int,
 def _draw_bbox(ax: plt.Axes, bboxes: list, linewidth: float = 2.0):
     """在 cell 上叠加 GQA bbox 绿色矩形框。
 
-    CLIP bbox 坐标 y 是从上往下量的（y=0 = image top）。
-    imshow 使用 origin='upper' + extent=(0, 224, 224, 0) 后，
-    data_y=224 对应图像顶部、data_y=0 对应图像底部。
-    Rectangle 的 (x,y) 是左下角 → y = IMAGE_SIZE - y2 翻转。
-
     Args:
         ax: matplotlib Axes
         bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 pixel coords（已缩放）。
     """
     for bx1, by1, bx2, by2 in bboxes:
-        print(f"Overlay bbox: ({bx1:.1f}, {by1:.1f}, {bx2:.1f}, {by2:.1f})")
         rect = mpatches.Rectangle(
-            (bx1, IMAGE_SIZE - by2), bx2 - bx1, by2 - by1,
+            (bx1, by1), bx2 - bx1, by2 - by1,
             linewidth=linewidth,
             edgecolor="#00ff00",
             facecolor="none",
@@ -92,115 +85,153 @@ def _draw_bbox(ax: plt.Axes, bboxes: list, linewidth: float = 2.0):
         ax.add_patch(rect)
 
 
-def _draw_cell(ax: plt.Axes, image: np.ndarray, layer_mask: np.ndarray,
-               grid: int, patch_size: int):
-    """在单个 cell 上绘制原图 + 网格线 + 选中 patch 高亮。
+# ---- 第一列：原图 cell ----
 
-    使用 extent=(0, IMAGE_SIZE, IMAGE_SIZE, 0) 使 data 坐标与像素边界对齐。
-    配合 origin='upper'：data_y=IMAGE_SIZE=顶部，data_y=0=底部。
-
-    ViT patch 索引 row 0=图像顶部，但 origin='upper' 下 data_y=0=底部，
-    因此 overlay Rectangle 的 y 需翻转：y_pixel = (grid-1-r) * patch_size。
+def _draw_image_cell(ax: plt.Axes, image: np.ndarray, grid: int,
+                     patch_size: int, bboxes: list = None):
+    """原图 + 网格线 + bbox（每行第一列）。
 
     Args:
         ax: matplotlib Axes
         image: HWC uint8 图像
-        layer_mask: [grid, grid] boolean，该层该轮选中的空间位置
         grid: patch grid 尺寸
         patch_size: 每个 patch 的像素尺寸
+        bboxes: 可选，GQA bbox 列表
     """
     ax.imshow(image, extent=(0, IMAGE_SIZE, IMAGE_SIZE, 0))
     ax.set_xticks([])
     ax.set_yticks([])
 
-    # 网格线（与像素边界对齐）
     for i in range(grid + 1):
         pos = i * patch_size
         ax.axhline(y=pos, color="white", linewidth=0.5, alpha=0.4)
         ax.axvline(x=pos, color="white", linewidth=0.5, alpha=0.4)
 
-    # 选中 patch 红色半透明叠加
+    if bboxes:
+        _draw_bbox(ax, bboxes)
+
+
+# ---- 纯色 mask cell（Stage 2 top-k） ----
+
+def _draw_mask_cell(ax: plt.Axes, layer_mask: np.ndarray, grid: int,
+                    patch_size: int):
+    """纯色 mask cell：白底 + 灰色网格 + 选中 patch 红色。
+
+    Args:
+        ax: matplotlib Axes
+        layer_mask: [grid, grid] bool，选中位置
+        grid: patch grid 尺寸
+        patch_size: 每个 patch 的像素尺寸
+    """
+    ax.set_facecolor("white")
+    ax.set_xlim(0, IMAGE_SIZE)
+    ax.set_ylim(0, IMAGE_SIZE)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    for i in range(grid + 1):
+        pos = i * patch_size
+        ax.axhline(y=pos, color="gray", linewidth=0.5, alpha=0.4)
+        ax.axvline(x=pos, color="gray", linewidth=0.5, alpha=0.4)
+
     for r in range(grid):
         for c in range(grid):
             if not layer_mask[r, c]:
                 continue
             rect = mpatches.Rectangle(
-                (c * patch_size, (grid - 1 - r) * patch_size),
+                (c * patch_size, r * patch_size),
                 patch_size, patch_size,
                 linewidth=0,
                 facecolor="red",
-                alpha=0.4,
+                alpha=0.6,
             )
             ax.add_patch(rect)
 
 
-def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
-                     grid: int, patch_size: int, vmin: float, vmax: float):
-    """在单个 cell 上绘制原图 + 网格线 + selector scores 热力图叠加。
+# ---- 纯色 score cell（Stage 1 logit heatmap） ----
 
-    使用 coolwarm 发散色条：蓝(低/背景) → 白(0) → 红(高/前景)。
-    以 0 为中心做 TwoSlopeNorm，确保背景/前景分化清晰可见。
-
-    imshow extent 与 patch overlay y 坐标均对齐像素边界，
-    并翻转 y 使 ViT row 0（顶部）绘制在 data_y 顶部。
+def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
+                     patch_size: int, vmin: float, vmax: float):
+    """纯色 score heatmap cell：白底 + 灰色网格 + coolwarm 热力图。
 
     Args:
         ax: matplotlib Axes
-        image: HWC uint8 图像
-        layer_scores: [grid, grid] float32，原始 selector logit（不经过 sigmoid）
+        layer_scores: [grid, grid] float32，原始 selector logit
         grid: patch grid 尺寸
         patch_size: 每个 patch 的像素尺寸
         vmin: 全局最低 score（用于颜色归一化）
         vmax: 全局最高 score（用于颜色归一化）
     """
-    import matplotlib.colors as mcolors
-
-    ax.imshow(image, extent=(0, IMAGE_SIZE, IMAGE_SIZE, 0))
+    ax.set_facecolor("white")
+    ax.set_xlim(0, IMAGE_SIZE)
+    ax.set_ylim(0, IMAGE_SIZE)
     ax.set_xticks([])
     ax.set_yticks([])
 
-    # 网格线（与像素边界对齐）
     for i in range(grid + 1):
         pos = i * patch_size
-        ax.axhline(y=pos, color="white", linewidth=0.5, alpha=0.5)
-        ax.axvline(x=pos, color="white", linewidth=0.5, alpha=0.5)
+        ax.axhline(y=pos, color="gray", linewidth=0.5, alpha=0.4)
+        ax.axvline(x=pos, color="gray", linewidth=0.5, alpha=0.4)
 
-    # 以 0 为中心的 diverging norm，低分→蓝，0→白，高分→红
     norm = mcolors.TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
     cmap = plt.cm.coolwarm
 
     for r in range(grid):
         for c in range(grid):
             score = float(layer_scores[r, c])
-            color = cmap(norm(score))  # RGBA
+            color = cmap(norm(score))
             rect = mpatches.Rectangle(
-                (c * patch_size, (grid - 1 - r) * patch_size),
+                (c * patch_size, r * patch_size),
                 patch_size, patch_size,
                 linewidth=0,
                 facecolor=color,
-                alpha=0.5,
+                alpha=0.8,
             )
             ax.add_patch(rect)
 
 
-def _draw_score_row(axes, row_idx, image, scores_np, bboxes, num_layers,
-                    grid, patch_size, vmin, vmax):
-    """绘制一行 score 热力图（所有 layer 列）。
+# ---- 行绘制 ----
+
+def _draw_mask_row(axes, row_idx, image, patch_masks, round_idx, bboxes,
+                   num_layers, grid, patch_size):
+    """绘制一行 mask（Stage 2 top-k）：col 0 = 原图，cols 1..L = 各层 mask。
 
     Args:
-        axes: 整个 subplots 数组
+        axes: subplots 数组 [n_rows, num_layers+1]
+        row_idx: 当前行索引
+        image: HWC uint8 图像
+        patch_masks: [rounds, total_patches] boolean
+        round_idx: 当前 round 索引
+        bboxes: GQA bbox 列表
+        num_layers, grid, patch_size: 通用参数
+    """
+    _draw_image_cell(axes[row_idx, 0], image, grid, patch_size, bboxes)
+    for l in range(num_layers):
+        ax = axes[row_idx, l + 1]
+        layer_mask = _per_layer_mask(patch_masks[round_idx], l, num_layers, grid)
+        _draw_mask_cell(ax, layer_mask, grid, patch_size)
+
+
+def _draw_score_row(axes, row_idx, image, scores_np, bboxes, num_layers,
+                    grid, patch_size, vmin, vmax):
+    """绘制一行 score 热力图：col 0 = 原图，cols 1..L = 各层 heatmap。
+
+    Args:
+        axes: subplots 数组 [n_rows, num_layers+1]
         row_idx: 当前行索引
         image: HWC uint8 图像
         scores_np: [total_patches] float32 numpy 数组
-        bboxes: list of [x1, y1, x2, y2] for bbox overlay
+        bboxes: GQA bbox 列表
         num_layers, grid, patch_size, vmin, vmax: 通用参数
     """
+    _draw_image_cell(axes[row_idx, 0], image, grid, patch_size, bboxes)
     for l in range(num_layers):
-        ax = axes[row_idx, l]
+        ax = axes[row_idx, l + 1]
         layer_scores = _per_layer_scores(scores_np, l, num_layers, grid)
-        _draw_score_cell(ax, image, layer_scores, grid, patch_size, vmin, vmax)
-        _draw_bbox(ax, bboxes)
+        _draw_score_cell(ax, layer_scores, grid, patch_size, vmin, vmax)
 
+
+# ---- 主入口 ----
 
 def visualize_sparse_patches(
     image_tensor: torch.Tensor,
@@ -220,15 +251,11 @@ def visualize_sparse_patches(
 ):
     """生成并保存 sparse patch 选择可视化图。
 
-    grid 尺寸从 patch_masks 的总 patch 数和 num_layers 自动推导：
-    grid = sqrt(total_patches / num_layers)
-    ViT-B/32 → 7×7, ViT-L/14 → 14×14.
+    布局：每行 = [原图 | L1 | L2 | ... | LL]，patch 用纯色+网格，无底图。
 
     Args:
         image_tensor: [3, 224, 224] 归一化后的 val 图像张量
         patch_masks: [rounds, total_patches] boolean mask（可选）。
-            提供时绘制 mask 选择行（Stage 2 top-k 选择）。
-            None 时只绘制 score 热力图。
         layer_indices: 特征层索引列表，如 [1, 2, 3, -3, -2, -1]
         attr_str: val 属性名称
         obj_str: val 物体名称
@@ -252,7 +279,7 @@ def visualize_sparse_patches(
     num_layers = len(layer_indices) if layer_indices else total_patches // (7 * 7)
 
     # --- 从数据中动态推导 grid 尺寸 ---
-    pp_layer = total_patches // num_layers  # patches per layer
+    pp_layer = total_patches // num_layers
     grid = int(math.isqrt(pp_layer))
     if grid * grid != pp_layer:
         raise ValueError(
@@ -297,27 +324,25 @@ def visualize_sparse_patches(
     else:
         global_vmin, global_vmax = -1.0, 1.0
 
-    # --- 布局 ---
+    # --- 布局：每行 = 1 原图 + L 层 patch ---
+    n_cols = num_layers + 1
     mask_rows = rounds if draw_mask else 0
     score_rows = (1 if draw_score else 0) + (1 if has_train else 0)
     n_rows = mask_rows + score_rows
     fig, axes = plt.subplots(
-        n_rows, num_layers,
-        figsize=(2.5 * num_layers, 2.5 * n_rows),
+        n_rows, n_cols,
+        figsize=(2.5 * n_cols, 2.5 * n_rows),
         squeeze=False,
     )
 
     row_idx = 0
+    draw_bboxes_val = bboxes if bboxes else []
 
     # --- mask 选择行 ---
-    draw_bboxes_val = bboxes if bboxes else []
     if draw_mask:
         for r in range(rounds):
-            for l in range(num_layers):
-                ax = axes[row_idx + r, l]
-                layer_mask = _per_layer_mask(patch_masks[r], l, num_layers, grid)
-                _draw_cell(ax, image, layer_mask, grid, patch_size)
-                _draw_bbox(ax, draw_bboxes_val)
+            _draw_mask_row(axes, row_idx + r, image, patch_masks, r,
+                           draw_bboxes_val, num_layers, grid, patch_size)
             axes[row_idx + r, 0].set_ylabel(
                 f"Round {r + 1}", fontsize=10, fontweight="bold",
                 rotation=0, labelpad=20, va="center",
@@ -351,9 +376,10 @@ def visualize_sparse_patches(
             rotation=0, labelpad=20, va="center",
         )
 
-    # 列标题：层索引
+    # 列标题
+    axes[0, 0].set_title("Image", fontsize=11)
     for l in range(num_layers):
-        axes[0, l].set_title(f"L{layer_indices[l]}", fontsize=11)
+        axes[0, l + 1].set_title(f"L{layer_indices[l]}", fontsize=11)
 
     # 底部文字
     bottom_parts = []
@@ -370,7 +396,7 @@ def visualize_sparse_patches(
     fig.text(0.5, 0.01, "    |    ".join(bottom_parts),
              ha="center", va="bottom", fontsize=11, family="monospace")
 
-    plt.tight_layout(rect=[0.08, 0.04, 1, 1])
+    plt.tight_layout(rect=[0.06, 0.04, 1, 1])
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, dpi=150, bbox_inches="tight")
     plt.close(fig)

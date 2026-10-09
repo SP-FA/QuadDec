@@ -195,7 +195,8 @@ def main(rank, world_size, cfg):
     if stage1_epochs > 0 and cfg.model_name == "core":
         from utils.gqa_bbox import GQABboxLookup
         gqa_dir = cfg.get("gqa_scene_graph_dir", "/home/data/GQA")
-        bbox_lookup = GQABboxLookup(gqa_dir)
+        vg_dir = cfg.get("vg_data_dir", "/home/spfa/data/VG")
+        bbox_lookup = GQABboxLookup(gqa_scene_graph_dir=gqa_dir, vg_data_dir=vg_dir)
         train_dataset.gqa_bbox_lookup = bbox_lookup
         eval_dataset.gqa_bbox_lookup = bbox_lookup  # for visualization in stage1_evaluate
         n_layers = len(cfg.layer_indices)
