@@ -71,18 +71,14 @@ def _per_layer_scores(scores: np.ndarray, layer_idx: int, num_layers: int,
 def _draw_bbox(ax: plt.Axes, bboxes: list, linewidth: float = 2.0):
     """在 cell 上叠加 GQA bbox 绿色矩形框。
 
-    CLIP bbox 坐标 y 是从上往下量的（y=0 = image top）。
-    matplotlib imshow 默认 origin='upper'，y 轴也是从上往下，
-    但 Rectangle 的 (x, y) 是左下角坐标（y 从下往上）。
-    因此需要 y = IMAGE_SIZE - y2 翻转。
-
     Args:
         ax: matplotlib Axes
         bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 pixel coords（已缩放）。
     """
     for bx1, by1, bx2, by2 in bboxes:
+        print(f"绘制 bbox: ({bx1:.1f}, {by1:.1f}) → ({bx2:.1f}, {by2:.1f})")
         rect = mpatches.Rectangle(
-            (bx1, IMAGE_SIZE - by2), bx2 - bx1, by2 - by1,
+            (bx1, by2), bx2 - bx1, by2 - by1,
             linewidth=linewidth,
             edgecolor="#00ff00",
             facecolor="none",
@@ -168,7 +164,7 @@ def _draw_score_cell(ax: plt.Axes, image: np.ndarray, layer_scores: np.ndarray,
                 patch_size, patch_size,
                 linewidth=0,
                 facecolor=color,
-                alpha=0.7,
+                alpha=0.5,
             )
             ax.add_patch(rect)
 
