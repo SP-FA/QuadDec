@@ -28,7 +28,8 @@ class GQABboxLookup:
     gives better fuzzy-matching coverage for C-GQA object categories.
     """
 
-    def __init__(self, gqa_scene_graph_dir=None, vg_data_dir=None):
+    def __init__(self, gqa_scene_graph_dir=None, vg_data_dir=None,
+                 c_gqa_image_dir="/home/data/C-GQA/images"):
         # ---- GQA ----
         self._sg = {}  # image_id (str) → {width, height, objects: {obj_id: {name, x, y, w, h}}}
         if gqa_scene_graph_dir:
@@ -39,6 +40,12 @@ class GQABboxLookup:
         self._vg_image_dims = {}  # image_id (str) → (width, height)
         if vg_data_dir:
             self._load_vg(vg_data_dir)
+
+        # ---- VG original image path map (for visualization) ----
+        self._vg_image_paths = {}  # image_id (str) → file path (str) or None
+        self._c_gqa_image_dir = c_gqa_image_dir
+        if vg_data_dir:
+            self._build_vg_path_map(vg_data_dir)
 
     # -----------------------------------------------------------------
     #  Loading
@@ -98,6 +105,40 @@ class GQABboxLookup:
             print(f"[GQABboxLookup] VG image dims: {len(self._vg_image_dims):,} images")
         else:
             print(f"[GQABboxLookup] WARNING: VG image_data not found at {image_data_path}")
+
+    def _build_vg_path_map(self, vg_data_dir):
+        """Pre-compute local file paths for VG original images.
+
+        Tries COCO 2017 first (coco_id field), which covers ~48% of VG images.
+        Flickr30k is stored locally but VG flickr_id values don't match
+        Flickr30k filenames, so they are skipped.
+        """
+        image_data_path = os.path.join(vg_data_dir, "image_data.json")
+        if not os.path.exists(image_data_path):
+            return
+        with open(image_data_path, 'r') as f:
+            img_data = json.load(f)
+
+        coco_splits = ["train2017", "val2017", "test2017"]
+        coco_root = "/home/data/coco_2017"
+        found = 0
+
+        for item in img_data:
+            image_id = str(item["image_id"])
+            coco_id = item.get("coco_id")
+            if coco_id is not None:
+                for split in coco_splits:
+                    path = os.path.join(coco_root, split, f"{coco_id:012d}.jpg")
+                    if os.path.exists(path):
+                        self._vg_image_paths[image_id] = path
+                        found += 1
+                        break
+                else:
+                    self._vg_image_paths[image_id] = None
+            else:
+                self._vg_image_paths[image_id] = None
+
+        print(f"[GQABboxLookup] VG image paths: {found:,}/{len(img_data):,} findable on disk")
 
     # -----------------------------------------------------------------
     #  Helpers
@@ -279,6 +320,43 @@ class GQABboxLookup:
     #  Query
     # -----------------------------------------------------------------
 
+    def _match_raw(self, image_id, obj_name_lower):
+        """Look up object bboxes in full-image (VG original) coordinates.
+
+        No crop offset is applied.  Returns both VG and GQA matches.
+
+        Returns:
+            (vg_bboxes, gqa_bboxes, vg_dims, gqa_dims) where each bboxes
+            list is [[x1, y1, x2, y2], ...] and dims is (w, h) or None.
+        """
+        vg_bboxes = []
+        vg_dims = None
+
+        # ---- VG ----
+        vg_objs = self._vg_objects.get(image_id)
+        if vg_objs:
+            for obj in vg_objs:
+                names = obj.get("names", [])
+                if self._fuzzy_match(names, obj_name_lower):
+                    x, y, w, h = obj["x"], obj["y"], obj["w"], obj["h"]
+                    vg_bboxes.append([x, y, x + w, y + h])
+            if vg_bboxes:
+                vg_dims = self._vg_image_dims.get(image_id, (224, 224))
+
+        # ---- GQA ----
+        gqa_bboxes = []
+        gqa_dims = None
+        sg = self._get_scene_graph(image_id)
+        if sg is not None:
+            for obj_id, obj in sg.get("objects", {}).items():
+                name = obj.get("name", "")
+                if self._fuzzy_match([name], obj_name_lower):
+                    x, y, w, h = obj["x"], obj["y"], obj["w"], obj["h"]
+                    gqa_bboxes.append([x, y, x + w, y + h])
+            gqa_dims = (sg.get("width", 224), sg.get("height", 224))
+
+        return vg_bboxes, gqa_bboxes, vg_dims, gqa_dims
+
     def query(self, filename, obj_name):
         """Look up bboxes for a given object in an image.
 
@@ -310,41 +388,29 @@ class GQABboxLookup:
             pass
 
         # ---- 1. Try VG (synonym-rich, more objects) ----
-        vg_objs = self._vg_objects.get(image_id)
-        if vg_objs:
-            bboxes = []
-            for obj in vg_objs:
-                names = obj.get("names", [])
-                if self._fuzzy_match(names, obj_name_lower):
-                    x, y, w, h = obj["x"], obj["y"], obj["w"], obj["h"]
-                    bboxes.append([x, y, x + w, y + h])
-
-            if bboxes:
-                w, h = self._vg_image_dims.get(image_id, (224, 224))
-                if crop_origin:
-                    bboxes = self._offset_bboxes(bboxes, crop_origin)
-                    w, h = crop_origin[2], crop_origin[3]
-                if bboxes:
-                    return w, h, bboxes
+        vg_bboxes, _, vg_dims, _ = self._match_raw(image_id, obj_name_lower)
+        if vg_bboxes and vg_dims:
+            w, h = vg_dims
+            if crop_origin:
+                vg_bboxes = self._offset_bboxes(vg_bboxes, crop_origin)
+                w, h = crop_origin[2], crop_origin[3]
+            if vg_bboxes:
+                return w, h, vg_bboxes
 
         # ---- 2. Try GQA (existing source) ----
+        _, gqa_bboxes, _, gqa_dims = self._match_raw(image_id, obj_name_lower)
+        if gqa_bboxes and gqa_dims:
+            w, h = gqa_dims
+            if crop_origin:
+                gqa_bboxes = self._offset_bboxes(gqa_bboxes, crop_origin)
+                w, h = crop_origin[2], crop_origin[3]
+            if gqa_bboxes:
+                return w, h, gqa_bboxes
+
+        # ---- 2b. GQA scene graph exists but no object match → full-image bbox ----
         sg = self._get_scene_graph(image_id)
         if sg is not None:
-            bboxes = []
-            for obj_id, obj in sg.get("objects", {}).items():
-                name = obj.get("name", "")
-                if self._fuzzy_match([name], obj_name_lower):
-                    x, y, w, h = obj["x"], obj["y"], obj["w"], obj["h"]
-                    bboxes.append([x, y, x + w, y + h])
-
-            w, h = sg.get("width", 224), sg.get("height", 224)
-            if bboxes:
-                if crop_origin:
-                    bboxes = self._offset_bboxes(bboxes, crop_origin)
-                    w, h = crop_origin[2], crop_origin[3]
-                if bboxes:
-                    return w, h, bboxes
-            # GQA scene graph exists but no object match → full-image bbox
+            w, h = (sg.get("width", 224), sg.get("height", 224))
             if crop_origin:
                 w, h = crop_origin[2], crop_origin[3]
             return w, h, [[0, 0, w, h]]
@@ -472,6 +538,51 @@ class GQABboxLookup:
         """
         orig_w, orig_h, bboxes = self.query(filename, obj_name)
         return self.clip_transform_bboxes(bboxes, orig_w, orig_h)
+
+    def query_all(self, filename, obj_name):
+        """Return bboxes in all 3 coordinate systems + image paths.
+
+        One-stop query for visualization: provides VG original, crop-local,
+        and CLIP 224×224 bboxes, along with image file paths.
+
+        Returns:
+            dict with keys:
+              'crop_image_path': str — C-GQA raw crop file path.
+              'vg_image_path': str | None — VG original image path or None.
+              'vg_bboxes': list — [x1,y1,x2,y2] in VG original pixel coords.
+              'crop_bboxes': list — [x1,y1,x2,y2] in crop-local pixel coords.
+              'clip_bboxes': list — [x1,y1,x2,y2] in CLIP 224×224 space.
+              'crop_dims': (w, h) — raw crop width, height.
+              'vg_dims': (w, h) — VG original image width, height.
+        """
+        image_id = self.parse_image_id(filename)
+        obj_name_lower = obj_name.lower().strip()
+
+        # 1. VG bboxes in full-image coords (pre-offset)
+        vg_bboxes, gqa_bboxes, vg_dims, gqa_dims = (
+            self._match_raw(image_id, obj_name_lower)
+        )
+        # Merge VG + GQA, VG preferred for dims
+        all_vg_bboxes = vg_bboxes + gqa_bboxes
+        vg_img_dims = vg_dims or gqa_dims or (224, 224)
+
+        # 2. Crop-local bboxes + clip bboxes (via existing pipeline)
+        crop_w, crop_h, crop_bboxes = self.query(filename, obj_name)
+        clip_bboxes = self.clip_transform_bboxes(crop_bboxes, crop_w, crop_h)
+
+        # 3. Image paths
+        crop_path = os.path.join(self._c_gqa_image_dir, os.path.basename(filename))
+        vg_path = self._vg_image_paths.get(image_id)
+
+        return {
+            'crop_image_path': crop_path,
+            'vg_image_path': vg_path,
+            'vg_bboxes': all_vg_bboxes,
+            'crop_bboxes': crop_bboxes,
+            'clip_bboxes': clip_bboxes,
+            'crop_dims': (crop_w, crop_h),
+            'vg_dims': vg_img_dims,
+        }
 
     # -----------------------------------------------------------------
     #  Overlap mask

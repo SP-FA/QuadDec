@@ -311,10 +311,29 @@ def evaluate(
                 r0_scores = last_res.get("selector_scores", None)
                 if r0_scores is not None:
                     r0_scores = r0_scores[-1].cpu()  # [N] 最后一个样本
+
+                # --- bbox 查询 (C-GQA only) ---
+                viz_kwargs = {}
+                bbox_lookup = getattr(evaluator.data, "gqa_bbox_lookup", None)
+                if bbox_lookup is not None:
+                    img_paths = last_batch.get("image_paths")
+                    if img_paths is not None:
+                        info = bbox_lookup.query_all(img_paths[-1], obj_str)
+                        viz_kwargs = {
+                            "bboxes": info["clip_bboxes"],
+                            "vg_image_path": info["vg_image_path"],
+                            "vg_bboxes": info["vg_bboxes"],
+                            "vg_dims": info["vg_dims"],
+                            "crop_image_path": info["crop_image_path"],
+                            "crop_bboxes": info["crop_bboxes"],
+                            "crop_dims": info["crop_dims"],
+                        }
+
                 visualize_sparse_patches(
                     image_tensor, mask, cfg.layer_indices,
                     attr_str, obj_str, save_path,
                     selector_scores=r0_scores,
+                    **viz_kwargs,
                 )
                 logger2.info(f"Sparse patch visualization saved to {save_path}")
     else:
@@ -445,13 +464,22 @@ def stage1_evaluate(
                     f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
 
-                # --- Val bbox 查询 ---
-                val_bboxes = None
+                # --- Val bbox 查询 (C-GQA only) ---
+                val_viz = {}
                 bbox_lookup = getattr(evaluator.data, "gqa_bbox_lookup", None)
                 if bbox_lookup is not None:
                     img_paths = last_batch.get("image_paths")
                     if img_paths is not None:
-                        val_bboxes = bbox_lookup.query_clip_bboxes(img_paths[-1], val_obj)
+                        info = bbox_lookup.query_all(img_paths[-1], val_obj)
+                        val_viz = {
+                            "bboxes": info["clip_bboxes"],
+                            "vg_image_path": info["vg_image_path"],
+                            "vg_bboxes": info["vg_bboxes"],
+                            "vg_dims": info["vg_dims"],
+                            "crop_image_path": info["crop_image_path"],
+                            "crop_bboxes": info["crop_bboxes"],
+                            "crop_dims": info["crop_dims"],
+                        }
 
                 # --- Train 样本数据（已在所有 rank 上前向过） ---
                 train_kw = {}
@@ -471,9 +499,10 @@ def stage1_evaluate(
                         if bbox_lookup is not None:
                             t_paths = train_batch.get("image_paths")
                             if t_paths is not None:
-                                t_bboxes = bbox_lookup.query_clip_bboxes(
+                                t_info = bbox_lookup.query_all(
                                     t_paths[-1], train_kw["train_obj_str"],
                                 )
+                                t_bboxes = t_info["clip_bboxes"]
                                 # Apply the same augmentations that were used on the train image
                                 t_aug_list = train_batch.get("aug")
                                 if t_aug_list and t_bboxes:
@@ -484,12 +513,18 @@ def stage1_evaluate(
                                         angle=t_aug.get("rotate", 0.0),
                                     )
                                 train_kw["train_bboxes"] = t_bboxes
+                                train_kw["train_vg_image_path"] = t_info["vg_image_path"]
+                                train_kw["train_vg_bboxes"] = t_info["vg_bboxes"]
+                                train_kw["train_vg_dims"] = t_info["vg_dims"]
+                                train_kw["train_crop_image_path"] = t_info["crop_image_path"]
+                                train_kw["train_crop_bboxes"] = t_info["crop_bboxes"]
+                                train_kw["train_crop_dims"] = t_info["crop_dims"]
 
                 visualize_sparse_patches(
                     val_image, None, cfg.layer_indices,
                     val_attr, val_obj, save_path,
                     selector_scores=val_scores,
-                    bboxes=val_bboxes,
+                    **val_viz,
                     **train_kw,
                 )
                 logger2.info(f"Sparse patch visualization saved to {save_path}")
