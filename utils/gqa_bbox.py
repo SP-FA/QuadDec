@@ -164,13 +164,27 @@ class GQABboxLookup:
     }
 
     # C-GQA label → VG/GQA name aliases (hypernyms, common synonyms)
+    # 从 val 全量样本统计的 label↔crop 名称不匹配对 (92 cases)，确保模糊匹配覆盖。
     _ALIASES = {
+        # hypernyms: C-GQA uses general term, VG/GQA uses specific instances
         'person': ['man', 'men', 'woman', 'women', 'boy', 'girl',
                     'guy', 'lady', 'child', 'children'],
         'people': ['man', 'men', 'woman', 'women', 'boy', 'girl',
                     'guy', 'lady', 'child', 'children'],
         'ground': ['floor', 'grass', 'dirt', 'pavement', 'road', 'sidewalk'],
-        'clothing': ['shirt', 'pants', 'jacket', 'dress', 'coat', 'sweater'],
+        # synonyms / alternative names (verified on val set)
+        'motorcycle': ['bike', 'motorbike', 'motor bike', 'scooter'],
+        'couch': ['sofa', 'loveseat', 'settee'],
+        'sidewalk': ['pavement', 'walkway', 'footpath'],
+        'roof': ['ceiling', 'rooftop'],
+        'carpet': ['rug', 'mat', 'floor mat'],
+        'toilet': ['bathroom', 'restroom', 'lavatory'],
+        'cable': ['wire', 'wires', 'cord', 'cords'],
+        'tag': ['label', 'sticker'],
+        'curtain': ['drape', 'drapes', 'curtains', 'drapery'],
+        'child': ['baby', 'infant', 'toddler', 'kid', 'kids'],
+        'shop': ['store', 'boutique', 'market'],
+        'flower': ['blossom', 'blossoms', 'bloom', 'petal'],
     }
 
     @classmethod

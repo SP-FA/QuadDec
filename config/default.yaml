@@ -186,6 +186,6 @@ eval_freq: 5  # training 阶段多少个 epcoh eval 一次
 
 a_infer_weight: 1.0
 o_infer_weight: 1.0
-c_infer_weight: 1.0
+c_infer_weight: 0.1
 
 checkpoint: "./output/checkpoint/checkpoint_epoch_39.pth"
