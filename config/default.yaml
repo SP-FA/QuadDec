@@ -51,7 +51,7 @@ core:
   # Two-stage GQA bbox training (Scheme 3)
   # Set stage1_epochs > 0 to enable automatic Stage 1 → Stage 2 training.
   stage1_epochs: 20                # 0 = disabled
-  stage1_lr: 0.0001               # Stage 1 learning rate (selector/o_attn/o_head from scratch)
+  stage1_lr: 0.000025               # Stage 1 learning rate (selector/o_attn/o_head from scratch)
   stage1_weight_decay: 0.00001
   gqa_scene_graph_dir: "/home/data/GQA"  # GQA train_sceneGraphs.json / val_sceneGraphs.json
   vg_data_dir: "/home/spfa/data/VG"          # VG objects_v1_2.json / image_data.json
@@ -100,7 +100,7 @@ cef:
 # training
 B: 64
 epochs: 40
-lr: 0.00001
+lr: 0.000025  # 0.000025
 weight_decay: 0.00001
 step_size: 5
 gamma: 0.5
