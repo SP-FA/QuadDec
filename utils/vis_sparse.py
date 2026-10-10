@@ -125,7 +125,7 @@ def _draw_mask_cell(ax: plt.Axes, layer_mask: np.ndarray, grid: int,
     """
     ax.set_facecolor("white")
     ax.set_xlim(0, IMAGE_SIZE)
-    ax.set_ylim(0, IMAGE_SIZE)
+    ax.set_ylim(IMAGE_SIZE, 0)   # y 轴向下 → 与图像列保持方向一致
     ax.set_xticks([])
     ax.set_yticks([])
 
@@ -151,20 +151,20 @@ def _draw_mask_cell(ax: plt.Axes, layer_mask: np.ndarray, grid: int,
 # ---- 纯色 score cell（Stage 1 logit heatmap） ----
 
 def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
-                     patch_size: int, vmin: float, vmax: float):
+                     patch_size: int):
     """纯色 score heatmap cell：白底 + 灰色网格 + coolwarm 热力图。
+
+    每层独立归一化：以 0 为中心，颜色范围由本层 score 的最大绝对值决定。
 
     Args:
         ax: matplotlib Axes
         layer_scores: [grid, grid] float32，原始 selector logit
         grid: patch grid 尺寸
         patch_size: 每个 patch 的像素尺寸
-        vmin: 全局最低 score（用于颜色归一化）
-        vmax: 全局最高 score（用于颜色归一化）
     """
     ax.set_facecolor("white")
     ax.set_xlim(0, IMAGE_SIZE)
-    ax.set_ylim(0, IMAGE_SIZE)
+    ax.set_ylim(IMAGE_SIZE, 0)   # y 轴向下 → 与图像列保持方向一致
     ax.set_xticks([])
     ax.set_yticks([])
 
@@ -173,7 +173,11 @@ def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
         ax.axhline(y=pos, color="gray", linewidth=0.5, alpha=0.4)
         ax.axvline(x=pos, color="gray", linewidth=0.5, alpha=0.4)
 
-    norm = mcolors.TwoSlopeNorm(vmin=vmin, vcenter=0.0, vmax=vmax)
+    # 逐层独立归一化：以 0 为中心，范围由本层 score 最大绝对值决定
+    abs_max = max(abs(layer_scores.min()), abs(layer_scores.max()))
+    if abs_max == 0.0:
+        abs_max = 1.0
+    norm = mcolors.TwoSlopeNorm(vmin=-abs_max, vcenter=0.0, vmax=abs_max)
     cmap = plt.cm.coolwarm
 
     for r in range(grid):
@@ -213,8 +217,8 @@ def _draw_mask_row(axes, row_idx, image, patch_masks, round_idx, bboxes,
 
 
 def _draw_score_row(axes, row_idx, image, scores_np, bboxes, num_layers,
-                    grid, patch_size, vmin, vmax):
-    """绘制一行 score 热力图：col 0 = 原图，cols 1..L = 各层 heatmap。
+                    grid, patch_size):
+    """绘制一行 score 热力图：col 0 = 原图，cols 1..L = 各层 heatmap（逐层独立归一化）。
 
     Args:
         axes: subplots 数组 [n_rows, num_layers+1]
@@ -222,13 +226,13 @@ def _draw_score_row(axes, row_idx, image, scores_np, bboxes, num_layers,
         image: HWC uint8 图像
         scores_np: [total_patches] float32 numpy 数组
         bboxes: GQA bbox 列表
-        num_layers, grid, patch_size, vmin, vmax: 通用参数
+        num_layers, grid, patch_size: 通用参数
     """
     _draw_image_cell(axes[row_idx, 0], image, grid, patch_size, bboxes)
     for l in range(num_layers):
         ax = axes[row_idx, l + 1]
         layer_scores = _per_layer_scores(scores_np, l, num_layers, grid)
-        _draw_score_cell(ax, layer_scores, grid, patch_size, vmin, vmax)
+        _draw_score_cell(ax, layer_scores, grid, patch_size)
 
 
 # ---- 主入口 ----
@@ -310,19 +314,7 @@ def visualize_sparse_patches(
                 union = union | sb
             coverage = intersection.sum() / max(union.sum(), 1)
 
-    # --- 全局 vmin/vmax（train 和 val 共用，保证颜色可比） ---
-    all_scores_list = []
-    if draw_score:
-        all_scores_list.append(selector_scores.detach().cpu().float().numpy())
-    if has_train:
-        all_scores_list.append(train_selector_scores.detach().cpu().float().numpy())
-    if all_scores_list:
-        all_scores = np.concatenate(all_scores_list)
-        global_vmax = max(abs(all_scores.min()), abs(all_scores.max()))
-        global_vmin = -global_vmax if global_vmax > 0 else -1.0
-        global_vmax = global_vmax if global_vmax > 0 else 1.0
-    else:
-        global_vmin, global_vmax = -1.0, 1.0
+    # --- 每层独立归一化：在 _draw_score_cell 内部根据本层 scores 计算 vmin/vmax ---
 
     # --- 布局：每行 = 1 原图 + L 层 patch ---
     n_cols = num_layers + 1
@@ -355,8 +347,7 @@ def visualize_sparse_patches(
         train_scores_np = train_selector_scores.detach().cpu().float().numpy()
         train_draw_bboxes = train_bboxes if train_bboxes else []
         _draw_score_row(axes, row_idx, train_image, train_scores_np,
-                        train_draw_bboxes, num_layers, grid, patch_size,
-                        global_vmin, global_vmax)
+                        train_draw_bboxes, num_layers, grid, patch_size)
         train_label = f"Train: {train_attr_str} {train_obj_str}"
         axes[row_idx, 0].set_ylabel(
             train_label, fontsize=10, fontweight="bold",
@@ -368,8 +359,7 @@ def visualize_sparse_patches(
     if draw_score:
         scores_np = selector_scores.detach().cpu().float().numpy()
         _draw_score_row(axes, row_idx, image, scores_np,
-                        draw_bboxes_val, num_layers, grid, patch_size,
-                        global_vmin, global_vmax)
+                        draw_bboxes_val, num_layers, grid, patch_size)
         val_label = f"Val: {attr_str} {obj_str}"
         axes[row_idx, 0].set_ylabel(
             val_label, fontsize=10, fontweight="bold",
@@ -389,10 +379,10 @@ def visualize_sparse_patches(
         bottom_parts.append(f"Val GT: {attr_str} {obj_str}")
     if draw_mask:
         bottom_parts.append(f"Coverage: {coverage:.1%}")
-    if all_scores_list:
-        smin = float(all_scores.min())
-        smax = float(all_scores.max())
-        bottom_parts.append(f"Score (logit): [{smin:.2f}, {smax:.2f}]")
+    if draw_score:
+        smin = float(scores_np.min())
+        smax = float(scores_np.max())
+        bottom_parts.append(f"Score (logit): [{smin:.2f}, {smax:.2f}] (逐层独立归一化)")
     fig.text(0.5, 0.01, "    |    ".join(bottom_parts),
              ha="center", va="bottom", fontsize=11, family="monospace")
 

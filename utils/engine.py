@@ -471,9 +471,19 @@ def stage1_evaluate(
                         if bbox_lookup is not None:
                             t_paths = train_batch.get("image_paths")
                             if t_paths is not None:
-                                train_kw["train_bboxes"] = bbox_lookup.query_clip_bboxes(
+                                t_bboxes = bbox_lookup.query_clip_bboxes(
                                     t_paths[-1], train_kw["train_obj_str"],
                                 )
+                                # Apply the same augmentations that were used on the train image
+                                t_aug_list = train_batch.get("aug")
+                                if t_aug_list and t_bboxes:
+                                    t_aug = t_aug_list[-1]
+                                    t_bboxes = bbox_lookup.augment_clip_bboxes(
+                                        t_bboxes,
+                                        flip=t_aug.get("flip", False),
+                                        angle=t_aug.get("rotate", 0.0),
+                                    )
+                                train_kw["train_bboxes"] = t_bboxes
 
                 visualize_sparse_patches(
                     val_image, None, cfg.layer_indices,

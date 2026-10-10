@@ -112,6 +112,36 @@ class GQABboxLookup:
         basename = os.path.basename(filename)
         return basename.split('-')[0]
 
+    @staticmethod
+    def parse_crop_info(filename):
+        """Extract image_id and crop index from a C-GQA filename.
+
+        "2386621-3-delicious-picnic.jpg" → ("2386621", 3)
+        """
+        basename = os.path.basename(filename)
+        parts = basename.split('-')
+        return parts[0], int(parts[1])
+
+    def _get_crop_region(self, image_id, crop_index):
+        """Get the crop origin bbox from GQA scene graph.
+
+        C-GQA images are object-centric crops.  The filename stores a crop_index
+        that maps to the (crop_index)-th GQA object (sorted by obj_id).  Its
+        bounding box is the crop region in the original VG image.
+
+        Returns:
+            (x, y, w, h) in original image pixels, or None.
+        """
+        sg = self._sg.get(image_id)
+        if sg is None:
+            return None
+        obj_ids = sorted(sg.get("objects", {}).keys(),
+                         key=lambda oid: int(oid) if oid.isdigit() else 0)
+        if crop_index < 0 or crop_index >= len(obj_ids):
+            return None
+        obj = sg["objects"][obj_ids[crop_index]]
+        return (obj["x"], obj["y"], obj["w"], obj["h"])
+
     def _get_scene_graph(self, image_id):
         """Look up GQA scene graph from pre-loaded dict.  Returns None if not found."""
         return self._sg.get(image_id)
@@ -138,6 +168,32 @@ class GQABboxLookup:
         return False
 
     # -----------------------------------------------------------------
+    #  Crop coordinate helpers
+    # -----------------------------------------------------------------
+
+    @staticmethod
+    def _offset_bboxes(bboxes, crop_origin):
+        """Shift bboxes to crop-local coordinates using the crop origin.
+
+        Args:
+            bboxes: list of [x1, y1, x2, y2] in full-image coords.
+            crop_origin: (cx, cy, cw, ch) — crop top-left + size.
+
+        Returns:
+            list of [x1, y1, x2, y2] in crop-local coords (0..cw, 0..ch).
+        """
+        cx, cy, cw, ch = crop_origin
+        result = []
+        for bx1, by1, bx2, by2 in bboxes:
+            nx1 = max(0.0, bx1 - cx)
+            ny1 = max(0.0, by1 - cy)
+            nx2 = min(float(cw), bx2 - cx)
+            ny2 = min(float(ch), by2 - cy)
+            if nx1 < nx2 and ny1 < ny2:
+                result.append([nx1, ny1, nx2, ny2])
+        return result
+
+    # -----------------------------------------------------------------
     #  Query
     # -----------------------------------------------------------------
 
@@ -146,18 +202,30 @@ class GQABboxLookup:
 
         Query order: VG (richer annotations) → GQA → full-image fallback.
 
+        C-GQA images are object-centric crops.  When the filename contains a
+        crop index (e.g. ``2405972-10-baby-elephant.jpg``), all bboxes are
+        shifted to crop-local coordinates and image dims are reported as the
+        crop dimensions so that downstream transforms map correctly.
+
         Args:
             filename: C-GQA image filename (basename or full path).
             obj_name: object name string (e.g. "picnic").
 
         Returns:
             (img_w, img_h, bboxes) where:
-              img_w, img_h: original image dimensions (pixels).
-              bboxes: list of [x1, y1, x2, y2] in original pixel coords.
-            Returns (224, 224, []) when neither VG nor GQA has this image.
+              img_w, img_h: image dimensions used for CLIP transform.
+              bboxes: list of [x1, y1, x2, y2] in the same coordinate space.
         """
         image_id = self.parse_image_id(filename)
         obj_name_lower = obj_name.lower().strip()
+
+        # ---- Detect C-GQA crop offset ----
+        crop_origin = None
+        try:
+            _, crop_index = self.parse_crop_info(filename)
+            crop_origin = self._get_crop_region(image_id, crop_index)
+        except (ValueError, IndexError):
+            pass
 
         # ---- 1. Try VG (synonym-rich, more objects) ----
         vg_objs = self._vg_objects.get(image_id)
@@ -170,10 +238,12 @@ class GQABboxLookup:
                     bboxes.append([x, y, x + w, y + h])
 
             if bboxes:
-                w, h = self._vg_image_dims.get(
-                    image_id, (224, 224)
-                )
-                return w, h, bboxes
+                w, h = self._vg_image_dims.get(image_id, (224, 224))
+                if crop_origin:
+                    bboxes = self._offset_bboxes(bboxes, crop_origin)
+                    w, h = crop_origin[2], crop_origin[3]
+                if bboxes:
+                    return w, h, bboxes
 
         # ---- 2. Try GQA (existing source) ----
         sg = self._get_scene_graph(image_id)
@@ -187,13 +257,20 @@ class GQABboxLookup:
 
             w, h = sg.get("width", 224), sg.get("height", 224)
             if bboxes:
-                return w, h, bboxes
+                if crop_origin:
+                    bboxes = self._offset_bboxes(bboxes, crop_origin)
+                    w, h = crop_origin[2], crop_origin[3]
+                if bboxes:
+                    return w, h, bboxes
             # GQA scene graph exists but no object match → full-image bbox
+            if crop_origin:
+                w, h = crop_origin[2], crop_origin[3]
             return w, h, [[0, 0, w, h]]
 
         # ---- 3. Image not in VG or GQA ----
-        # Try VG image dims as a last resort
         w, h = self._vg_image_dims.get(image_id, (224, 224))
+        if crop_origin:
+            w, h = crop_origin[2], crop_origin[3]
         return w, h, [[0, 0, w, h]]
 
     # -----------------------------------------------------------------
@@ -219,6 +296,91 @@ class GQABboxLookup:
             if cx1 < cx2 and cy1 < cy2:
                 result.append([cx1, cy1, cx2, cy2])
         return result
+
+    @staticmethod
+    def augment_clip_bboxes(clip_bboxes, flip=False, angle=0.0):
+        """Apply data-augmentation transforms to CLIP-space bboxes.
+
+        Mirrors the geometry augmentations applied to the image tensor so that
+        bbox supervision stays aligned with the augmented model input.
+
+        Args:
+            clip_bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 space.
+            flip: whether a horizontal flip (RandomHorizontalFlip) was applied.
+            angle: rotation angle in degrees (counter-clockwise).
+
+        Returns:
+            list of [x1, y1, x2, y2] in the same CLIP 224×224 space.
+        """
+        if not clip_bboxes:
+            return clip_bboxes
+        import math as _math
+        result = []
+        cx_center, cy_center = 112.0, 112.0  # 224 / 2
+        rad = _math.radians(angle)
+        cos_a, sin_a = _math.cos(rad), _math.sin(rad)
+        for bx1, by1, bx2, by2 in clip_bboxes:
+            if flip:
+                bx1, bx2 = 224.0 - bx2, 224.0 - bx1
+            if angle != 0.0:
+                # 旋转四个角点，取外接矩形
+                corners = [
+                    (bx1, by1), (bx2, by1), (bx2, by2), (bx1, by2),
+                ]
+                rx, ry = [], []
+                for px, py in corners:
+                    dx_p, dy_p = px - cx_center, py - cy_center
+                    rx.append(cx_center + dx_p * cos_a + dy_p * sin_a)
+                    ry.append(cy_center - dx_p * sin_a + dy_p * cos_a)
+                bx1, bx2 = max(0.0, min(rx)), min(224.0, max(rx))
+                by1, by2 = max(0.0, min(ry)), min(224.0, max(ry))
+            if bx1 < bx2 and by1 < by2:
+                result.append([bx1, by1, bx2, by2])
+        return result
+
+    @staticmethod
+    def clip_bbox_to_overlap_mask(
+        clip_bboxes, grid=7, low_threshold=0.3, high_threshold=0.7,
+    ):
+        """Build patch-overlap mask directly from CLIP 224×224 bboxes.
+
+        The bboxes are already in CLIP input space — no coordinate transform
+        is needed here.  Use this when the bboxes have already been projected
+        (or augmented) into 224×224 space.
+
+        Returns:
+            overlap: [grid*grid] float32 tensor.
+        """
+        cell_w = 224.0 / grid
+        cell_h = 224.0 / grid
+        cell_area = cell_w * cell_h
+        overlap = torch.zeros(grid * grid)
+        if not clip_bboxes:
+            return overlap
+        for gi in range(grid):   # x (col)
+            for gj in range(grid):  # y (row)
+                cx1 = gi * cell_w
+                cy1 = gj * cell_h
+                cx2 = cx1 + cell_w
+                cy2 = cy1 + cell_h
+                max_iou = 0.0
+                for bx1, by1, bx2, by2 in clip_bboxes:
+                    ix1 = max(cx1, bx1)
+                    iy1 = max(cy1, by1)
+                    ix2 = min(cx2, bx2)
+                    iy2 = min(cy2, by2)
+                    if ix1 < ix2 and iy1 < iy2:
+                        inter_area = (ix2 - ix1) * (iy2 - iy1)
+                        max_iou = max(max_iou, inter_area / cell_area)
+                if max_iou >= high_threshold:
+                    overlap[gj * grid + gi] = 1.0
+                elif max_iou <= low_threshold:
+                    overlap[gj * grid + gi] = 0.0
+                else:
+                    overlap[gj * grid + gi] = (
+                        (max_iou - low_threshold) / (high_threshold - low_threshold)
+                    )
+        return overlap
 
     def query_clip_bboxes(self, filename, obj_name):
         """query() → clip_transform_bboxes() in one step.
