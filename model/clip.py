@@ -377,7 +377,7 @@ class CLIP2(nn.Module):
                 ) for _ in range(adapter_num)
             ])
 
-        # LRPM: 低秩原型调制器，每层一个（在 ViT block 之后施加）
+        # LRPM: 低秩原型调制器，每层一个 + 初始可学习 prompts（Eq. 10）
         if self.visual_finetune_method == "lrpm":
             self.lrpm_modules = nn.ModuleList([
                 LRPM(
@@ -387,6 +387,12 @@ class CLIP2(nn.Module):
                     adapter_scalar=adapter_scalar,
                 ) for _ in range(self.num_layers)
             ])
+            # 初始 prompt tokens p^a_{-1}, p^o_{-1}，作为第一层 ViT 的输入
+            # 用 small random 而非全零初始化：零值 token 经 QKV 带 bias 投影后
+            # 会变成纯 bias 向量（非零），作为 attention sink 使所有 patch
+            # feature 发生系统性偏移，导致 selector scores 变成全正/全负。
+            self.init_p_a = nn.Parameter(torch.randn(1, 1, self.embed_dim) * 0.02)
+            self.init_p_o = nn.Parameter(torch.randn(1, 1, self.embed_dim) * 0.02)
     
     def train(self, mode: bool=True):
         """
@@ -476,7 +482,11 @@ class CLIP2(nn.Module):
 
         # 逐层前向，收集指定层的 patch tokens
         patch_tokens_list = []
-        p_a, p_o = None, None  # LRPM prompts
+        # LRPM prompts: 初始化为可学习 tokens p^a_{-1}, p^o_{-1}（论文 Eq. 10）
+        p_a, p_o = None, None
+        if self.visual_finetune_method == "lrpm":
+            p_a = self.init_p_a.expand(x.shape[1], -1, -1)  # [B, 1, C]
+            p_o = self.init_p_o.expand(x.shape[1], -1, -1)
         for i, block in enumerate(self.clip.visual.transformer.resblocks):
             if self.visual_finetune_method == "lora":
                 # 使用 LoRA 增强的 attention
@@ -486,10 +496,13 @@ class CLIP2(nn.Module):
                 # FFN（冻结，无 LoRA）
                 x = x + block.mlp(block.ln_2(x))
             elif self.visual_finetune_method == "lrpm":
-                # 标准 ViT 前向 + LRPM 残差
-                x = block(x)
-                lrpm_x, p_a, p_o = self.lrpm_modules[i](x)
-                x = x + lrpm_x
+                # Eq. 10: 将 prompts 作为额外 tokens prepend，经过 ViT 自注意力交互
+                # [p^a_l, p^o_l, X_l] = V_l([p^a_{l-1}, p^o_{l-1}, X_{l-1}])
+                p_tokens = torch.cat([p_a.permute(1, 0, 2), p_o.permute(1, 0, 2)], dim=0)  # [2, B, C]
+                x_with_prompts = torch.cat([p_tokens, x], dim=0)  # [2+L, B, C]
+                x_out = block(x_with_prompts)  # [2+L, B, C], prompts 与 patches 通过 SA 交互
+                lrpm_x, p_a, p_o = self.lrpm_modules[i](x_out)  # Eq. 6-9: 产生新 prompts + 残差
+                x = x_out[2:] + lrpm_x[2:]  # 残差仅加回原始 tokens，prompt 位置由 LRPM 输出替换
             elif self.visual_finetune_method == "adapter":
                 # MHA + Adapter
                 adapt_x = self.additional_visual_params[i](x, add_residual=False)

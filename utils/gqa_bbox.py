@@ -135,11 +135,12 @@ class GQABboxLookup:
         sg = self._sg.get(image_id)
         if sg is None:
             return None
-        obj_ids = sorted(sg.get("objects", {}).keys(),
-                         key=lambda oid: int(oid) if oid.isdigit() else 0)
-        if crop_index < 0 or crop_index >= len(obj_ids):
+        # C-GQA 的 crop_index 对应场景图中对象的 JSON 插入顺序
+        # (已用实际 crop 尺寸逐一验证, 不能按 obj_id 排序)
+        obj_list = list(sg.get("objects", {}).values())
+        if crop_index < 0 or crop_index >= len(obj_list):
             return None
-        obj = sg["objects"][obj_ids[crop_index]]
+        obj = obj_list[crop_index]
         return (obj["x"], obj["y"], obj["w"], obj["h"])
 
     def _get_scene_graph(self, image_id):
@@ -150,21 +151,88 @@ class GQABboxLookup:
     #  Name matching
     # -----------------------------------------------------------------
 
-    @staticmethod
-    def _fuzzy_match(name_candidates, obj_name_lower):
+    # Common English irregular plurals (singular ↔ plural)
+    _IRREGULAR = {
+        'person': 'people', 'people': 'person',
+        'leaf': 'leaves', 'leaves': 'leaf',
+        'knife': 'knives', 'woman': 'women', 'man': 'men',
+        'child': 'children', 'foot': 'feet', 'tooth': 'teeth',
+        'mouse': 'mice', 'goose': 'geese', 'wolf': 'wolves',
+        'calf': 'calves', 'half': 'halves', 'scarf': 'scarves',
+        'life': 'lives', 'wife': 'wives', 'loaf': 'loaves',
+        'shelf': 'shelves',
+    }
+
+    # C-GQA label → VG/GQA name aliases (hypernyms, common synonyms)
+    _ALIASES = {
+        'person': ['man', 'men', 'woman', 'women', 'boy', 'girl',
+                    'guy', 'lady', 'child', 'children'],
+        'people': ['man', 'men', 'woman', 'women', 'boy', 'girl',
+                    'guy', 'lady', 'child', 'children'],
+        'ground': ['floor', 'grass', 'dirt', 'pavement', 'road', 'sidewalk'],
+        'clothing': ['shirt', 'pants', 'jacket', 'dress', 'coat', 'sweater'],
+    }
+
+    @classmethod
+    def _norm_forms(cls, word):
+        """Generate singular/plural forms of a word for fuzzy matching."""
+        w = word.lower().strip()
+        forms = {w}
+        if w in cls._IRREGULAR:
+            forms.add(cls._IRREGULAR[w])
+        # regular plural → singular
+        if w.endswith('ies') and len(w) > 4:
+            forms.add(w[:-3] + 'y')
+        if w.endswith('ves') and len(w) > 4:
+            forms.add(w[:-3] + 'f')
+            forms.add(w[:-3] + 'fe')
+        if w.endswith('es') and len(w) > 3:
+            cand = w[:-2]
+            if cand[-1] in 'szx' or cand[-2:] in ('ch', 'sh'):
+                forms.add(cand)
+        if w.endswith('s') and not w.endswith('ss') and len(w) > 2:
+            forms.add(w[:-1])
+        # singular → regular plural
+        if w[-1] in 'szx':
+            forms.add(w + 'es')
+        if w[-2:] in ('ch', 'sh'):
+            forms.add(w + 'es')
+        if w.endswith('f') and len(w) > 2:
+            forms.add(w[:-1] + 'ves')
+        if w.endswith('fe') and len(w) > 3:
+            forms.add(w[:-2] + 'ves')
+        if w.endswith('y') and len(w) > 2 and w[-2] not in 'aeiou':
+            forms.add(w[:-1] + 'ies')
+        forms.add(w + 's')
+        return forms
+
+    @classmethod
+    def _fuzzy_match(cls, name_candidates, obj_name_lower):
         """Check whether any candidate name fuzzy-matches obj_name.
+
+        Matches in order: exact, substring, singular/plural forms, then
+        hypernym aliases.  This catches cases like person↔people, leaf↔leaves,
+        and person→man/woman/boy/girl that are common in C‑GQA ↔ VG/GQA naming.
 
         Args:
             name_candidates: iterable of lowercased string names.
             obj_name_lower:  lowercased target object name.
-
-        Returns:
-            True if any candidate matches.
         """
+        forms = cls._norm_forms(obj_name_lower)
+        aliases = cls._ALIASES.get(obj_name_lower, [])
         for name in name_candidates:
-            name = name.lower().strip()
-            if name == obj_name_lower or obj_name_lower in name or name in obj_name_lower:
+            n = name.lower().strip()
+            # exact + substring (original logic)
+            if n == obj_name_lower or obj_name_lower in n or n in obj_name_lower:
                 return True
+            # singular/plural forms
+            for f in forms:
+                if n == f or n in f or f in n:
+                    return True
+            # hypernym aliases (e.g. person → man, woman, boy, girl)
+            for a in aliases:
+                if n == a or n in a or a in n:
+                    return True
         return False
 
     # -----------------------------------------------------------------

@@ -173,11 +173,12 @@ def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
         ax.axhline(y=pos, color="gray", linewidth=0.5, alpha=0.4)
         ax.axvline(x=pos, color="gray", linewidth=0.5, alpha=0.4)
 
-    # 逐层独立归一化：以 0 为中心，范围由本层 score 最大绝对值决定
-    abs_max = max(abs(layer_scores.min()), abs(layer_scores.max()))
-    if abs_max == 0.0:
-        abs_max = 1.0
-    norm = mcolors.TwoSlopeNorm(vmin=-abs_max, vcenter=0.0, vmax=abs_max)
+    # 逐层独立 min-max 归一化：将本层 score 线性映射到 [-1, 1]，
+    # 保证 coolwarm 色带始终完整展开（最小值 → 蓝，最大值 → 红）。
+    vmin, vmax = float(layer_scores.min()), float(layer_scores.max())
+    if vmin == vmax:
+        vmin, vmax = -1.0, 1.0
+    norm = mcolors.Normalize(vmin=vmin, vmax=vmax, clip=True)
     cmap = plt.cm.coolwarm
 
     for r in range(grid):
