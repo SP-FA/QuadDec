@@ -320,10 +320,8 @@ def evaluate(
                     if img_paths is not None:
                         info = bbox_lookup.query_all(img_paths[-1], obj_str)
                         viz_kwargs = {
+                            "show_source_images": True,
                             "bboxes": info["clip_bboxes"],
-                            "vg_image_path": info["vg_image_path"],
-                            "vg_bboxes": info["vg_bboxes"],
-                            "vg_dims": info["vg_dims"],
                             "crop_image_path": info["crop_image_path"],
                             "crop_bboxes": info["crop_bboxes"],
                             "crop_dims": info["crop_dims"],
@@ -472,10 +470,8 @@ def stage1_evaluate(
                     if img_paths is not None:
                         info = bbox_lookup.query_all(img_paths[-1], val_obj)
                         val_viz = {
+                            "show_source_images": True,
                             "bboxes": info["clip_bboxes"],
-                            "vg_image_path": info["vg_image_path"],
-                            "vg_bboxes": info["vg_bboxes"],
-                            "vg_dims": info["vg_dims"],
                             "crop_image_path": info["crop_image_path"],
                             "crop_bboxes": info["crop_bboxes"],
                             "crop_dims": info["crop_dims"],
@@ -513,9 +509,7 @@ def stage1_evaluate(
                                         angle=t_aug.get("rotate", 0.0),
                                     )
                                 train_kw["train_bboxes"] = t_bboxes
-                                train_kw["train_vg_image_path"] = t_info["vg_image_path"]
-                                train_kw["train_vg_bboxes"] = t_info["vg_bboxes"]
-                                train_kw["train_vg_dims"] = t_info["vg_dims"]
+                                train_kw["train_show_source_images"] = True
                                 train_kw["train_crop_image_path"] = t_info["crop_image_path"]
                                 train_kw["train_crop_bboxes"] = t_info["crop_bboxes"]
                                 train_kw["train_crop_dims"] = t_info["crop_dims"]

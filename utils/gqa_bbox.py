@@ -41,11 +41,7 @@ class GQABboxLookup:
         if vg_data_dir:
             self._load_vg(vg_data_dir)
 
-        # ---- VG original image path map (for visualization) ----
-        self._vg_image_paths = {}  # image_id (str) → file path (str) or None
         self._c_gqa_image_dir = c_gqa_image_dir
-        if vg_data_dir:
-            self._build_vg_path_map(vg_data_dir)
 
     # -----------------------------------------------------------------
     #  Loading
@@ -105,40 +101,6 @@ class GQABboxLookup:
             print(f"[GQABboxLookup] VG image dims: {len(self._vg_image_dims):,} images")
         else:
             print(f"[GQABboxLookup] WARNING: VG image_data not found at {image_data_path}")
-
-    def _build_vg_path_map(self, vg_data_dir):
-        """Pre-compute local file paths for VG original images.
-
-        Tries COCO 2017 first (coco_id field), which covers ~48% of VG images.
-        Flickr30k is stored locally but VG flickr_id values don't match
-        Flickr30k filenames, so they are skipped.
-        """
-        image_data_path = os.path.join(vg_data_dir, "image_data.json")
-        if not os.path.exists(image_data_path):
-            return
-        with open(image_data_path, 'r') as f:
-            img_data = json.load(f)
-
-        coco_splits = ["train2017", "val2017", "test2017"]
-        coco_root = "/home/data/coco_2017"
-        found = 0
-
-        for item in img_data:
-            image_id = str(item["image_id"])
-            coco_id = item.get("coco_id")
-            if coco_id is not None:
-                for split in coco_splits:
-                    path = os.path.join(coco_root, split, f"{coco_id:012d}.jpg")
-                    if os.path.exists(path):
-                        self._vg_image_paths[image_id] = path
-                        found += 1
-                        break
-                else:
-                    self._vg_image_paths[image_id] = None
-            else:
-                self._vg_image_paths[image_id] = None
-
-        print(f"[GQABboxLookup] VG image paths: {found:,}/{len(img_data):,} findable on disk")
 
     # -----------------------------------------------------------------
     #  Helpers
@@ -540,48 +502,26 @@ class GQABboxLookup:
         return self.clip_transform_bboxes(bboxes, orig_w, orig_h)
 
     def query_all(self, filename, obj_name):
-        """Return bboxes in all 3 coordinate systems + image paths.
+        """Return bboxes in crop-local + CLIP coords, plus crop image path.
 
-        One-stop query for visualization: provides VG original, crop-local,
-        and CLIP 224×224 bboxes, along with image file paths.
+        One-stop query for visualization.
 
         Returns:
             dict with keys:
               'crop_image_path': str — C-GQA raw crop file path.
-              'vg_image_path': str | None — VG original image path or None.
-              'vg_bboxes': list — [x1,y1,x2,y2] in VG original pixel coords.
               'crop_bboxes': list — [x1,y1,x2,y2] in crop-local pixel coords.
               'clip_bboxes': list — [x1,y1,x2,y2] in CLIP 224×224 space.
               'crop_dims': (w, h) — raw crop width, height.
-              'vg_dims': (w, h) — VG original image width, height.
         """
-        image_id = self.parse_image_id(filename)
-        obj_name_lower = obj_name.lower().strip()
-
-        # 1. VG bboxes in full-image coords (pre-offset)
-        vg_bboxes, gqa_bboxes, vg_dims, gqa_dims = (
-            self._match_raw(image_id, obj_name_lower)
-        )
-        # Merge VG + GQA, VG preferred for dims
-        all_vg_bboxes = vg_bboxes + gqa_bboxes
-        vg_img_dims = vg_dims or gqa_dims or (224, 224)
-
-        # 2. Crop-local bboxes + clip bboxes (via existing pipeline)
         crop_w, crop_h, crop_bboxes = self.query(filename, obj_name)
         clip_bboxes = self.clip_transform_bboxes(crop_bboxes, crop_w, crop_h)
-
-        # 3. Image paths
         crop_path = os.path.join(self._c_gqa_image_dir, os.path.basename(filename))
-        vg_path = self._vg_image_paths.get(image_id)
 
         return {
             'crop_image_path': crop_path,
-            'vg_image_path': vg_path,
-            'vg_bboxes': all_vg_bboxes,
             'crop_bboxes': crop_bboxes,
             'clip_bboxes': clip_bboxes,
             'crop_dims': (crop_w, crop_h),
-            'vg_dims': vg_img_dims,
         }
 
     # -----------------------------------------------------------------
