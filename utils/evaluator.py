@@ -52,6 +52,16 @@ class SetEvaluator(nn.Module):
         logits_c = vocab_logits(z_c, t_c, self.temperature)  # [B, K_c]
         logits_c_head = logits_c.clone()  # 仅用于 Comp Head Acc 诊断
 
+        # CLS image embedding → text pair direct logits (CLIP zero-shot prior).
+        # 参考 CIA-CZSL / CSP: img_cls @ t_pair provides a calibrated baseline
+        # that generalises to unseen compositions.
+        img_cls = res.get("img_cls")
+        cls_weight = self.cfg.get("cls_infer_weight", 0.0)
+        if img_cls is not None and cls_weight != 0:
+            logits_pair = vocab_logits(img_cls, t_c, self.temperature)  # [B, K_c]
+        else:
+            logits_pair = None
+
         # epsilon head output alone (without a+o), for Comp Head Acc diagnostic
         # z_eps = output_v[:, 2, :]
         # logits_c_head = vocab_logits(z_eps, t_c, self.temperature)  # [B, K_c]
@@ -70,11 +80,14 @@ class SetEvaluator(nn.Module):
                 logits_c[:, i] * self.cfg.c_infer_weight +
                 weighted_pred_a * weighted_pred_o
             )
+            if logits_pair is not None:
+                logits_c[:, i] += logits_pair[:, i] * cls_weight
         return {
             "pair": logits_c,
             "attr": logits_a,
             "obj": logits_o,
             "comp_head": logits_c_head,
+            "pair_cls": logits_pair,  # CLS image → text pair zero-shot logits (None if disabled)
         }
     
     def generate_predictions(self, logits, bias=0.0, topk=1):
@@ -249,7 +262,7 @@ class SetEvaluator(nn.Module):
             "AUC": area,
         }
 
-    def forward(self, logits, all_gt, logits_a=None, logits_o=None, logits_c=None):
+    def forward(self, logits, all_gt, logits_a=None, logits_o=None, logits_c=None, logits_c_cls=None):
         """
         Args:
             logits: [B, N], B 是测试样本数量，N 是当前任务的所有测试组合，闭世界任务中 N 为测试集，开世界任务中 N 为属性和对象的笛卡尔积
@@ -261,6 +274,7 @@ class SetEvaluator(nn.Module):
             logits_a: [B, K_a]，可选，属性头的原始 logits，用于计算属性头自身的 top-1 准确率
             logits_o: [B, K_o]，可选，对象头的原始 logits，用于计算对象头自身的 top-1 准确率
             logits_c: [B, K_c]，可选，组合头 (epsilon) 的原始 logits，用于计算组合头自身的 top-1 准确率
+            logits_c_cls: [B, K_c]，可选，CLS image → text pair 零样本 logits，用于诊断 CLIP 先验贡献
         """
         pred_res = self.score_model(logits, bias=1e3, topk=1)
         a_acc = float(torch.mean(
@@ -283,5 +297,9 @@ class SetEvaluator(nn.Module):
         if logits_c is not None:
             res["c_head_acc"] = float(torch.mean(
                 (logits_c.argmax(dim=-1) == all_gt["c_label"]).float()
+            ))
+        if logits_c_cls is not None:
+            res["cls_head_acc"] = float(torch.mean(
+                (logits_c_cls.argmax(dim=-1) == all_gt["c_label"]).float()
             ))
         return res

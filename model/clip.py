@@ -694,6 +694,10 @@ class CLIP2(nn.Module):
             token_ids, soft_a_o, a_ctx, o_ctx, c_ctx = self.construct_soft_prompt(
                 vocab["t_a"], vocab["t_o"]
             )
+            # attr_dropout: regularise learnable word embeddings (CIA-CZSL/Troika: 0.3)
+            attr_dropout = getattr(self, "attr_dropout_rate", 0.0)
+            if attr_dropout > 0:
+                soft_a_o = F.dropout(soft_a_o, p=attr_dropout, training=self.training)
             token_tensors = self.construct_token_tensors(
                 pair_idx, token_ids, soft_a_o, a_ctx, o_ctx, c_ctx,
                 vocab["t_o"], vocab["offset"],

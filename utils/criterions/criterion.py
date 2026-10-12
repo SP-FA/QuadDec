@@ -194,7 +194,11 @@ class SetCriterion(nn.Module):
         if self.cfg.get("use_composition_cycle", False) and composition is not None and self.cfg.model_name == "cef":
             l_cycle = composition_cycle_loss(composition, attr_label, obj_label)
 
-        total = l_a + l_o + l_c
+        total = (
+            self.cfg.get("attr_loss_weight", 1.0) * l_a +
+            self.cfg.get("obj_loss_weight", 1.0) * l_o +
+            l_c
+        )
         total = total + self.cfg.get("lambda_primitive_consistency", 0.0) * l_primitive
         total = total + self.cfg.get("lambda_composition_cycle", 0.0) * l_cycle
 
