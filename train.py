@@ -526,7 +526,7 @@ if __name__ == "__main__":
     # 在接收方 GPU 上永远无法完成的 bug。禁用 NCCL P2P 强制走 host
     # memory 中转，避免训练过程中 CUDA sync 死锁。
     # 参考: https://github.com/aikitoria/open-gpu-kernel-modules
-    os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+    # os.environ.setdefault("NCCL_P2P_DISABLE", "1")
 
     WORLD_SIZE = torch.cuda.device_count()
     mp.spawn(

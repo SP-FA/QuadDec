@@ -118,7 +118,7 @@ if __name__ == "__main__":
 
     os.makedirs(cfg.output_dir, exist_ok=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = cfg.gpus
-    os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+    # os.environ.setdefault("NCCL_P2P_DISABLE", "1")
 
     WORLD_SIZE = torch.cuda.device_count()
     # mp.set_start_method('fork', force=True)   # force=True 覆盖已有设置
