@@ -79,6 +79,9 @@ class LRPM(nn.Module):
             delta_x: [L, B, C]  adaptive feature residual (Eq. 7).
             p_a:     [B, 1, C]  instance-aware attribute prompt (Eq. 9).
             p_o:     [B, 1, C]  instance-aware object prompt (Eq. 9).
+            f_a:     [B, 1, C]  raw pooled attribute feature (pre-gamma/beta),
+                                used for layer-cumulative prompt accumulation.
+            f_o:     [B, 1, C]  raw pooled object feature (pre-gamma/beta).
         """
         x_nld = x.permute(1, 0, 2)  # [B, L, C]
 
@@ -106,6 +109,10 @@ class LRPM(nn.Module):
         delta_x = s_a * delta_a + s_o * delta_o
         delta_x = delta_x * self.adapter_scalar
 
+        # Raw pooled features for layer-cumulative prompt accumulation
+        f_a = delta_a.mean(dim=1, keepdim=True)  # [B, 1, C]
+        f_o = delta_o.mean(dim=1, keepdim=True)  # [B, 1, C]
+
         # Instance-aware prompts via learnable attention pooling (SPDQ-style) + affine  (Eq. 9)
         # delta_a, delta_o: [B, L, C]
         attn_a = self.pool_attn_a(self.pool_norm_a(delta_a))  # [B, L, 1]
@@ -122,7 +129,7 @@ class LRPM(nn.Module):
         # Back to LND
         delta_x = delta_x.permute(1, 0, 2)
 
-        return delta_x, p_a, p_o
+        return delta_x, p_a, p_o, f_a, f_o
 
 
 class Adapter(nn.Module):
