@@ -57,7 +57,9 @@ class SetEvaluator(nn.Module):
         # that generalises to unseen compositions.
         img_cls = res.get("img_cls")
         cls_weight = self.cfg.get("cls_infer_weight", 0.0)
-        if img_cls is not None and cls_weight != 0:
+        # Always compute logits_pair for cls_head_acc diagnostics;
+        # only combine into the final pair logits when cls_weight != 0.
+        if img_cls is not None:
             logits_pair = vocab_logits(img_cls, t_c, self.temperature)  # [B, K_c]
         else:
             logits_pair = None

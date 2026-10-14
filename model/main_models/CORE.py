@@ -249,6 +249,7 @@ class CORE(nn.Module):
                 "ao_fusion_std": ao_fusion.detach().std().item() if not verbose else None,
                 "gate_stats": [gs] if not verbose else None,
                 "img_feat": img_feat,
+                "img_cls": img_cls,
                 "selector_scores": scores,
                 "layer_indices": self.layer_indices,
             }
@@ -263,6 +264,7 @@ class CORE(nn.Module):
                 "soft_weights": torch.stack(soft_weights_list, 1) if soft_weights_list[0] is not None else None,
                 "gate_stats": gate_stats_list,
                 "img_feat": img_feat,
+                "img_cls": img_cls,
                 "selector_scores": r0_scores,
                 "layer_indices": self.layer_indices,
             }

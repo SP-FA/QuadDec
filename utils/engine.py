@@ -137,6 +137,7 @@ def evaluate(
         all_logits_a = []
         all_logits_o = []
         all_logits_c_head = []
+        all_logits_pair = []
         all_gt = {
             "a_label": [],
             "o_label": [],
@@ -158,6 +159,7 @@ def evaluate(
             logits_a = logits_dict["attr"]
             logits_o = logits_dict["obj"]
             logits_c_head = logits_dict["comp_head"]
+            logits_pair = logits_dict.get("pair_cls")
 
             # gather logits + labels from all GPUs
             local_bs = logits.shape[0]
@@ -229,12 +231,22 @@ def evaluate(
             dist.all_gather(gathered_obj, obj_pad)
             dist.all_gather(gathered_pair, pair_pad)
 
+            # logits_pair (CLS zero-shot) may be None if img_cls not in model output
+            if logits_pair is not None:
+                logits_pair_pad = pad_tensor(logits_pair)
+                gathered_logits_pair = [
+                    torch.zeros_like(logits_pair_pad)
+                    for _ in range(dist.get_world_size())
+                ]
+                dist.all_gather(gathered_logits_pair, logits_pair_pad)
+
             # remove padding
             if rank == 0:
                 logits_list = []
                 logits_a_list = []
                 logits_o_list = []
                 logits_c_head_list = []
+                logits_pair_list = []
                 attr_list = []
                 obj_list = []
                 pair_list = []
@@ -246,6 +258,8 @@ def evaluate(
                     logits_a_list.append(gathered_logits_a[j][:bs])
                     logits_o_list.append(gathered_logits_o[j][:bs])
                     logits_c_head_list.append(gathered_logits_c_head[j][:bs])
+                    if logits_pair is not None:
+                        logits_pair_list.append(gathered_logits_pair[j][:bs])
                     attr_list.append(gathered_attr[j][:bs])
                     obj_list.append(gathered_obj[j][:bs])
                     pair_list.append(gathered_pair[j][:bs])
@@ -254,6 +268,8 @@ def evaluate(
                 all_logits_a.append(torch.cat(logits_a_list))
                 all_logits_o.append(torch.cat(logits_o_list))
                 all_logits_c_head.append(torch.cat(logits_c_head_list))
+                if logits_pair is not None and logits_pair_list:
+                    all_logits_pair.append(torch.cat(logits_pair_list))
                 all_gt["a_label"].append(torch.cat(attr_list))
                 all_gt["o_label"].append(torch.cat(obj_list))
                 all_gt["c_label"].append(torch.cat(pair_list))
@@ -272,11 +288,13 @@ def evaluate(
         all_logits_a = torch.cat(all_logits_a, dim=0)
         all_logits_o = torch.cat(all_logits_o, dim=0)
         all_logits_c_head = torch.cat(all_logits_c_head, dim=0)
+        all_logits_pair = torch.cat(all_logits_pair, dim=0) if all_logits_pair else None
         all_gt["a_label"] = torch.cat(all_gt["a_label"]).to(all_logits.device)
         all_gt["o_label"] = torch.cat(all_gt["o_label"]).to(all_logits.device)
         all_gt["c_label"] = torch.cat(all_gt["c_label"]).to(all_logits.device)
 
-        stats = evaluator(all_logits, all_gt, all_logits_a, all_logits_o, all_logits_c_head)
+        stats = evaluator(all_logits, all_gt, all_logits_a, all_logits_o,
+                          all_logits_c_head, all_logits_pair)
         logger2.info(
             f"--- Evaluation ---\n"
             f"    Eval time: {elapsed:.3f}\n"
@@ -288,7 +306,8 @@ def evaluate(
             f"    Obj Acc: {stats['o_acc']:.4f}\n"
             f"    Attr Head Acc: {stats['a_head_acc']:.4f}\n"
             f"    Obj Head Acc: {stats['o_head_acc']:.4f}\n"
-            f"    Comp Head Acc: {stats['c_head_acc']:.4f}"
+            f"    Comp Head Acc: {stats['c_head_acc']:.4f}\n"
+            f"    CLS Head Acc:  {stats.get('cls_head_acc', float('nan')):.4f}"
         )
 
         # --- SparsePatchSelector 可视化：最后一个样本 ---
