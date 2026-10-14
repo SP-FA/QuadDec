@@ -49,6 +49,12 @@ class LRPM(nn.Module):
         self.gamma_o = nn.Parameter(torch.ones(1))
         self.beta_o = nn.Parameter(torch.zeros(1, d_model))
 
+        # Learnable attention pooling (SPDQ-style dap_downsample, but L-agnostic)
+        self.pool_norm_a = nn.LayerNorm(d_model)
+        self.pool_norm_o = nn.LayerNorm(d_model)
+        self.pool_attn_a = nn.Linear(d_model, 1)
+        self.pool_attn_o = nn.Linear(d_model, 1)
+
         self._reset_parameters()
 
     def _reset_parameters(self):
@@ -58,6 +64,11 @@ class LRPM(nn.Module):
         nn.init.zeros_(self.down_proj.bias)
         nn.init.zeros_(self.up_proj_a.bias)
         nn.init.zeros_(self.up_proj_o.bias)
+        # Zero-init attention pooling → softmax gives uniform weights = mean pooling
+        nn.init.zeros_(self.pool_attn_a.weight)
+        nn.init.zeros_(self.pool_attn_a.bias)
+        nn.init.zeros_(self.pool_attn_o.weight)
+        nn.init.zeros_(self.pool_attn_o.bias)
 
     def forward(self, x):
         """
@@ -73,7 +84,7 @@ class LRPM(nn.Module):
 
         # Shared low-rank bottleneck
         down = self.down_proj(x_nld)
-        down = F.relu(down)
+        # down = F.relu(down)
         down = F.dropout(down, p=self.dropout, training=self.training)
 
         # Separate up-projections → ΔX^a, ΔX^o  (Eq. 6)
@@ -86,9 +97,18 @@ class LRPM(nn.Module):
         delta_x = s_a * delta_a + s_o * delta_o
         delta_x = delta_x * self.adapter_scalar
 
-        # Instance-aware prompts via avg-pool + learnable affine  (Eq. 9)
-        p_a = self.gamma_a * delta_a.mean(dim=1, keepdim=True) + self.beta_a.view(1, 1, -1)
-        p_o = self.gamma_o * delta_o.mean(dim=1, keepdim=True) + self.beta_o.view(1, 1, -1)
+        # Instance-aware prompts via learnable attention pooling (SPDQ-style) + affine  (Eq. 9)
+        # delta_a, delta_o: [B, L, C]
+        attn_a = self.pool_attn_a(self.pool_norm_a(delta_a))  # [B, L, 1]
+        attn_a = F.softmax(attn_a, dim=1)                      # attend over spatial dim
+        f_a = (delta_a * attn_a).sum(dim=1, keepdim=True)      # [B, 1, C]
+
+        attn_o = self.pool_attn_o(self.pool_norm_o(delta_o))  # [B, L, 1]
+        attn_o = F.softmax(attn_o, dim=1)
+        f_o = (delta_o * attn_o).sum(dim=1, keepdim=True)      # [B, 1, C]
+
+        p_a = self.gamma_a * f_a + self.beta_a.view(1, 1, -1)
+        p_o = self.gamma_o * f_o + self.beta_o.view(1, 1, -1)
 
         # Back to LND
         delta_x = delta_x.permute(1, 0, 2)
@@ -496,13 +516,29 @@ class CLIP2(nn.Module):
                 # FFN（冻结，无 LoRA）
                 x = x + block.mlp(block.ln_2(x))
             elif self.visual_finetune_method == "lrpm":
-                # Eq. 10: 将 prompts 作为额外 tokens prepend，经过 ViT 自注意力交互
-                # [p^a_l, p^o_l, X_l] = V_l([p^a_{l-1}, p^o_{l-1}, X_{l-1}])
+                # Prompts prepended → SA interaction → separate → FFN on patches
+                # → LRPM on post-SA patches (SPDQ-style: adapter processes post-MHA features)
                 p_tokens = torch.cat([p_a.permute(1, 0, 2), p_o.permute(1, 0, 2)], dim=0)  # [2, B, C]
                 x_with_prompts = torch.cat([p_tokens, x], dim=0)  # [2+L, B, C]
-                x_out = block(x_with_prompts)  # [2+L, B, C], prompts 与 patches 通过 SA 交互
-                lrpm_x, p_a, p_o = self.lrpm_modules[i](x_out)  # Eq. 6-9: 产生新 prompts + 残差
-                x = x_out[2:] + lrpm_x[2:]  # 残差仅加回原始 tokens，prompt 位置由 LRPM 输出替换
+
+                # SA sublayer: prompts interact with patches via attention
+                residual_sa = x_with_prompts
+                x_sa = block.attention(block.ln_1(x_with_prompts))
+                x_sa = x_sa + residual_sa  # [2+L, B, C]
+
+                # Separate: discard SA-processed prompts, keep patch tokens only
+                x_sa_patches = x_sa[2:]  # [L, B, C]  (CLS + N patches)
+
+                # FFN sublayer on patches only
+                residual_ffn = x_sa_patches
+                x_ffn = block.mlp(block.ln_2(x_sa_patches))
+                x_ffn = x_ffn + residual_ffn  # [L, B, C]
+
+                # LRPM on post-SA patches (SPDQ-style: adapter takes post-MHA features)
+                lrpm_x, p_a, p_o = self.lrpm_modules[i](x_sa_patches)
+
+                # Combine: FFN output + LRPM residual
+                x = x_ffn + lrpm_x  # [L, B, C]
             elif self.visual_finetune_method == "adapter":
                 # MHA + Adapter
                 adapt_x = self.additional_visual_params[i](x, add_residual=False)
