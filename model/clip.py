@@ -104,8 +104,10 @@ class LRPM(nn.Module):
         delta_o = self.up_proj_o(down * mask_o)   # [B, L, C]
 
         # Dynamic per-sample scaling  (Eq. 7-8)
-        s_a = torch.sigmoid(self.scale_a(x_nld))  # [B, L, 1]
-        s_o = torch.sigmoid(self.scale_o(x_nld))  # [B, L, 1]
+        # s_a = torch.sigmoid(self.scale_a(x_nld))  # [B, L, 1]
+        # s_o = torch.sigmoid(self.scale_o(x_nld))  # [B, L, 1]
+        s_a = 0.5
+        s_o = 0.5
         delta_x = s_a * delta_a + s_o * delta_o
         delta_x = delta_x * self.adapter_scalar
 
