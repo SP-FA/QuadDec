@@ -112,8 +112,8 @@ class LRPM(nn.Module):
         delta_x = delta_x * self.adapter_scalar
 
         # Raw pooled features for layer-cumulative prompt accumulation
-        f_a = delta_a.mean(dim=1, keepdim=True)  # [B, 1, C]
-        f_o = delta_o.mean(dim=1, keepdim=True)  # [B, 1, C]
+        # f_a = delta_a.mean(dim=1, keepdim=True)  # [B, 1, C]
+        # f_o = delta_o.mean(dim=1, keepdim=True)  # [B, 1, C]
 
         # Instance-aware prompts via learnable attention pooling (SPDQ-style) + affine  (Eq. 9)
         # delta_a, delta_o: [B, L, C]
@@ -125,8 +125,10 @@ class LRPM(nn.Module):
         attn_o = F.softmax(attn_o, dim=1)
         f_o = (delta_o * attn_o).sum(dim=1, keepdim=True)      # [B, 1, C]
 
-        p_a = self.gamma_a * f_a + self.beta_a.view(1, 1, -1)
-        p_o = self.gamma_o * f_o + self.beta_o.view(1, 1, -1)
+        # p_a = self.gamma_a * f_a + self.beta_a.view(1, 1, -1)
+        # p_o = self.gamma_o * f_o + self.beta_o.view(1, 1, -1)
+        p_a = None
+        p_o = None
 
         # Back to LND
         delta_x = delta_x.permute(1, 0, 2)
@@ -555,15 +557,18 @@ class CLIP2(nn.Module):
                 x_sa_patches = x_sa[2:]  # [L, B, C]
                 residual_ffn = x_sa_patches
                 x_ffn = block.mlp(block.ln_2(x_sa_patches))
-                x_ffn = x_ffn + residual_ffn  # [L, B, C]
 
-                # LRPM on FULL post-SA sequence (incl. SA-processed prompts).
-                # This preserves the prompt chain: p_l = Pool(LRPM(SA([p_{l-1}, x]))).
-                # The attention pooling inside LRPM can attend to p_{l-1} at pos 0,1.
-                lrpm_x, p_a, p_o = self.lrpm_modules[i](x_sa)  # [2+L, B, C]
+                # LRPM on post-SA patches (SPDQ-style: adapter takes post-MHA features)
+                lrpm_x, _, _, f_a, f_o = self.lrpm_modules[i](x_sa_patches)
 
-                # Residual added to FFN output for patches only
-                x = x_ffn + lrpm_x[2:]  # [L, B, C]
+                # Layer-cumulative prompt: p_n = (n-1)/n · p_{n-1} + 1/n · f_n
+                # 等价于 p_L = (1/L) Σ_{l=1}^{L} f_l，保证最终 prompt 均匀包含每层信息
+                n = i + 1  # 1-indexed layer index
+                p_a = (n - 1) / n * p_a + (1 / n) * f_a
+                p_o = (n - 1) / n * p_o + (1 / n) * f_o
+
+                # Combine: FFN output + LRPM residual
+                x = x_ffn + lrpm_x + residual_ffn  # [L, B, C]
             elif self.visual_finetune_method == "adapter":
                 # MHA + Adapter
                 adapt_x = self.additional_visual_params[i](x, add_residual=False)
