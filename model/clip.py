@@ -87,9 +87,18 @@ class LRPM(nn.Module):
         # down = F.relu(down)
         down = F.dropout(down, p=self.dropout, training=self.training)
 
-        # Separate up-projections → ΔX^a, ΔX^o  (Eq. 6)
-        delta_a = self.up_proj_a(down)  # [B, L, C]
-        delta_o = self.up_proj_o(down)  # [B, L, C]
+        # Separate up-projections with token isolation:
+        # attr branch excludes p_o (pos 1), obj branch excludes p_a (pos 0).
+        # This prevents cross-contamination through the shared bottleneck,
+        # complementing the SA-level p_a⟂p_o mask in encode_image.
+        B, S = down.shape[0], down.shape[1]
+        mask_a = torch.ones(B, S, 1, device=down.device, dtype=down.dtype)
+        mask_a[:, 1, :] = 0.0                     # strip p_o for attr
+        delta_a = self.up_proj_a(down * mask_a)   # [B, L, C]
+
+        mask_o = torch.ones(B, S, 1, device=down.device, dtype=down.dtype)
+        mask_o[:, 0, :] = 0.0                     # strip p_a for obj
+        delta_o = self.up_proj_o(down * mask_o)   # [B, L, C]
 
         # Dynamic per-sample scaling  (Eq. 7-8)
         s_a = torch.sigmoid(self.scale_a(x_nld))  # [B, L, 1]
