@@ -521,9 +521,16 @@ class CLIP2(nn.Module):
                 p_tokens = torch.cat([p_a.permute(1, 0, 2), p_o.permute(1, 0, 2)], dim=0)  # [2, B, C]
                 x_with_prompts = torch.cat([p_tokens, x], dim=0)  # [2+L, B, C]
 
-                # SA sublayer: prompts interact with patches via attention
+                # SA sublayer: prompts interact with patches via attention.
+                # Mask out p_a↔p_o cross-attention to prevent Stage 2 disruption:
+                # unfreezing init_p_a changes p_a's Q/K/V, which would otherwise
+                # disturb p_o's post-SA representation through bidirectional attention.
                 residual_sa = x_with_prompts
-                x_sa = block.attention(block.ln_1(x_with_prompts))
+                x_ln = block.ln_1(x_with_prompts)  # [2+L, B, C]
+                L = x_ln.shape[0]
+                mask = torch.zeros(L, L, device=x.device, dtype=x_ln.dtype)
+                mask[0, 1] = mask[1, 0] = float('-inf')  # p_a ⟂ p_o
+                x_sa = block.attn(x_ln, x_ln, x_ln, need_weights=False, attn_mask=mask)[0]
                 x_sa = x_sa + residual_sa  # [2+L, B, C]  (prompts + CLS + patches)
 
                 # FFN sublayer on patches only (prompts replaced each layer)
