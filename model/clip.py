@@ -516,29 +516,29 @@ class CLIP2(nn.Module):
                 # FFN（冻结，无 LoRA）
                 x = x + block.mlp(block.ln_2(x))
             elif self.visual_finetune_method == "lrpm":
-                # Prompts prepended → SA interaction → separate → FFN on patches
-                # → LRPM on post-SA patches (SPDQ-style: adapter processes post-MHA features)
+                # Prompts prepended → SA interaction → FFN on patches → LRPM on
+                # FULL post-SA sequence (SPDQ-style adapter position + prompt chain).
                 p_tokens = torch.cat([p_a.permute(1, 0, 2), p_o.permute(1, 0, 2)], dim=0)  # [2, B, C]
                 x_with_prompts = torch.cat([p_tokens, x], dim=0)  # [2+L, B, C]
 
                 # SA sublayer: prompts interact with patches via attention
                 residual_sa = x_with_prompts
                 x_sa = block.attention(block.ln_1(x_with_prompts))
-                x_sa = x_sa + residual_sa  # [2+L, B, C]
+                x_sa = x_sa + residual_sa  # [2+L, B, C]  (prompts + CLS + patches)
 
-                # Separate: discard SA-processed prompts, keep patch tokens only
-                x_sa_patches = x_sa[2:]  # [L, B, C]  (CLS + N patches)
-
-                # FFN sublayer on patches only
+                # FFN sublayer on patches only (prompts replaced each layer)
+                x_sa_patches = x_sa[2:]  # [L, B, C]
                 residual_ffn = x_sa_patches
                 x_ffn = block.mlp(block.ln_2(x_sa_patches))
                 x_ffn = x_ffn + residual_ffn  # [L, B, C]
 
-                # LRPM on post-SA patches (SPDQ-style: adapter takes post-MHA features)
-                lrpm_x, p_a, p_o = self.lrpm_modules[i](x_sa_patches)
+                # LRPM on FULL post-SA sequence (incl. SA-processed prompts).
+                # This preserves the prompt chain: p_l = Pool(LRPM(SA([p_{l-1}, x]))).
+                # The attention pooling inside LRPM can attend to p_{l-1} at pos 0,1.
+                lrpm_x, p_a, p_o = self.lrpm_modules[i](x_sa)  # [2+L, B, C]
 
-                # Combine: FFN output + LRPM residual
-                x = x_ffn + lrpm_x  # [L, B, C]
+                # Residual added to FFN output for patches only
+                x = x_ffn + lrpm_x[2:]  # [L, B, C]
             elif self.visual_finetune_method == "adapter":
                 # MHA + Adapter
                 adapt_x = self.additional_visual_params[i](x, add_residual=False)
