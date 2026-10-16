@@ -564,8 +564,12 @@ class CLIP2(nn.Module):
                 # Layer-cumulative prompt: p_n = (n-1)/n · p_{n-1} + 1/n · f_n
                 # 等价于 p_L = (1/L) Σ_{l=1}^{L} f_l，保证最终 prompt 均匀包含每层信息
                 n = i + 1  # 1-indexed layer index
-                p_a = (n - 1) / n * p_a + (1 / n) * f_a
-                p_o = (n - 1) / n * p_o + (1 / n) * f_o
+                if i < self.num_layers - 1:           # 非末层：detach 阻断梯度
+                    p_a = (n-1)/n * p_a.detach() + (1/n) * f_a.detach()
+                    p_o = (n-1)/n * p_o.detach() + (1/n) * f_o.detach()
+                else:                                  # 末层：f_a/f_o 正常回传梯度
+                    p_a = (n-1)/n * p_a.detach() + (1/n) * f_a
+                    p_o = (n-1)/n * p_o.detach() + (1/n) * f_o
 
                 # Combine: FFN output + LRPM residual
                 x = x_ffn + lrpm_x + residual_ffn  # [L, B, C]
