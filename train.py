@@ -157,6 +157,9 @@ def main(rank, world_size, cfg):
             num_workers=cfg.num_workers // world_size,
             collate_fn=train_dataset.collate_fn,
             pin_memory=True,
+            persistent_workers=True,
+            prefetch_factor=4,
+            multiprocessing_context="spawn" if cfg.num_workers > 0 else None,
         )
     else:
         train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
@@ -169,6 +172,9 @@ def main(rank, world_size, cfg):
             shuffle=False,
             pin_memory=True,
             drop_last=True,
+            persistent_workers=True,
+            prefetch_factor=4,
+            multiprocessing_context="spawn" if cfg.num_workers > 0 else None,
         )
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load data")
@@ -183,6 +189,9 @@ def main(rank, world_size, cfg):
         shuffle=False,
         pin_memory=True,
         drop_last=False,
+        persistent_workers=True,
+        prefetch_factor=4,
+        multiprocessing_context="spawn" if cfg.num_workers > 0 else None,
     )
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
 

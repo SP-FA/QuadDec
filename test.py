@@ -57,6 +57,9 @@ def main(rank, world_size, cfg):
         shuffle=False,
         pin_memory=True,
         drop_last=False,
+        persistent_workers=True,
+        prefetch_factor=4,
+        multiprocessing_context="spawn" if cfg.num_workers > 0 else None,
     )
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load model")
