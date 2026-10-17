@@ -79,6 +79,9 @@ class LRPM(nn.Module):
             delta_x: [L, B, C]  adaptive feature residual (Eq. 7).
             p_a:     [B, 1, C]  instance-aware attribute prompt (Eq. 9).
             p_o:     [B, 1, C]  instance-aware object prompt (Eq. 9).
+            f_a:     [B, 1, C]  raw pooled attribute feature (pre-gamma/beta),
+                                used for layer-cumulative prompt accumulation.
+            f_o:     [B, 1, C]  raw pooled object feature (pre-gamma/beta).
         """
         x_nld = x.permute(1, 0, 2)  # [B, L, C]
 
@@ -101,10 +104,16 @@ class LRPM(nn.Module):
         delta_o = self.up_proj_o(down * mask_o)   # [B, L, C]
 
         # Dynamic per-sample scaling  (Eq. 7-8)
-        s_a = torch.sigmoid(self.scale_a(x_nld))  # [B, L, 1]
-        s_o = torch.sigmoid(self.scale_o(x_nld))  # [B, L, 1]
+        # s_a = torch.sigmoid(self.scale_a(x_nld))  # [B, L, 1]
+        # s_o = torch.sigmoid(self.scale_o(x_nld))  # [B, L, 1]
+        s_a = 0.5
+        s_o = 0.5
         delta_x = s_a * delta_a + s_o * delta_o
         delta_x = delta_x * self.adapter_scalar
+
+        # Raw pooled features for layer-cumulative prompt accumulation
+        # f_a = delta_a.mean(dim=1, keepdim=True)  # [B, 1, C]
+        # f_o = delta_o.mean(dim=1, keepdim=True)  # [B, 1, C]
 
         # Instance-aware prompts via learnable attention pooling (SPDQ-style) + affine  (Eq. 9)
         # delta_a, delta_o: [B, L, C]
@@ -116,13 +125,15 @@ class LRPM(nn.Module):
         attn_o = F.softmax(attn_o, dim=1)
         f_o = (delta_o * attn_o).sum(dim=1, keepdim=True)      # [B, 1, C]
 
-        p_a = self.gamma_a * f_a + self.beta_a.view(1, 1, -1)
-        p_o = self.gamma_o * f_o + self.beta_o.view(1, 1, -1)
+        # p_a = self.gamma_a * f_a + self.beta_a.view(1, 1, -1)
+        # p_o = self.gamma_o * f_o + self.beta_o.view(1, 1, -1)
+        p_a = None
+        p_o = None
 
         # Back to LND
         delta_x = delta_x.permute(1, 0, 2)
 
-        return delta_x, p_a, p_o
+        return delta_x, p_a, p_o, f_a, f_o
 
 
 class Adapter(nn.Module):
@@ -543,16 +554,26 @@ class CLIP2(nn.Module):
                 x_sa = block.attn(x_ln, x_ln, x_ln, need_weights=False, attn_mask=mask)[0]
                 x_sa = x_sa + residual_sa  # [2+L, B, C]  (prompts + CLS + patches)
 
-                # FFN on ALL tokens (prompts included) → nonlinear refinement
-                residual_ffn = x_sa
-                x_ffn_all = block.mlp(block.ln_2(x_sa))
-                x_ffn_all = x_ffn_all + residual_ffn  # [2+L, B, C]
+                # FFN sublayer on patches only (prompts replaced each layer)
+                x_sa_patches = x_sa[2:]  # [L, B, C]
+                residual_ffn = x_sa_patches
+                x_ffn = block.mlp(block.ln_2(x_sa_patches))
 
-                # LRPM on post-SA (not post-FFN): preserves attention structure
-                lrpm_x, p_a, p_o = self.lrpm_modules[i](x_sa)  # [2+L, B, C]
+                # LRPM on post-SA patches (SPDQ-style: adapter takes post-MHA features)
+                lrpm_x, _, _, f_a, f_o = self.lrpm_modules[i](x_sa_patches)
 
-                # FFN output + LRPM residual — for patches only
-                x = x_ffn_all[2:] + lrpm_x[2:]  # [L, B, C]
+                # Layer-cumulative prompt: p_n = (n-1)/n · p_{n-1} + 1/n · f_n
+                # 等价于 p_L = (1/L) Σ_{l=1}^{L} f_l，保证最终 prompt 均匀包含每层信息
+                n = i + 1  # 1-indexed layer index
+                if i < self.num_layers - 1:           # 非末层：detach 阻断梯度
+                    p_a = (n-1)/n * p_a.detach() + (1/n) * f_a.detach()
+                    p_o = (n-1)/n * p_o.detach() + (1/n) * f_o.detach()
+                else:                                  # 末层：f_a/f_o 正常回传梯度
+                    p_a = (n-1)/n * p_a.detach() + (1/n) * f_a
+                    p_o = (n-1)/n * p_o.detach() + (1/n) * f_o
+
+                # Combine: FFN output + LRPM residual
+                x = x_ffn + lrpm_x + residual_ffn  # [L, B, C]
             elif self.visual_finetune_method == "adapter":
                 # MHA + Adapter
                 adapt_x = self.additional_visual_params[i](x, add_residual=False)

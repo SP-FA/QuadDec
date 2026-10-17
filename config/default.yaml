@@ -5,7 +5,7 @@ eval_split: "val"
 tiny: False  # a small subset of the dataset for debugging
 ow: False
 
-num_workers: 4
+num_workers: 8
 
 #########################################################################################
 # model
