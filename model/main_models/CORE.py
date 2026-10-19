@@ -226,9 +226,10 @@ class CORE(nn.Module):
 
         if self.rounds == 1:
             # === 退化路径：单轮 attribute attention，无 GRU/gate/selector/residual ===
-            ao_fusion = self.query_fusion_gate(
-                torch.cat([o_feat, img_cls], dim=-1)
-            ).unsqueeze(-1)  # [B, 1, 1]
+            # ao_fusion = self.query_fusion_gate(
+            #     torch.cat([o_feat, img_cls], dim=-1)
+            # ).unsqueeze(-1)  # [B, 1, 1]
+            ao_fusion = None
             # queries = ao_fusion * a_query + (1 - ao_fusion) * o_feat.unsqueeze(1)
             queries = a_query
 
@@ -245,8 +246,8 @@ class CORE(nn.Module):
                 "output_v": self._build_output([evidence], o_feat, img_cls, img_cls),
                 "patch_masks": torch.stack([mask], 1),
                 "soft_weights": torch.stack([soft_w], 1) if soft_w is not None else None,
-                "ao_fusion_mean": ao_fusion.detach().mean().item() if not verbose else None,
-                "ao_fusion_std": ao_fusion.detach().std().item() if not verbose else None,
+                "ao_fusion_mean": ao_fusion.detach().mean().item() if verbose else None,
+                "ao_fusion_std": ao_fusion.detach().std().item() if verbose else None,
                 "gate_stats": [gs] if not verbose else None,
                 "img_feat": img_feat,
                 "img_cls": img_cls,
@@ -254,23 +255,24 @@ class CORE(nn.Module):
                 "layer_indices": self.layer_indices,
             }
         else:
-            state, masks, round_feats, soft_weights_list, gate_stats_list, r0_scores = self._decode_evidence(
-                img_cls, img_feat, o_feat, a_query
-            )
+            raise NotImplementedError("Multi-round forward is not implemented in this snippet.")
+            # state, masks, round_feats, soft_weights_list, gate_stats_list, r0_scores = self._decode_evidence(
+            #     img_cls, img_feat, o_feat, a_query
+            # )
 
-            result = {
-                "output_v": self._build_output(round_feats, o_feat, state, img_cls),
-                "patch_masks": torch.stack(masks, 1),
-                "soft_weights": torch.stack(soft_weights_list, 1) if soft_weights_list[0] is not None else None,
-                "gate_stats": gate_stats_list,
-                "img_feat": img_feat,
-                "img_cls": img_cls,
-                "selector_scores": r0_scores,
-                "layer_indices": self.layer_indices,
-            }
+            # result = {
+            #     "output_v": self._build_output(round_feats, o_feat, state, img_cls),
+            #     "patch_masks": torch.stack(masks, 1),
+            #     "soft_weights": torch.stack(soft_weights_list, 1) if soft_weights_list[0] is not None else None,
+            #     "gate_stats": gate_stats_list,
+            #     "img_feat": img_feat,
+            #     "img_cls": img_cls,
+            #     "selector_scores": r0_scores,
+            #     "layer_indices": self.layer_indices,
+            # }
 
         # --- 反事实前向（仅训练时 + LRPM 启用 + rounds>1） ---
-        if p_o is not None and self.training and self.rounds > 1:
+        if p_o is not None and self.training and self.rounds > 1 and self.cfg.get("use_counterfactual_loss", False):
             # 为每个样本随机选一个不同类的 o_query，保证反事实损失稳定
             obj_label = batch["obj_label"].to(p_o.device)
             perm = torch.zeros(B, dtype=torch.long, device=p_o.device)
