@@ -94,13 +94,7 @@ class LRPM(nn.Module):
         # attr branch excludes p_o (pos 1), obj branch excludes p_a (pos 0).
         # This prevents cross-contamination through the shared bottleneck,
         # complementing the SA-level p_a⟂p_o mask in encode_image.
-        # B, S = down.shape[0], down.shape[1]
-        # mask_a = torch.ones(B, S, 1, device=down.device, dtype=down.dtype)
-        # mask_a[:, 1, :] = 0.0                     # strip p_o for attr
         delta_a = self.up_proj_a(down)   # [B, L, C]
-
-        # mask_o = torch.ones(B, S, 1, device=down.device, dtype=down.dtype)
-        # mask_o[:, 0, :] = 0.0                     # strip p_a for obj
         delta_o = self.up_proj_o(down)   # [B, L, C]
 
         # Dynamic per-sample scaling  (Eq. 7-8)
@@ -110,10 +104,6 @@ class LRPM(nn.Module):
         s_o = 0.5
         delta_x = s_a * delta_a + s_o * delta_o
         delta_x = delta_x * self.adapter_scalar
-
-        # Raw pooled features for layer-cumulative prompt accumulation
-        # f_a = delta_a.mean(dim=1, keepdim=True)  # [B, 1, C]
-        # f_o = delta_o.mean(dim=1, keepdim=True)  # [B, 1, C]
 
         # Instance-aware prompts via learnable attention pooling (SPDQ-style) + affine  (Eq. 9)
         # delta_a, delta_o: [B, L, C]
@@ -132,7 +122,6 @@ class LRPM(nn.Module):
 
         # Back to LND
         delta_x = delta_x.permute(1, 0, 2)
-
         return delta_x, p_a, p_o, f_a, f_o
 
 
