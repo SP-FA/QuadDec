@@ -3,6 +3,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 import math
 
+from model.FFN import AddNorm, FeedForwardNetwork
+
 
 # ---------------------------------------------------------------------------
 # 标准 Attention
@@ -230,3 +232,20 @@ class Attention_PreSoftmax(nn.Module):
         attn = self.dropout(F.softmax(scores, dim=-1))
         output = torch.matmul(attn, v)
         return output, attn
+
+
+class AttentionBlock(nn.Module):
+    def __init__(self, dim, n_heads, dropout=0.1):
+        super().__init__()
+        self.attn = MultiHeadAttention(dim, n_heads, dropout)
+        self.ffn = FeedForwardNetwork(dim, dim * 4, dropout)
+        self.addnorm1 = AddNorm(dim, dropout)
+        self.addnorm2 = AddNorm(dim, dropout)
+
+    def forward(self, q, k, v, mask=None, normalized=False, bias=None):
+        x2, _ = self.attn(q, k, v, mask, normalized, bias)
+        x = self.addnorm1(x, x2)
+        x2 = self.ffn(x)
+        x = self.addnorm2(x, x2)
+        return x
+

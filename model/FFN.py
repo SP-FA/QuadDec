@@ -27,14 +27,14 @@ class FeedForwardNetwork(nn.Module):
         self.activation = _get_activation(activation)
         self.dropout = nn.Dropout(dropout)
         self.linear2 = nn.Linear(dim_ffn, dim)
-        self.add_norm = AddNorm(dim, dropout)
+        # self.add_norm = AddNorm(dim, dropout)
     
     def forward(self, x):
         with autocast(device_type="cuda", enabled=False):
             x2 = self.activation(self.linear1(x))
             x2 = self.dropout(x2)
             x2 = self.linear2(x2)
-        x = self.add_norm(x, x2)
+        # x = self.add_norm(x, x2)
         return x
 
 

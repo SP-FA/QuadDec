@@ -81,20 +81,24 @@ def train_one_epoch(
 
                 gate_info = ""
                 gs = res.get("gate_stats", None)
-                if gs is not None and len(gs) >= 2:
-                    g0, g1 = gs[0], gs[1]
-                    gate_info = (
-                        f"gate_r0=[μ:{g0['gate_mean']:.3f} σ:{g0['gate_std']:.3f} "
-                        f"z:{g0['gate_zero_frac']:.2f} Δ:{g0['delta_norm']:.3f}] "
-                        f"gate_r1=[μ:{g1['gate_mean']:.3f} σ:{g1['gate_std']:.3f} "
-                        f"z:{g1['gate_zero_frac']:.2f} Δ:{g1['delta_norm']:.3f}]"
-                    )
+                if gs is not None and len(gs) >= 1:
+                    g0 = gs[0]
+                    # Gate diagnostics (multi-round only)
+                    if len(gs) >= 2 and "gate_mean" in g0:
+                        g1 = gs[1]
+                        gate_info = (
+                            f"gate_r0=[μ:{g0['gate_mean']:.3f} σ:{g0['gate_std']:.3f} "
+                            f"z:{g0['gate_zero_frac']:.2f} Δ:{g0['delta_norm']:.3f}] "
+                            f"gate_r1=[μ:{g1['gate_mean']:.3f} σ:{g1['gate_std']:.3f} "
+                            f"z:{g1['gate_zero_frac']:.2f} Δ:{g1['delta_norm']:.3f}]"
+                        )
                     # Per-layer score distribution (round 0 only)
                     n_layers = sum(1 for k in g0 if k.startswith("L") and k.endswith("_mean"))
                     if n_layers >= 2:
                         means = [f"{g0[f'L{li}_mean']:.3f}" for li in range(n_layers)]
                         kfracs = [f"{g0[f'L{li}_k%']:.2f}" for li in range(n_layers)]
-                        gate_info += f" layer_μ=[{','.join(means)}] layer_k%=[{','.join(kfracs)}]"
+                        focus  = [f"{g0[f'L{li}_foc']:.3f}" for li in range(n_layers)]
+                        gate_info += f" layer_μ=[{','.join(means)}] layer_k%=[{','.join(kfracs)}] layer_foc=[{','.join(focus)}]"
 
                 # Query fusion gate diagnostics (rounds==1 minimal model)
                 af_mean = res.get("ao_fusion_mean", None)

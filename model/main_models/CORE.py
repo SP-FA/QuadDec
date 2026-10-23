@@ -2,7 +2,7 @@ import torch
 from torch import nn
 
 from model.clip import CLIP2
-from model.attention import MultiHeadAttention
+from model.attention import AttentionBlock, MultiHeadAttention
 from model.FFN import PredictHead
 from model.sparse_patch import SparsePatchSelector
 
@@ -42,8 +42,11 @@ class CORE(nn.Module):
         self.o_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
         self.a_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
 
-        self.o_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
-        self.a_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
+        # self.o_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
+        # self.a_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
+
+        self.o_attn = AttentionBlock(self.dim, cfg.n_heads, cfg.dropout)
+        self.a_attn = AttentionBlock(self.dim, cfg.n_heads, cfg.dropout)
 
         self.selector = SparsePatchSelector(
             self.dim,
@@ -51,11 +54,11 @@ class CORE(nn.Module):
             cfg.get("sparse_patch_mode", "none"),
             cfg.get("sparse_patch_temperature", 1.0),
         )
-        self.state_cell = nn.GRUCell(self.dim * 2, self.dim)
-        self.residual_gate = nn.Sequential(
-            nn.Linear(self.dim * 2, self.dim), 
-            nn.Sigmoid()
-        )
+        # self.state_cell = nn.GRUCell(self.dim * 2, self.dim)
+        # self.residual_gate = nn.Sequential(
+        #     nn.Linear(self.dim * 2, self.dim), 
+        #     nn.Sigmoid()
+        # )
 
         self.a_head = PredictHead(self.dim)
         self.o_head = PredictHead(self.dim)
@@ -73,12 +76,12 @@ class CORE(nn.Module):
             nn.Linear(self.dim * 4, self.dim),
         )
 
-        self.query_fusion_gate = nn.Sequential(
-            nn.Linear(self.dim * 2, self.dim),
-            nn.ReLU(),
-            nn.Linear(self.dim, 1),
-            nn.Sigmoid()
-        )
+        # self.query_fusion_gate = nn.Sequential(
+        #     nn.Linear(self.dim * 2, self.dim),
+        #     nn.ReLU(),
+        #     nn.Linear(self.dim, 1),
+        #     nn.Sigmoid()
+        # )
 
     def load_stage1_pretrained(self, ckpt_path):
         """Load Stage-1 pretrained weights for selector, o_attn, o_head, and o_query.
@@ -108,11 +111,18 @@ class CORE(nn.Module):
         layer_mean = scores_l.mean(-1)  # [B, L]
         layer_std = scores_l.std(-1)    # [B, L]
         layer_k_frac = mask.float().view(-1, self.n_layers, n_patches_per_layer).sum(-1) / mask.float().sum(-1, keepdim=True)
+
+        # Cross-layer normalized score mass: softmax over layers
+        # → shows which layer the model focuses on (sums to 1 across layers)
+        layer_score_mass = scores_l.sum(-1)  # [B, L]
+        layer_focus = layer_score_mass.softmax(-1).mean(0)  # [L]
+
         stats = {}
         for li in range(self.n_layers):
             stats[f"L{li}_mean"] = round(layer_mean[:, li].mean().item(), 4)
             stats[f"L{li}_std"]  = round(layer_std[:, li].mean().item(), 4)
             stats[f"L{li}_k%"]   = round(layer_k_frac[:, li].mean().item(), 3)
+            stats[f"L{li}_foc"]  = round(layer_focus[li].item(), 4)
         return stats
 
     def _decode_evidence(self, img_cls, img_feat, o_feat, a_query):
@@ -246,8 +256,8 @@ class CORE(nn.Module):
                 "output_v": self._build_output([evidence], o_feat, img_cls, img_cls),
                 "patch_masks": torch.stack([mask], 1),
                 "soft_weights": torch.stack([soft_w], 1) if soft_w is not None else None,
-                "ao_fusion_mean": ao_fusion.detach().mean().item() if verbose else None,
-                "ao_fusion_std": ao_fusion.detach().std().item() if verbose else None,
+                "ao_fusion_mean": ao_fusion.detach().mean().item() if (verbose and ao_fusion is not None) else None,
+                "ao_fusion_std": ao_fusion.detach().std().item() if (verbose and ao_fusion is not None) else None,
                 "gate_stats": [gs] if not verbose else None,
                 "img_feat": img_feat,
                 "img_cls": img_cls,
@@ -272,30 +282,30 @@ class CORE(nn.Module):
             # }
 
         # --- 反事实前向（仅训练时 + LRPM 启用 + rounds>1） ---
-        if p_o is not None and self.training and self.rounds > 1 and self.cfg.get("use_counterfactual_loss", False):
-            # 为每个样本随机选一个不同类的 o_query，保证反事实损失稳定
-            obj_label = batch["obj_label"].to(p_o.device)
-            perm = torch.zeros(B, dtype=torch.long, device=p_o.device)
-            for i in range(B):
-                diff_idx = (obj_label != obj_label[i]).nonzero(as_tuple=True)[0]
-                if len(diff_idx) > 0:
-                    perm[i] = diff_idx[torch.randint(0, len(diff_idx), (1,), device=p_o.device)]
-                else:
-                    perm[i] = i  # fallback: batch 内全是同一类
-            p_o_cf = p_o[perm]  # [B, 1, C]
+        # if p_o is not None and self.training and self.rounds > 1 and self.cfg.get("use_counterfactual_loss", False):
+        #     # 为每个样本随机选一个不同类的 o_query，保证反事实损失稳定
+        #     obj_label = batch["obj_label"].to(p_o.device)
+        #     perm = torch.zeros(B, dtype=torch.long, device=p_o.device)
+        #     for i in range(B):
+        #         diff_idx = (obj_label != obj_label[i]).nonzero(as_tuple=True)[0]
+        #         if len(diff_idx) > 0:
+        #             perm[i] = diff_idx[torch.randint(0, len(diff_idx), (1,), device=p_o.device)]
+        #         else:
+        #             perm[i] = i  # fallback: batch 内全是同一类
+        #     p_o_cf = p_o[perm]  # [B, 1, C]
 
-            o_feat_cf, _ = self.o_attn(p_o_cf, img_feat, img_feat)
-            o_feat_cf = o_feat_cf.squeeze(1)
+        #     o_feat_cf, _ = self.o_attn(p_o_cf, img_feat, img_feat)
+        #     o_feat_cf = o_feat_cf.squeeze(1)
 
-            state_cf, _, round_feats_cf, _, _, _ = self._decode_evidence(
-                img_cls, img_feat, o_feat_cf, a_query
-            )
+        #     state_cf, _, round_feats_cf, _, _, _ = self._decode_evidence(
+        #         img_cls, img_feat, o_feat_cf, a_query
+        #     )
 
-            result["output_v_cf"] = self._build_output(
-                round_feats_cf, o_feat_cf, state_cf, img_cls
-            )
-            result["cf_perm"] = perm
-            result["obj_label"] = batch["obj_label"]
+        #     result["output_v_cf"] = self._build_output(
+        #         round_feats_cf, o_feat_cf, state_cf, img_cls
+        #     )
+        #     result["cf_perm"] = perm
+        #     result["obj_label"] = batch["obj_label"]
 
         if return_attention:
             result.update({
