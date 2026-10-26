@@ -196,23 +196,10 @@ def main(rank, world_size, cfg):
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
 
     # ------------------------------------------------------------------
-    #  Two-stage setup: GQA bbox lookup
+    #  Stage 1 config
     # ------------------------------------------------------------------
     stage1_epochs = cfg.get("stage1_epochs", 0)
     stage1_ckpt_path = None
-
-    if stage1_epochs > 0 and cfg.model_name == "core":
-        from utils.gqa_bbox import GQABboxLookup
-        gqa_dir = cfg.get("gqa_scene_graph_dir", "/home/data/GQA")
-        vg_dir = cfg.get("vg_data_dir", "/home/spfa/data/VG")
-        bbox_lookup = GQABboxLookup(gqa_scene_graph_dir=gqa_dir, vg_data_dir=vg_dir)
-        train_dataset.gqa_bbox_lookup = bbox_lookup
-        eval_dataset.gqa_bbox_lookup = bbox_lookup  # for visualization in stage1_evaluate
-        n_layers = len(cfg.layer_indices)
-        train_dataset.gqa_n_layers = n_layers
-        eval_dataset.gqa_n_layers = n_layers
-        if rank == 0:
-            logger.info(f"GQA bbox lookup initialized at {gqa_dir}")
 
     # ==================================================================
     #  Stage 1: Bbox 定位训练
@@ -254,7 +241,7 @@ def main(rank, world_size, cfg):
         fsdp_model = _wrap_fsdp(model, rank)
         logger.stop_timer(rank, "load model", "Stage 1 model initialized")
 
-        # Criterion (stage1: only obj classification + bbox regression)
+        # Criterion (stage1: object classification only)
         criterion = CORECriterion(cfg).to(rank)
         criterion.current_stage = "stage1"
         criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
@@ -269,10 +256,10 @@ def main(rank, world_size, cfg):
         # --- Stage 1 training loop ---
         if rank == 0:
             logger.info(
-                f"Stage 1: Bbox Localization Training\n"
+                f"Stage 1: Object Localization Training\n"
                 f"Epochs:    {stage1_epochs}\n"
                 f"Trainable: selector, o_attn, o_head, o_query, LRPM\n"
-                f"Losses:    loss_obj + λ·loss_bbox (λ={cfg.lambda_bbox})\n"
+                f"Losses:    loss_obj\n"
                 f"LR:        {cfg.stage1_lr}\n"
                 f"WD:        {cfg.stage1_weight_decay}\n"
                 f"Data:      {len(eval_dataset.data_info['train'])} train samples, "
@@ -317,7 +304,6 @@ def main(rank, world_size, cfg):
                         f"--- Stage 1 Eval Epoch: [{E + 1}/{stage1_epochs}] ---\n"
                         f"    Obj Head Acc: {stats['o_head_acc']:.4f}\n"
                         f"    loss_obj:     {avg_loss.get('loss_obj', 0):.4f}\n"
-                        f"    loss_bbox:    {avg_loss.get('loss_bbox', 0):.4f}\n"
                         f"    total_loss:   {avg_loss.get('total_loss', 0):.4f}"
                     )
 
@@ -345,9 +331,6 @@ def main(rank, world_size, cfg):
         dist.barrier()
         if rank == 0:
             logger.info("Stage 1 resources cleaned up")
-
-    # Clear GQA bbox lookup (no longer needed in Stage 2)
-    train_dataset.gqa_bbox_lookup = None
 
     # ==================================================================
     #  Stage 2: Full CZSL training
