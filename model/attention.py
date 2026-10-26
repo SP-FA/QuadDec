@@ -243,9 +243,9 @@ class AttentionBlock(nn.Module):
         self.addnorm2 = AddNorm(dim, dropout)
 
     def forward(self, q, k, v, mask=None, normalized=False, bias=None):
-        x2, _ = self.attn(q, k, v, mask, normalized, bias)
+        x2, attn = self.attn(q, k, v, mask, normalized, bias)
         x = self.addnorm1(q, x2)
         x2 = self.ffn(x)
         x = self.addnorm2(x, x2)
-        return x
+        return x, attn
 
