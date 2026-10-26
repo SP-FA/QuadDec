@@ -335,10 +335,18 @@ def evaluate(
                 if r0_scores is not None:
                     r0_scores = r0_scores[-1].cpu()  # [N] 最后一个样本
 
+                # --- attr attention 权重 ---
+                attn_a = last_res.get("attn_a", None)
+                attn_weights = None
+                if attn_a is not None:
+                    # [B, n_heads, 1, k] → mean heads → [B, 1, k] → [k]
+                    attn_weights = attn_a[-1].mean(dim=0).squeeze().cpu().float().numpy()
+
                 visualize_sparse_patches(
                     image_tensor, mask, cfg.layer_indices,
                     attr_str, obj_str, save_path,
                     selector_scores=r0_scores,
+                    attn_weights=attn_weights,
                 )
                 logger2.info(f"Sparse patch visualization saved to {save_path}")
     else:
@@ -469,6 +477,12 @@ def stage1_evaluate(
                     f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
 
+                # --- Val attr attention 权重 ---
+                val_attn_a = last_res.get("attn_a", None)
+                val_attn_weights = None
+                if val_attn_a is not None:
+                    val_attn_weights = val_attn_a[-1].mean(dim=0).squeeze().cpu().float().numpy()
+
                 # --- Train 样本数据（已在所有 rank 上前向过） ---
                 train_kw = {}
                 if train_batch is not None and train_res is not None:
@@ -484,11 +498,17 @@ def stage1_evaluate(
                             "train_attr_str": vocab["attr"]["id2str"][t_a_id],
                             "train_obj_str": vocab["obj"]["id2str"][t_o_id],
                         }
+                        # --- Train attr attention 权重 ---
+                        t_attn_a = train_res.get("attn_a")
+                        if t_attn_a is not None:
+                            t_attn_w = t_attn_a[-1].mean(dim=0).squeeze().cpu().float().numpy()
+                            train_kw["train_attn_weights"] = t_attn_w
 
                 visualize_sparse_patches(
                     val_image, None, cfg.layer_indices,
                     val_attr, val_obj, save_path,
                     selector_scores=val_scores,
+                    attn_weights=val_attn_weights,
                     **train_kw,
                 )
                 logger2.info(f"Sparse patch visualization saved to {save_path}")

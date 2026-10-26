@@ -162,7 +162,7 @@ class CORE(nn.Module):
                 + (1 - ao_fusion) * o_feat.unsqueeze(1)
                 + state.unsqueeze(1)
             ) / 2
-            evidence, _ = self.a_attn(queries, selected, selected)
+            evidence, attn_a = self.a_attn(queries, selected, selected)
             evidence = evidence.squeeze(1)  # [B, C]
 
             gate = self.residual_gate(
@@ -244,7 +244,7 @@ class CORE(nn.Module):
             queries = a_query
 
             selected, mask, soft_w, scores = self.selector(img_feat, o_feat, return_scores=True)
-            evidence, _ = self.a_attn(queries, selected, selected)
+            evidence, attn_a = self.a_attn(queries, selected, selected)
             evidence = evidence.squeeze(1)  # [B, C]
 
             if scores is not None and self.n_layers > 1:
@@ -262,6 +262,7 @@ class CORE(nn.Module):
                 "img_feat": img_feat,
                 "img_cls": img_cls,
                 "selector_scores": scores,
+                "attn_a": attn_a,
                 "layer_indices": self.layer_indices,
             }
         else:

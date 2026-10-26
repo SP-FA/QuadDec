@@ -1,7 +1,7 @@
 """SparsePatchSelector 可视化工具。
 
 将每轮 refinement、每层特征图的 patch 选择叠加到 CLIP 图像上。
-布局：CLIP 图 + 各层 patch 选择。
+布局：CLIP 图 + 各层 patch 选择 / score 热力图 / attr attention。
 """
 from __future__ import annotations
 
@@ -49,6 +49,15 @@ def _per_layer_scores(scores: np.ndarray, layer_idx: int, num_layers: int,
     start = layer_idx * pp_layer
     end   = start + pp_layer
     return scores[start:end].reshape(grid, grid)
+
+
+def _per_layer_attn(attn_map: np.ndarray, layer_idx: int, num_layers: int,
+                    grid: int) -> np.ndarray:
+    """从展平的 attention map 中提取单层 [grid, grid]，未选中位置为 NaN。"""
+    pp_layer = grid * grid
+    start = layer_idx * pp_layer
+    end   = start + pp_layer
+    return attn_map[start:end].reshape(grid, grid)
 
 
 # ---------------------------------------------------------------------------
@@ -138,6 +147,51 @@ def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
 
 
 # ---------------------------------------------------------------------------
+#  attr attention cell（仅选中 patch 填色，未选中保持白色）
+# ---------------------------------------------------------------------------
+
+ATTN_CMAP = plt.cm.YlOrRd  # 黄→红，与 score 的 coolwarm 区分
+
+
+def _draw_attn_cell(ax: plt.Axes, layer_attn: np.ndarray, grid: int,
+                     patch_size: int, norm: mcolors.Normalize = None):
+    """绘制单层 attention 热力图。仅对非 NaN（选中）patch 填色，未选中留白。"""
+    ax.set_facecolor("white")
+    ax.set_xlim(0, IMAGE_SIZE)
+    ax.set_ylim(IMAGE_SIZE, 0)
+    ax.set_xticks([])
+    ax.set_yticks([])
+
+    for i in range(grid + 1):
+        pos = i * patch_size
+        ax.axhline(y=pos, color="gray", linewidth=0.5, alpha=0.4)
+        ax.axvline(x=pos, color="gray", linewidth=0.5, alpha=0.4)
+
+    valid_mask = ~np.isnan(layer_attn)
+    if norm is None:
+        if valid_mask.any():
+            vmin, vmax = float(layer_attn[valid_mask].min()), float(layer_attn[valid_mask].max())
+        else:
+            vmin, vmax = -1.0, 1.0
+        if vmin == vmax:
+            vmin, vmax = vmin - 0.1, vmax + 0.1
+        norm = mcolors.Normalize(vmin=vmin, vmax=vmax, clip=True)
+
+    for r in range(grid):
+        for c in range(grid):
+            val = layer_attn[r, c]
+            if np.isnan(val):
+                continue  # 未选中 → 白色
+            color = ATTN_CMAP(norm(float(val)))
+            rect = mpatches.Rectangle(
+                (c * patch_size, r * patch_size),
+                patch_size, patch_size,
+                linewidth=0, facecolor=color, alpha=0.85,
+            )
+            ax.add_patch(rect)
+
+
+# ---------------------------------------------------------------------------
 #  行绘制
 # ---------------------------------------------------------------------------
 
@@ -158,6 +212,42 @@ def _draw_score_row(axes, row_idx, image, scores_np,
                          norm=global_norm)
 
 
+def _draw_attn_row(axes, row_idx, image, attn_map,
+                   num_layers, grid, patch_size, global_norm=None):
+    _draw_image_cell(axes[row_idx, 0], image, grid, patch_size)
+    for l in range(num_layers):
+        layer_attn = _per_layer_attn(attn_map, l, num_layers, grid)
+        _draw_attn_cell(axes[row_idx, 1 + l], layer_attn, grid, patch_size,
+                        norm=global_norm)
+
+
+# ---------------------------------------------------------------------------
+#  attention 权重 scatter
+# ---------------------------------------------------------------------------
+
+def _scatter_attn(attn_weights: np.ndarray, mask: np.ndarray,
+                  total_patches: int) -> np.ndarray:
+    """将 attention 权重按 selection mask 散列到展平 patch 数组。
+
+    Args:
+        attn_weights: [k] 选中 patch 的 attention 权重（已平均 heads）。
+        mask:         [total_patches] bool 选择掩码。
+        total_patches: int.
+
+    Returns:
+        [total_patches] 数组，选中位置为 attn 权重，其余为 NaN。
+    """
+    attn_map = np.full(total_patches, np.nan)
+    sel_idx = np.where(mask)[0]
+    if len(sel_idx) == len(attn_weights):
+        attn_map[sel_idx] = attn_weights
+    else:
+        # 截断或补零（防御性）
+        n = min(len(sel_idx), len(attn_weights))
+        attn_map[sel_idx[:n]] = attn_weights[:n]
+    return attn_map
+
+
 # ---------------------------------------------------------------------------
 #  主入口
 # ---------------------------------------------------------------------------
@@ -170,9 +260,12 @@ def visualize_sparse_patches(
     obj_str: str,
     save_path: str,
     selector_scores: torch.Tensor = None,
+    # --- 可选的 attr attention ---
+    attn_weights: np.ndarray = None,
     # --- 可选的 train 样本 ---
     train_image_tensor: torch.Tensor = None,
     train_selector_scores: torch.Tensor = None,
+    train_attn_weights: np.ndarray = None,
     train_attr_str: str = "",
     train_obj_str: str = "",
 ):
@@ -182,15 +275,23 @@ def visualize_sparse_patches(
       Col 0: CLIP 预处理图 + 网格
       Col 1..: 各层 patch 选择
 
-    行顺序:
+    行顺序（从上到下）:
       Row 0..R-1: 每轮 refinement 的 mask（如有）
-      Row R:     val per-layer 归一化 scores（各层独立 vmin/vmax）
-      Row R+1:   val 统一归一化 scores（全局 vmin/vmax，观察注意力在哪层）
-      Row R+2:   train per-layer 归一化 scores（如有 train 样本）
-      Row R+3:   train 统一归一化 scores（如有 train 样本）
+      — selector scores —
+      Row R:     val per-layer 归一化 scores
+      Row R+1:   val 统一归一化 scores
+      — attr attention —
+      Row R+2:   val per-layer 归一化 attn（仅选中 patch 填色）
+      Row R+3:   val 统一归一化 attn
+      — train（如有）—
+      Row R+4:   train per-layer scores
+      Row R+5:   train unified scores
+      Row R+6:   train per-layer attn
+      Row R+7:   train unified attn
     """
     draw_mask = patch_masks is not None
     draw_score = selector_scores is not None
+    draw_attn = attn_weights is not None
     has_train = train_selector_scores is not None
     if not draw_mask and not draw_score:
         raise ValueError("至少需要 patch_masks 或 selector_scores 之一非 None")
@@ -230,12 +331,26 @@ def visualize_sparse_patches(
                 union_ = union_ | sb
             coverage = intersection.sum() / max(union_.sum(), 1)
 
+    # ---- attention scatter ----
+    val_attn_map = None
+    if draw_attn and draw_mask:
+        mask_np = patch_masks[0].bool().cpu().numpy()  # round 0 mask
+        val_attn_map = _scatter_attn(attn_weights, mask_np, total_patches)
+
+    train_attn_map = None
+    train_mask_np = None
+    if has_train and train_attn_weights is not None and draw_mask:
+        train_mask_np = patch_masks[0].bool().cpu().numpy()
+        train_attn_map = _scatter_attn(train_attn_weights, train_mask_np, total_patches)
+
     # ---- 布局 ----
-    n_cols = num_layers + 1  # CLIP image + 各层
+    n_cols = num_layers + 1
     mask_rows = rounds if draw_mask else 0
-    val_score_rows = 2 if draw_score else 0   # per-layer + unified
-    train_score_rows = 2 if has_train else 0  # per-layer + unified
-    n_rows = mask_rows + val_score_rows + train_score_rows
+    val_score_rows = 2 if draw_score else 0
+    val_attn_rows = 2 if (draw_attn and val_attn_map is not None) else 0
+    train_score_rows = 2 if has_train else 0
+    train_attn_rows = 2 if (has_train and train_attn_map is not None) else 0
+    n_rows = mask_rows + val_score_rows + val_attn_rows + train_score_rows + train_attn_rows
 
     fig, axes = plt.subplots(
         n_rows, n_cols,
@@ -289,6 +404,40 @@ def visualize_sparse_patches(
         )
         row_idx += 1
 
+    # ---- val: attr attention ----
+    if val_attn_map is not None:
+        # per-layer
+        _draw_attn_row(
+            axes, row_idx, image, val_attn_map,
+            num_layers, grid, patch_size,
+        )
+        axes[row_idx, 0].set_ylabel(
+            "Attn PL", fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
+
+        # unified
+        valid = val_attn_map[~np.isnan(val_attn_map)]
+        if len(valid) > 0:
+            a_vmin, a_vmax = float(valid.min()), float(valid.max())
+        else:
+            a_vmin, a_vmax = -1.0, 1.0
+        if a_vmin == a_vmax:
+            a_vmin, a_vmax = a_vmin - 0.1, a_vmax + 0.1
+        attn_global_norm = mcolors.Normalize(
+            vmin=a_vmin, vmax=a_vmax, clip=True,
+        )
+        _draw_attn_row(
+            axes, row_idx, image, val_attn_map,
+            num_layers, grid, patch_size, global_norm=attn_global_norm,
+        )
+        axes[row_idx, 0].set_ylabel(
+            "Attn Uni", fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
+
     # ---- train: per-layer + 统一归一化 scores ----
     if has_train:
         train_image = _denormalize(train_image_tensor)
@@ -323,6 +472,40 @@ def visualize_sparse_patches(
         )
         row_idx += 1
 
+    # ---- train: attr attention ----
+    if train_attn_map is not None:
+        # per-layer
+        _draw_attn_row(
+            axes, row_idx, train_image, train_attn_map,
+            num_layers, grid, patch_size,
+        )
+        axes[row_idx, 0].set_ylabel(
+            "Tr Att PL", fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
+
+        # unified
+        t_valid = train_attn_map[~np.isnan(train_attn_map)]
+        if len(t_valid) > 0:
+            ta_vmin, ta_vmax = float(t_valid.min()), float(t_valid.max())
+        else:
+            ta_vmin, ta_vmax = -1.0, 1.0
+        if ta_vmin == ta_vmax:
+            ta_vmin, ta_vmax = ta_vmin - 0.1, ta_vmax + 0.1
+        t_attn_global_norm = mcolors.Normalize(
+            vmin=ta_vmin, vmax=ta_vmax, clip=True,
+        )
+        _draw_attn_row(
+            axes, row_idx, train_image, train_attn_map,
+            num_layers, grid, patch_size, global_norm=t_attn_global_norm,
+        )
+        axes[row_idx, 0].set_ylabel(
+            "Tr Att Uni", fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
+
     # ---- 列标题（仅第 0 行设置） ----
     axes[0, 0].set_title("CLIP Image", fontsize=11)
     for l in range(num_layers):
@@ -344,7 +527,7 @@ def visualize_sparse_patches(
     fig.text(0.5, 0.01, "    |    ".join(bottom_parts),
              ha="center", va="bottom", fontsize=11, family="monospace")
 
-    plt.tight_layout(rect=[0.08, 0.04, 1, 1])
+    plt.tight_layout(rect=[0.10, 0.04, 1, 1])
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
