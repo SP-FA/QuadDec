@@ -1,7 +1,7 @@
 """SparsePatchSelector 可视化工具。
 
-将每轮 refinement、每层特征图的 patch 选择叠加到原始图像上。
-布局：C-GQA 模式下最左侧为 C-GQA 原图（带 GT bbox）+ CLIP 图，右侧为各层的纯色 patch + 网格。
+将每轮 refinement、每层特征图的 patch 选择叠加到 CLIP 图像上。
+布局：CLIP 图 + 各层 patch 选择。
 """
 from __future__ import annotations
 
@@ -15,11 +15,6 @@ import matplotlib.patches as mpatches
 import matplotlib.colors as mcolors
 import numpy as np
 import torch
-
-try:
-    from PIL import Image
-except ImportError:
-    Image = None
 
 
 # CLIP ViT-B/32 归一化统计量（与 utils/misc.py 一致）
@@ -57,54 +52,13 @@ def _per_layer_scores(scores: np.ndarray, layer_idx: int, num_layers: int,
 
 
 # ---------------------------------------------------------------------------
-#  GT bbox 绘制：取并集（所有框的最小外接矩形）
-# ---------------------------------------------------------------------------
-
-BBOX_COLOR = "#00ff00"
-BBOX_LW = 2.0
-
-
-def _union_bbox(bboxes: list):
-    """计算 bboxes 的并集（最小外接矩形）。
-
-    Returns:
-        (x1, y1, x2, y2) 或 None。
-    """
-    if not bboxes:
-        return None
-    return (
-        min(b[0] for b in bboxes),
-        min(b[1] for b in bboxes),
-        max(b[2] for b in bboxes),
-        max(b[3] for b in bboxes),
-    )
-
-
-def _draw_bbox_union(ax: plt.Axes, bboxes: list, linewidth: float = BBOX_LW):
-    """在 axes 上画出所有 bbox 的并集（单个绿色矩形）。"""
-    u = _union_bbox(bboxes)
-    if u is None:
-        return
-    rect = mpatches.Rectangle(
-        (u[0], u[1]), u[2] - u[0], u[3] - u[1],
-        linewidth=linewidth, edgecolor=BBOX_COLOR,
-        facecolor="none", linestyle="-",
-    )
-    ax.add_patch(rect)
-
-
-# ---------------------------------------------------------------------------
-#  图像 Cell（CLIP 224x224 + 网格 + GT 并集）
+#  图像 Cell（CLIP 224x224 + 网格）
 # ---------------------------------------------------------------------------
 
 def _draw_image_cell(ax: plt.Axes, image: np.ndarray, grid: int,
-                     patch_size: int, bboxes: list = None,
-                     title: str = "CLIP Image", show_grid: bool = True):
-    """CLIP 预处理后的 224×224 图像 + 网格线 + GT bbox 并集。
-
-    Args:
-        bboxes: list of [x1, y1, x2, y2] in CLIP 224×224 pixel coords。
-    """
+                     patch_size: int, title: str = "CLIP Image",
+                     show_grid: bool = True):
+    """CLIP 预处理后的 224×224 图像 + 网格线。"""
     ax.imshow(image, extent=(0, IMAGE_SIZE, IMAGE_SIZE, 0))
     ax.set_xticks([])
     ax.set_yticks([])
@@ -115,62 +69,6 @@ def _draw_image_cell(ax: plt.Axes, image: np.ndarray, grid: int,
             pos = i * patch_size
             ax.axhline(y=pos, color="white", linewidth=0.5, alpha=0.4)
             ax.axvline(x=pos, color="white", linewidth=0.5, alpha=0.4)
-
-    if bboxes:
-        _draw_bbox_union(ax, bboxes)
-
-
-# ---------------------------------------------------------------------------
-#  C-GQA 原始 Crop Cell
-# ---------------------------------------------------------------------------
-
-def _draw_raw_crop_cell(ax: plt.Axes, crop_image_path: str,
-                        crop_bboxes: list, crop_dims: tuple,
-                        title: str = "C-GQA Raw"):
-    """C-GQA 原始 crop 图像（CLIP 预处理前）+ GT bbox 并集。
-
-    Args:
-        crop_image_path: C-GQA 图像文件路径。
-        crop_bboxes: list of [x1, y1, x2, y2] in crop 像素坐标。
-        crop_dims: (w, h) 原始 crop 宽高。
-    """
-    ax.set_xticks([])
-    ax.set_yticks([])
-    ax.set_title(title, fontsize=11)
-
-    if Image is None:
-        ax.set_facecolor("0.85")
-        ax.set_xlim(0, 224)
-        ax.set_ylim(224, 0)
-        ax.text(112, 112, "N/A", ha="center", va="center",
-                fontsize=14, color="gray", fontweight="bold")
-        return
-
-    if not os.path.exists(crop_image_path):
-        ax.set_facecolor("0.85")
-        ax.set_xlim(0, 224)
-        ax.set_ylim(224, 0)
-        ax.text(112, 112, "MISSING", ha="center", va="center",
-                fontsize=12, color="red", fontweight="bold")
-        return
-
-    try:
-        img = Image.open(crop_image_path).convert("RGB")
-    except Exception:
-        ax.set_facecolor("0.85")
-        ax.set_xlim(0, 224)
-        ax.set_ylim(224, 0)
-        ax.text(112, 112, "ERR", ha="center", va="center",
-                fontsize=14, color="red", fontweight="bold")
-        return
-
-    w, h = crop_dims
-    ax.imshow(np.array(img), extent=(0, w, h, 0))
-    ax.set_xlim(0, w)
-    ax.set_ylim(h, 0)
-
-    if crop_bboxes:
-        _draw_bbox_union(ax, crop_bboxes)
 
 
 # ---------------------------------------------------------------------------
@@ -207,7 +105,7 @@ def _draw_mask_cell(ax: plt.Axes, layer_mask: np.ndarray, grid: int,
 # ---------------------------------------------------------------------------
 
 def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
-                     patch_size: int):
+                     patch_size: int, norm: mcolors.Normalize = None):
     ax.set_facecolor("white")
     ax.set_xlim(0, IMAGE_SIZE)
     ax.set_ylim(IMAGE_SIZE, 0)
@@ -219,10 +117,12 @@ def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
         ax.axhline(y=pos, color="gray", linewidth=0.5, alpha=0.4)
         ax.axvline(x=pos, color="gray", linewidth=0.5, alpha=0.4)
 
-    vmin, vmax = float(layer_scores.min()), float(layer_scores.max())
-    if vmin == vmax:
-        vmin, vmax = -1.0, 1.0
-    norm = mcolors.Normalize(vmin=vmin, vmax=vmax, clip=True)
+    if norm is None:
+        # 每层独立归一化
+        vmin, vmax = float(layer_scores.min()), float(layer_scores.max())
+        if vmin == vmax:
+            vmin, vmax = -1.0, 1.0
+        norm = mcolors.Normalize(vmin=vmin, vmax=vmax, clip=True)
     cmap = plt.cm.coolwarm
 
     for r in range(grid):
@@ -241,34 +141,21 @@ def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
 #  行绘制
 # ---------------------------------------------------------------------------
 
-COL_CROP = 0
-COL_CLIP = 1
-
-
 def _draw_mask_row(axes, row_idx, image, patch_masks, round_idx,
-                   clip_bboxes, crop_path, crop_bboxes, crop_dims,
-                   num_layers, grid, patch_size, show_crop=True):
-    if show_crop:
-        _draw_raw_crop_cell(axes[row_idx, COL_CROP], crop_path, crop_bboxes, crop_dims)
-    col_clip = COL_CLIP if show_crop else 0
-    _draw_image_cell(axes[row_idx, col_clip], image, grid, patch_size, clip_bboxes)
-    col_first_layer = col_clip + 1
+                   num_layers, grid, patch_size):
+    _draw_image_cell(axes[row_idx, 0], image, grid, patch_size)
     for l in range(num_layers):
         layer_mask = _per_layer_mask(patch_masks[round_idx], l, num_layers, grid)
-        _draw_mask_cell(axes[row_idx, col_first_layer + l], layer_mask, grid, patch_size)
+        _draw_mask_cell(axes[row_idx, 1 + l], layer_mask, grid, patch_size)
 
 
 def _draw_score_row(axes, row_idx, image, scores_np,
-                    clip_bboxes, crop_path, crop_bboxes, crop_dims,
-                    num_layers, grid, patch_size, show_crop=True):
-    if show_crop:
-        _draw_raw_crop_cell(axes[row_idx, COL_CROP], crop_path, crop_bboxes, crop_dims)
-    col_clip = COL_CLIP if show_crop else 0
-    _draw_image_cell(axes[row_idx, col_clip], image, grid, patch_size, clip_bboxes)
-    col_first_layer = col_clip + 1
+                    num_layers, grid, patch_size, global_norm=None):
+    _draw_image_cell(axes[row_idx, 0], image, grid, patch_size)
     for l in range(num_layers):
         layer_scores = _per_layer_scores(scores_np, l, num_layers, grid)
-        _draw_score_cell(axes[row_idx, col_first_layer + l], layer_scores, grid, patch_size)
+        _draw_score_cell(axes[row_idx, 1 + l], layer_scores, grid, patch_size,
+                         norm=global_norm)
 
 
 # ---------------------------------------------------------------------------
@@ -283,33 +170,24 @@ def visualize_sparse_patches(
     obj_str: str,
     save_path: str,
     selector_scores: torch.Tensor = None,
-    bboxes: list = None,
-    # --- C-GQA 原图 (仅 C-GQA 数据集) ---
-    show_source_images: bool = False,
-    crop_image_path: str = None,
-    crop_bboxes: list = None,
-    crop_dims: tuple = None,
     # --- 可选的 train 样本 ---
     train_image_tensor: torch.Tensor = None,
     train_selector_scores: torch.Tensor = None,
-    train_bboxes: list = None,
-    train_show_source_images: bool = False,
-    train_crop_image_path: str = None,
-    train_crop_bboxes: list = None,
-    train_crop_dims: tuple = None,
     train_attr_str: str = "",
     train_obj_str: str = "",
 ):
     """生成并保存 sparse patch 选择可视化图。
 
-    布局 (show_source_images=True, C-GQA):
-      Col 0: C-GQA 原图 + GT 框
-      Col 1: CLIP 预处理图 + GT 框 + 网格
-      Col 2..: 各层 patch 选择
-
-    布局 (show_source_images=False, 非 C-GQA):
-      Col 0: CLIP 预处理图 + GT 框 + 网格
+    布局:
+      Col 0: CLIP 预处理图 + 网格
       Col 1..: 各层 patch 选择
+
+    行顺序:
+      Row 0..R-1: 每轮 refinement 的 mask（如有）
+      Row R:     val per-layer 归一化 scores（各层独立 vmin/vmax）
+      Row R+1:   val 统一归一化 scores（全局 vmin/vmax，观察注意力在哪层）
+      Row R+2:   train per-layer 归一化 scores（如有 train 样本）
+      Row R+3:   train 统一归一化 scores（如有 train 样本）
     """
     draw_mask = patch_masks is not None
     draw_score = selector_scores is not None
@@ -352,24 +230,13 @@ def visualize_sparse_patches(
                 union_ = union_ | sb
             coverage = intersection.sum() / max(union_.sum(), 1)
 
-    # ---- 默认值 ----
-    clip_bboxes_val = bboxes if bboxes else []
-    crop_path_val = crop_image_path or ""
-    crop_bb_val = crop_bboxes if crop_bboxes else []
-    crop_dim_val = crop_dims if crop_dims else (224, 224)
-
-    clip_bboxes_train = train_bboxes if train_bboxes else []
-    crop_path_train = train_crop_image_path or ""
-    crop_bb_train = train_crop_bboxes if train_crop_bboxes else []
-    crop_dim_train = train_crop_dims if train_crop_dims else (224, 224)
-
     # ---- 布局 ----
-    show_src = show_source_images
-    col_offset = 2 if show_src else 1  # 图像列数（2=C-GQA+CLIP, 1=CLIP only）
-    n_cols = num_layers + col_offset
+    n_cols = num_layers + 1  # CLIP image + 各层
     mask_rows = rounds if draw_mask else 0
-    score_rows = (1 if draw_score else 0) + (1 if has_train else 0)
-    n_rows = mask_rows + score_rows
+    val_score_rows = 2 if draw_score else 0   # per-layer + unified
+    train_score_rows = 2 if has_train else 0  # per-layer + unified
+    n_rows = mask_rows + val_score_rows + train_score_rows
+
     fig, axes = plt.subplots(
         n_rows, n_cols,
         figsize=(2.5 * n_cols, 2.8 * n_rows),
@@ -383,8 +250,7 @@ def visualize_sparse_patches(
         for r in range(rounds):
             _draw_mask_row(
                 axes, row_idx + r, image, patch_masks, r,
-                clip_bboxes_val, crop_path_val, crop_bb_val, crop_dim_val,
-                num_layers, grid, patch_size, show_src,
+                num_layers, grid, patch_size,
             )
             axes[row_idx + r, 0].set_ylabel(
                 f"Round {r + 1}", fontsize=10, fontweight="bold",
@@ -392,34 +258,75 @@ def visualize_sparse_patches(
             )
         row_idx += rounds
 
-    # ---- train score 行 ----
-    if has_train:
-        train_image = _denormalize(train_image_tensor)
-        train_scores_np = train_selector_scores.detach().cpu().float().numpy()
-        train_show_src = train_show_source_images and show_src
-        _draw_score_row(
-            axes, row_idx, train_image, train_scores_np,
-            clip_bboxes_train, crop_path_train, crop_bb_train, crop_dim_train,
-            num_layers, grid, patch_size, train_show_src,
-        )
-        row_idx += 1
-
-    # ---- val score 行 ----
+    # ---- val: per-layer 归一化 scores ----
     if draw_score:
         scores_np = selector_scores.detach().cpu().float().numpy()
         _draw_score_row(
             axes, row_idx, image, scores_np,
-            clip_bboxes_val, crop_path_val, crop_bb_val, crop_dim_val,
-            num_layers, grid, patch_size, show_src,
+            num_layers, grid, patch_size,
         )
+        axes[row_idx, 0].set_ylabel(
+            "Per-Layer", fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
+
+        # ---- val: 统一归一化 scores ----
+        global_vmin = float(scores_np.min())
+        global_vmax = float(scores_np.max())
+        if global_vmin == global_vmax:
+            global_vmin, global_vmax = -1.0, 1.0
+        global_norm = mcolors.Normalize(
+            vmin=global_vmin, vmax=global_vmax, clip=True,
+        )
+        _draw_score_row(
+            axes, row_idx, image, scores_np,
+            num_layers, grid, patch_size, global_norm=global_norm,
+        )
+        axes[row_idx, 0].set_ylabel(
+            "Unified", fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
+
+    # ---- train: per-layer + 统一归一化 scores ----
+    if has_train:
+        train_image = _denormalize(train_image_tensor)
+        train_scores_np = train_selector_scores.detach().cpu().float().numpy()
+
+        # per-layer
+        _draw_score_row(
+            axes, row_idx, train_image, train_scores_np,
+            num_layers, grid, patch_size,
+        )
+        axes[row_idx, 0].set_ylabel(
+            "Tr Per-Layer", fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
+
+        # unified
+        t_global_vmin = float(train_scores_np.min())
+        t_global_vmax = float(train_scores_np.max())
+        if t_global_vmin == t_global_vmax:
+            t_global_vmin, t_global_vmax = -1.0, 1.0
+        t_global_norm = mcolors.Normalize(
+            vmin=t_global_vmin, vmax=t_global_vmax, clip=True,
+        )
+        _draw_score_row(
+            axes, row_idx, train_image, train_scores_np,
+            num_layers, grid, patch_size, global_norm=t_global_norm,
+        )
+        axes[row_idx, 0].set_ylabel(
+            "Tr Unified", fontsize=10, fontweight="bold",
+            rotation=0, labelpad=20, va="center",
+        )
+        row_idx += 1
 
     # ---- 列标题（仅第 0 行设置） ----
-    if show_src:
-        axes[0, 0].set_title("C-GQA Raw", fontsize=11)
-    axes[0, 1 if show_src else 0].set_title("CLIP Image", fontsize=11)
-    col_first_layer = (1 if show_src else 0) + 1
+    axes[0, 0].set_title("CLIP Image", fontsize=11)
     for l in range(num_layers):
-        axes[0, col_first_layer + l].set_title(f"L{layer_indices[l]}", fontsize=11)
+        axes[0, 1 + l].set_title(f"L{layer_indices[l]}", fontsize=11)
 
     # ---- 底部文字 ----
     bottom_parts = []
@@ -430,13 +337,14 @@ def visualize_sparse_patches(
     if draw_mask:
         bottom_parts.append(f"Coverage: {coverage:.1%}")
     if draw_score:
+        scores_np = selector_scores.detach().cpu().float().numpy()
         smin = float(scores_np.min())
         smax = float(scores_np.max())
         bottom_parts.append(f"Score: [{smin:.2f}, {smax:.2f}]")
     fig.text(0.5, 0.01, "    |    ".join(bottom_parts),
              ha="center", va="bottom", fontsize=11, family="monospace")
 
-    plt.tight_layout(rect=[0.06, 0.04, 1, 1])
+    plt.tight_layout(rect=[0.08, 0.04, 1, 1])
     os.makedirs(os.path.dirname(save_path), exist_ok=True)
     fig.savefig(save_path, dpi=150, bbox_inches="tight")
     plt.close(fig)
