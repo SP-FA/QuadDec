@@ -40,7 +40,7 @@ artq:
 # CORE
 core:
   sparse_patch_mode: "attn"  # "none" | "random" | "learned" | "ste" | "gumbel" | "attn"
-  sparse_patch_ratio: 0.25
+  sparse_patch_ratio: 0.3
   sparse_patch_temperature: 1.0
   refinement_steps: 1
   lambda_mask_diversity: 0.05
@@ -55,7 +55,7 @@ core:
   stage1_weight_decay: 0.00001
   # Proxy CE loss: use selector softmax weights as proxy for attribute classification
   use_proxy_loss: true
-  proxy_sparse_ratio: 0.25
+  proxy_sparse_ratio: 0.3
   lambda_proxy: 1.0
   lambda_entropy: 0.02
   # Regularization for learnable prompt embeddings (CIA-CZSL/Troika: 0.3)
