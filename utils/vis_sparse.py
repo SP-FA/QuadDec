@@ -150,7 +150,7 @@ def _draw_score_cell(ax: plt.Axes, layer_scores: np.ndarray, grid: int,
 #  attr attention cell（仅选中 patch 填色，未选中保持白色）
 # ---------------------------------------------------------------------------
 
-ATTN_CMAP = plt.cm.YlOrRd  # 黄→红，与 score 的 coolwarm 区分
+ATTN_CMAP = plt.cm.coolwarm  # 红→蓝，与 score 行一致
 
 
 def _draw_attn_cell(ax: plt.Axes, layer_attn: np.ndarray, grid: int,
