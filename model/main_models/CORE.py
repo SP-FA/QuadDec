@@ -42,11 +42,11 @@ class CORE(nn.Module):
         self.o_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
         self.a_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
 
-        # self.o_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
-        # self.a_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
+        self.o_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
+        self.a_attn = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
 
-        self.o_attn = AttentionBlock(self.dim, cfg.n_heads, cfg.dropout)
-        self.a_attn = AttentionBlock(self.dim, cfg.n_heads, cfg.dropout)
+        # self.o_attn = AttentionBlock(self.dim, cfg.n_heads, cfg.dropout)
+        # self.a_attn = AttentionBlock(self.dim, cfg.n_heads, cfg.dropout)
 
         self.selector = SparsePatchSelector(
             self.dim,
