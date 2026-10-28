@@ -259,7 +259,7 @@ def main(rank, world_size, cfg):
                 f"Stage 1: Object Localization Training\n"
                 f"Epochs:    {stage1_epochs}\n"
                 f"Trainable: o_attn, o_head, o_query, LRPM\n"
-                f"Losses:    loss_obj\n"
+                f"Losses:    loss_obj, loss_aux_obj\n"
                 f"LR:        {cfg.stage1_lr}\n"
                 f"WD:        {cfg.stage1_weight_decay}\n"
                 f"Data:      {len(eval_dataset.data_info['train'])} train samples, "
@@ -304,6 +304,7 @@ def main(rank, world_size, cfg):
                         f"--- Stage 1 Eval Epoch: [{E + 1}/{stage1_epochs}] ---\n"
                         f"    Obj Head Acc: {stats['o_head_acc']:.4f}\n"
                         f"    loss_obj:     {avg_loss.get('loss_obj', 0):.4f}\n"
+                        f"    loss_aux_obj: {avg_loss.get('loss_aux_obj', 0):.4f}\n"
                         f"    total_loss:   {avg_loss.get('total_loss', 0):.4f}"
                     )
 

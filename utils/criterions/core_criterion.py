@@ -5,6 +5,7 @@ from utils.criterions.criterion import (
     classification_loss,
     counterfactual_loss,
 )
+from utils.misc import vocab_logits
 
 
 class CORECriterion(SetCriterion):
@@ -15,6 +16,7 @@ class CORECriterion(SetCriterion):
         self.lambda_counterfactual = cfg.get("lambda_counterfactual", 0.1)
         self.current_stage = cfg.get("current_stage", "stage2")  # "stage1" | "stage2"
         self.stage1_epochs = cfg.get("stage1_epochs", 0)
+        self.lambda_aux_obj = cfg.get("lambda_aux_obj", 0.1)
 
     def forward(self, res, batch, model):
         d = res["output_v"].device
@@ -32,6 +34,12 @@ class CORECriterion(SetCriterion):
             attr_label, obj_label, pair_label,
             self.cfg.temperature,
         )
+
+        # --- Auxiliary object loss（Stage 1 self-consistency on selected patches）---
+        aux_lo = torch.zeros((), device=d)
+        if is_stage1 and "aux_o" in res:
+            aux_logits = vocab_logits(res["aux_o"], t_o, self.cfg.temperature)
+            aux_lo = F.cross_entropy(aux_logits, obj_label)
 
         # --- mask diversity 损失（Stage 1 跳过，无 selector top-k 竞争） ---
         ld = torch.zeros((), device=d)
@@ -60,7 +68,7 @@ class CORECriterion(SetCriterion):
             l_cf = counterfactual_loss(cf[:, 0, :], self.cfg.temperature)
 
         if is_stage1:
-            total = lo
+            total = lo + self.lambda_aux_obj * aux_lo
         else:
             total = la + lo + lc + self.lambda_diversity * ld
             if self.use_counterfactual:
@@ -72,5 +80,6 @@ class CORECriterion(SetCriterion):
             "loss_comp": lc if not is_stage1 else torch.zeros_like(lc),
             "loss_diversity": ld,
             "loss_counterfactual": l_cf,
+            "loss_aux_obj": aux_lo,
             "total_loss": total,
         }

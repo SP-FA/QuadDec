@@ -248,6 +248,12 @@ class CORE(nn.Module):
             evidence, attn_a = self.a_attn(queries, selected, selected)
             evidence = evidence.squeeze(1)  # [B, C]
 
+            # --- Auxiliary object prediction (self-consistency on selected patches) ---
+            # o_query.detach() 防止 aux loss 和主 loss 对 o_query 梯度冲突
+            aux_o_feat, _ = self.o_attn(o_query.detach(), selected, selected)
+            aux_o_feat = aux_o_feat.squeeze(1)   # [B, C]
+            aux_o = self.o_head(aux_o_feat)       # [B, C]
+
             if self.n_layers > 1:
                 gs = self._perlayer_score_stats(scores, mask)
             else:
@@ -264,6 +270,7 @@ class CORE(nn.Module):
                 "img_cls": img_cls,
                 "selector_scores": scores,
                 "attn_a": attn_a,
+                "aux_o": aux_o,
                 "layer_indices": self.layer_indices,
             }
         else:
