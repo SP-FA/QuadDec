@@ -213,7 +213,7 @@ def main(rank, world_size, cfg):
 
         # CLIP2 already freezes all CLIP params internally.
         # Additionally freeze CORE-level params that should NOT train in Stage 1.
-        trainable_prefixes = ("selector", "o_attn", "o_head", "o_query")
+        trainable_prefixes = ("o_attn", "o_head", "o_query")
         for name, param in model.named_parameters():
             if param.requires_grad \
                and not any(name.startswith(p) for p in trainable_prefixes) \
@@ -258,7 +258,7 @@ def main(rank, world_size, cfg):
             logger.info(
                 f"Stage 1: Object Localization Training\n"
                 f"Epochs:    {stage1_epochs}\n"
-                f"Trainable: selector, o_attn, o_head, o_query, LRPM\n"
+                f"Trainable: o_attn, o_head, o_query, LRPM\n"
                 f"Losses:    loss_obj\n"
                 f"LR:        {cfg.stage1_lr}\n"
                 f"WD:        {cfg.stage1_weight_decay}\n"
@@ -342,7 +342,7 @@ def main(rank, world_size, cfg):
     elif cfg.model_name == "cef":  model = CEF(cfg).to(rank)
     else:                          model = QuadDec(cfg).to(rank)
 
-    # Load Stage 1 pretrained weights (selector, o_attn, o_head, o_query)
+    # Load Stage 1 pretrained weights (o_attn, o_head, o_query)
     if stage1_epochs > 0 and stage1_ckpt_path:
         if cfg.model_name == "core":
             n_keys, n_params = model.load_stage1_pretrained(stage1_ckpt_path)

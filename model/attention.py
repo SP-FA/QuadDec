@@ -37,7 +37,7 @@ class Attention(nn.Module):
 
         attn = self.dropout(F.softmax(scores, dim=-1))
         output = torch.matmul(attn, v)
-        return output, attn
+        return output, scores
 
 
 # ---------------------------------------------------------------------------
