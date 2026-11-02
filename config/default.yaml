@@ -42,6 +42,15 @@ core:
   sparse_patch_mode: "attn"  # "none" | "random" | "learned" | "ste" | "gumbel" | "attn"
   sparse_patch_ratio: 0.3
   sparse_patch_temperature: 1.0
+  # patch 选择："threshold" 用末层 logit 的 min-max 归一化阈值动态定 k，
+  # mask 平铺到所有层；"ratio" 回退旧的全局固定比例选择（消融对照）。
+  # k = clamp(count(s' > threshold), k_min, ceil(n * k_max_ratio))；
+  # 值域退化（range < eps * mean|s|）时 k = k_max。
+  patch_select_mode: "threshold"
+  threshold_score: 0.5
+  threshold_k_min: 5
+  threshold_k_max_ratio: 0.5
+  threshold_degenerate_eps: 1.0e-3
   refinement_steps: 1
   lambda_mask_diversity: 0.05
   # Counterfactual loss: swaps object prompts across batch samples.

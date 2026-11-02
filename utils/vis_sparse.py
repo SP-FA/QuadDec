@@ -238,6 +238,11 @@ def _scatter_attn(attn_weights: np.ndarray, mask: np.ndarray,
         [total_patches] 数组，选中位置为 attn 权重，其余为 NaN。
     """
     attn_map = np.full(total_patches, np.nan)
+    if len(attn_weights) == total_patches:
+        # 权重已对齐全量 patch（key-mask attention 直接输出全长），未选中处置 NaN
+        attn_map[:] = attn_weights
+        attn_map[~mask.astype(bool)] = np.nan
+        return attn_map
     sel_idx = np.where(mask)[0]
     if len(sel_idx) == len(attn_weights):
         attn_map[sel_idx] = attn_weights

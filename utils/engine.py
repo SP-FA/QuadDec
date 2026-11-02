@@ -31,6 +31,10 @@ def train_one_epoch(
     num_batches = len(data_loader)
     epoch_loss_meters = {}
 
+    # 动态 k 统计累计（跨 epoch 平均用）
+    k_epoch_sum, k_epoch_cnt = 0.0, 0
+    k_epoch_min, k_epoch_max = float("inf"), -1
+
     lambda_lb = cfg.get("lambda_load_balance", 0.01)
 
     logger1.start_timer(rank, "train time")
@@ -56,6 +60,32 @@ def train_one_epoch(
             dist.all_reduce(all_losses_tensor, op=dist.ReduceOp.SUM)
             all_losses_tensor /= dist.get_world_size()
             reduced_loss_dict = {name: all_losses_tensor[i].item() for i, name in enumerate(loss_names)}
+
+            # --- 动态 k 统计：每步累计，打印步做跨卡 all-reduce ---
+            dyn_k = None
+            _gs = res.get("gate_stats", None)
+            if _gs and "k_mean" in _gs[0]:
+                _g0 = _gs[0]
+                _bs = batch["image"].shape[0]
+                k_epoch_sum += _g0["k_mean"] * _bs
+                k_epoch_cnt += _bs
+                k_epoch_min = min(k_epoch_min, _g0["k_min"])
+                k_epoch_max = max(k_epoch_max, _g0["k_max"])
+                if i % cfg.print_freq == 0 or i == num_batches - 1:
+                    _dev = all_losses_tensor.device
+                    _t = torch.tensor([_g0["k_mean"], _g0["degen"]], device=_dev)
+                    dist.all_reduce(_t, op=dist.ReduceOp.SUM)
+                    _t /= dist.get_world_size()
+                    _tmin = torch.tensor([float(_g0["k_min"])], device=_dev)
+                    _tmax = torch.tensor([float(_g0["k_max"])], device=_dev)
+                    dist.all_reduce(_tmin, op=dist.ReduceOp.MIN)
+                    dist.all_reduce(_tmax, op=dist.ReduceOp.MAX)
+                    dyn_k = dict(
+                        mean=_t[0].item(),
+                        min=int(_tmin[0].item()),
+                        max=int(_tmax[0].item()),
+                        degen=_t[1].item(),
+                    )
 
         elapsed = logger1.stop_timer(rank, "batch time") 
         if rank == 0:
@@ -99,6 +129,13 @@ def train_one_epoch(
                         kfracs = [f"{g0[f'L{li}_k%']:.2f}" for li in range(n_layers)]
                         focus  = [f"{g0[f'L{li}_foc']:.3f}" for li in range(n_layers)]
                         gate_info += f" layer_μ=[{','.join(means)}] layer_k%=[{','.join(kfracs)}] layer_foc=[{','.join(focus)}]"
+                    # 末层阈值动态 k 统计（跨卡平均）
+                    if dyn_k is not None:
+                        gate_info += (
+                            f" dyn_k=[μ:{dyn_k['mean']:.2f} "
+                            f"min:{dyn_k['min']} max:{dyn_k['max']} "
+                            f"degen:{dyn_k['degen']:.2f}]"
+                        )
 
                 # Query fusion gate diagnostics (rounds==1 minimal model)
                 af_mean = res.get("ao_fusion_mean", None)
@@ -114,12 +151,31 @@ def train_one_epoch(
                 )
     elapsed = logger1.stop_timer(rank, "train time")
 
+    # --- 动态 k：epoch 平均（跨卡） ---
+    avg_k_info = ""
+    if k_epoch_cnt > 0:
+        _dev = (
+            torch.device("cuda", torch.cuda.current_device())
+            if torch.cuda.is_available() else torch.device("cpu")
+        )
+        _t = torch.tensor([k_epoch_sum, float(k_epoch_cnt)], device=_dev, dtype=torch.float64)
+        dist.all_reduce(_t, op=dist.ReduceOp.SUM)
+        _tmin = torch.tensor([float(k_epoch_min)], device=_dev, dtype=torch.float64)
+        _tmax = torch.tensor([float(k_epoch_max)], device=_dev, dtype=torch.float64)
+        dist.all_reduce(_tmin, op=dist.ReduceOp.MIN)
+        dist.all_reduce(_tmax, op=dist.ReduceOp.MAX)
+        avg_k_info = (
+            f"    Avg k: {_t[0].item() / _t[1].item():.2f} "
+            f"(min: {int(_tmin[0].item())}, max: {int(_tmax[0].item())})\n"
+        )
+
     avg_loss = 0
     if rank == 0:
         avg_loss = {k: v / num_batches for k, v in epoch_loss_meters.items()}
         logger1.info(
             f"--- Train Epoch: [{E}] ---\n"
             f"    Avg Loss: {avg_loss['total_loss']:.4f}\n"
+            f"{avg_k_info}"
             f"    LR: {optimizer.param_groups[0]['lr']}\n"
             f"    Train time: {elapsed:.3f}"
         )

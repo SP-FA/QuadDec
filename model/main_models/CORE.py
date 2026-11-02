@@ -4,6 +4,7 @@ from torch import nn
 
 from model.clip import CLIP2
 from model.attention import AttentionBlock, MultiHeadAttention
+from model.sparse_patch import last_layer_threshold_mask
 from model.FFN import PredictHead
 
 
@@ -50,6 +51,12 @@ class CORE(nn.Module):
 
         self.sparse_patch_ratio = cfg.get("sparse_patch_ratio", 1.)
         self.sparse_patch_temperature = cfg.get("sparse_patch_temperature", 1.0)
+        # patch 选择模式："threshold"（末层阈值动态 k）| "ratio"（旧全局固定比例）
+        self.patch_select_mode = cfg.get("patch_select_mode", "ratio")
+        self.threshold_score = cfg.get("threshold_score", 0.5)
+        self.threshold_k_min = cfg.get("threshold_k_min", 5)
+        self.threshold_k_max_ratio = cfg.get("threshold_k_max_ratio", 0.5)
+        self.threshold_degenerate_eps = cfg.get("threshold_degenerate_eps", 1e-3)
         # self.state_cell = nn.GRUCell(self.dim * 2, self.dim)
         # self.residual_gate = nn.Sequential(
         #     nn.Linear(self.dim * 2, self.dim), 
@@ -235,22 +242,34 @@ class CORE(nn.Module):
         N = scores.shape[-1]
 
         if self.rounds == 1:
-            k = max(1, int(N * self.sparse_patch_ratio))
-            _, topk_idx = scores.topk(k, dim=-1)
-            mask = torch.zeros(B, N, dtype=torch.bool, device=scores.device)
-            mask.scatter_(1, topk_idx, True)
-            selected = torch.gather(img_feat, 1, topk_idx.unsqueeze(-1).expand(-1, -1, self.dim))
+            n_per_layer = N // self.n_layers
+            if self.patch_select_mode == "threshold":
+                mask, k_sel, degenerate = last_layer_threshold_mask(
+                    scores, n_per_layer,
+                    threshold=self.threshold_score,
+                    k_min=self.threshold_k_min,
+                    k_max_ratio=self.threshold_k_max_ratio,
+                    degenerate_eps=self.threshold_degenerate_eps,
+                )
+            else:
+                k = max(1, int(N * self.sparse_patch_ratio))
+                _, topk_idx = scores.topk(k, dim=-1)
+                mask = torch.zeros(B, N, dtype=torch.bool, device=scores.device)
+                mask.scatter_(1, topk_idx, True)
             soft_w = F.softmax(scores.detach() / self.sparse_patch_temperature, dim=-1)
 
             ao_fusion = None
             queries = a_query
 
-            evidence, attn_a = self.a_attn(queries, selected, selected)
+            # 选择仅通过 key mask 生效：非选中 patch 的 attn 分数置 -1e9，
+            # 数学上等价于 gather 出被选 patch 后再 attend（且变长 k 无需 padding）
+            key_mask = mask.unsqueeze(1)  # [B, 1, N] → MHA 内广播为 [B,1,1,N]
+            evidence, attn_a = self.a_attn(queries, img_feat, img_feat, mask=key_mask)
             evidence = evidence.squeeze(1)  # [B, C]
 
             # --- Auxiliary object prediction (self-consistency on selected patches) ---
             # o_query.detach() 防止 aux loss 和主 loss 对 o_query 梯度冲突
-            aux_o_feat, _ = self.o_attn(o_query.detach(), selected, selected)
+            aux_o_feat, _ = self.o_attn(o_query.detach(), img_feat, img_feat, mask=key_mask)
             aux_o_feat = aux_o_feat.squeeze(1)   # [B, C]
             aux_o = self.o_head(aux_o_feat)       # [B, C]
 
@@ -258,6 +277,13 @@ class CORE(nn.Module):
                 gs = self._perlayer_score_stats(scores, mask)
             else:
                 gs = {}
+            if self.patch_select_mode == "threshold":
+                gs.update(dict(
+                    k_mean=round(k_sel.float().mean().item(), 2),
+                    k_min=int(k_sel.min().item()),
+                    k_max=int(k_sel.max().item()),
+                    degen=round(degenerate.float().mean().item(), 3),
+                ))
 
             result = {
                 "output_v": self._build_output([evidence], o_feat, img_cls, img_cls),
