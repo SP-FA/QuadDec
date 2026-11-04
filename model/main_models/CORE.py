@@ -220,7 +220,8 @@ class CORE(nn.Module):
         epsilon = self.c_head(c_feat)
         return torch.stack([a, o, epsilon, torch.zeros_like(epsilon)], 1)
 
-    def forward(self, batch, return_attention=False, verbose=False):
+    def forward(self, batch, return_attention=False, verbose=False,
+                return_mb_data=False):
         image = batch["image"].to(next(self.parameters()).device)
         img_cls, img_feat, p_a, p_o = self.backbone.encode_image(
             image.type(self.backbone.dtype), return_prompts=True
@@ -299,6 +300,30 @@ class CORE(nn.Module):
                 "aux_o": aux_o,
                 "layer_indices": self.layer_indices,
             }
+
+            # --- 导出 per-layer patch / score，供记忆库使用 ---
+            # mask 是「末层 49 维平铺 12 层」，各层位置相同；记忆库需要每层
+            # 独立的 patch，因此这里导出未平铺的 per-layer 分数与特征，
+            # 由 engine 逐层 top-K（不能复用上面的 mask）。
+            if return_mb_data:
+                with torch.no_grad():
+                    # 属性分数：额外跑一次全图 a_attn（当前 a_attn 被 key mask
+                    # 限制在选中 patch 上，不能代表全部 patch 的相关性）
+                    _, attn_a_full = self.a_attn(a_query, img_feat, img_feat)
+                    attr_scores = attn_a_full.mean(1).squeeze(1)  # [B, N]
+                    # 物体分数：o_attn 的全图权重，上面的 scores 就是它
+                    obj_scores = scores
+                    D = img_feat.shape[-1]
+                    result["per_layer_attr_scores"] = attr_scores.view(
+                        B, self.n_layers, n_per_layer
+                    )
+                    result["per_layer_obj_scores"] = obj_scores.view(
+                        B, self.n_layers, n_per_layer
+                    )
+                    result["per_layer_patches"] = img_feat.view(
+                        B, self.n_layers, n_per_layer, D
+                    )
+                    result["mb_layer_indices"] = list(self.layer_indices)
         else:
             raise NotImplementedError("Multi-round forward is not implemented in this snippet.")
             # state, masks, round_feats, soft_weights_list, gate_stats_list, r0_scores = self._decode_evidence(

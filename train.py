@@ -461,6 +461,7 @@ def main(rank, world_size, cfg):
                 rank=rank,
                 cfg=cfg,
                 epoch_label=str(E + 1),
+                all_id_pair=eval_dataset.vocab["all_id_pair"],
             )
 
             # 保存最佳模型

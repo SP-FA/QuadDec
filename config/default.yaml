@@ -70,6 +70,20 @@ core:
   # Regularization for learnable prompt embeddings (CIA-CZSL/Troika: 0.3)
   attr_dropout: 0.3
 
+  # ---- Patch Memory Bank (separate attr / obj) ----
+  # 评估期在线累积的 PaDiM 式 patch 记忆库：每层一个共享协方差 + 每类均值，
+  # 只在推理时给 pair logits 加偏置 bias = -alpha * (d_attr[a] + d_obj[o])，
+  # 不参与训练。默认关闭；显存/耗时见 docs/memory_bank_branch_analysis.md。
+  use_memory_bank: false
+  memory_bank_topk: 10                    # 每层按分数取 top-K patch
+  memory_bank_epsilon: 0.01               # 共享协方差对角正则
+  memory_bank_alpha: 1.0                  # 偏置强度
+  memory_bank_ckpt: ""                    # 可选统计量文件（会校验 layer_indices）
+  memory_bank_refresh_every: 1            # 每 N 个 batch 重算协方差逆/白化均值
+  memory_bank_query_before_update: true   # 先查询后累积，避免自污染
+  memory_bank_sync_ranks: false           # 是否 all_reduce 各 rank 的充分统计量
+  memory_bank_sync_every: 10              # 开启同步时的间隔（batch）
+
 # CSPQ
 cspq:
   num_layers: 2

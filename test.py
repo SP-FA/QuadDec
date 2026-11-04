@@ -111,6 +111,7 @@ def main(rank, world_size, cfg):
         data_loader=eval_dataloader,
         rank=rank,
         cfg=cfg,
+        all_id_pair=eval_dataset.vocab["all_id_pair"],
     )
     dist.destroy_process_group()
 
@@ -118,6 +119,14 @@ def main(rank, world_size, cfg):
 if __name__ == "__main__":
     path = "./config/default.yaml"
     cfg = load_yaml(path)
+
+    # 与 train.py 保持一致：cfg.dim 与 model 专属配置项同样要提升到顶层，
+    # 否则 CORE(cfg) 会在 cfg.dim 上 AttributeError。
+    if cfg.clip_arch == "ViT-B/32": cfg.dim = 512
+    else:                           cfg.dim = 768
+    model_cfg = cfg[cfg.model_name]
+    for key, value in model_cfg.items():
+        cfg[key] = value
 
     os.makedirs(cfg.output_dir, exist_ok=True)
     os.environ["CUDA_VISIBLE_DEVICES"] = cfg.gpus

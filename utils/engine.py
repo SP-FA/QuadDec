@@ -182,6 +182,58 @@ def train_one_epoch(
     return avg_loss
 
 
+def _mb_apply_separate(memory_bank, res, logits, all_id_pair, cfg):
+    """Inject the separate memory-bank bias into unbiased pair logits.
+
+    Order matters: the bias is computed from the statistics of the *previous*
+    batches, then the current batch is accumulated.  Otherwise a sample would
+    vote for its own pseudo-label class.
+    """
+    per_layer_p = res.get("per_layer_patches")
+    attr_sc = res.get("per_layer_attr_scores")
+    obj_sc = res.get("per_layer_obj_scores")
+    if per_layer_p is None or attr_sc is None or obj_sc is None:
+        return logits
+
+    device = per_layer_p.device
+    D = per_layer_p.shape[-1]
+    K = min(int(cfg.get("memory_bank_topk", 10)), attr_sc.shape[-1])
+    query_first = cfg.get("memory_bank_query_before_update", True)
+
+    pair_pred = logits.argmax(dim=-1).detach()
+    all_id_pair = all_id_pair.to(device=device, dtype=torch.long)
+
+    def _topk_patches(sc):
+        _, idx = sc.topk(K, dim=-1)                       # [B, L, K]
+        idx = idx.unsqueeze(-1).expand(-1, -1, -1, D)
+        return per_layer_p.gather(2, idx)                 # [B, L, K, D]
+
+    attr_p = _topk_patches(attr_sc)
+    obj_p = _topk_patches(obj_sc)
+
+    if query_first:
+        biases = memory_bank.compute_logit_biases(
+            attr_p, obj_p, all_id_pair,
+            alpha=cfg.get("memory_bank_alpha", 1.0),
+        )
+        logits = logits + biases.to(logits.dtype)
+        memory_bank.update_batch(
+            attr_p, obj_p,
+            all_id_pair[pair_pred, 0], all_id_pair[pair_pred, 1],
+        )
+    else:
+        memory_bank.update_batch(
+            attr_p, obj_p,
+            all_id_pair[pair_pred, 0], all_id_pair[pair_pred, 1],
+        )
+        biases = memory_bank.compute_logit_biases(
+            attr_p, obj_p, all_id_pair,
+            alpha=cfg.get("memory_bank_alpha", 1.0),
+        )
+        logits = logits + biases.to(logits.dtype)
+    return logits
+
+
 def evaluate(
     model,
     evaluator,
@@ -189,8 +241,54 @@ def evaluate(
     rank,
     cfg,
     epoch_label="val",
+    all_id_pair=None,
 ):
     model.eval()
+
+    # ---- Memory bank (separate attr / obj) ---------------------------------
+    # Built online during evaluation from the model's own unbiased argmax.
+    use_mb = (
+        cfg.get("use_memory_bank", False)
+        and cfg.get("model_name", "") == "core"
+        and all_id_pair is not None
+    )
+    memory_bank = None
+    if use_mb:
+        from model.memory_bank import PatchMemoryBank
+
+        n_attrs = int(all_id_pair[:, 0].max().item()) + 1
+        n_objs = int(all_id_pair[:, 1].max().item()) + 1
+        bank_kwargs = dict(
+            dim=cfg.dim,
+            n_layers=len(cfg.layer_indices),
+            n_attrs=n_attrs,
+            n_objs=n_objs,
+            epsilon=cfg.get("memory_bank_epsilon", 0.01),
+            topk=cfg.get("memory_bank_topk", 10),
+            layer_indices=list(cfg.layer_indices),
+            refresh_every=cfg.get("memory_bank_refresh_every", 1),
+        )
+        memory_bank = PatchMemoryBank(**bank_kwargs)
+
+        bank_ckpt = cfg.get("memory_bank_ckpt", "")
+        if bank_ckpt and os.path.exists(bank_ckpt):
+            memory_bank.load_state_dict(torch.load(bank_ckpt, map_location="cpu"))
+            if rank == 0:
+                logger2.info(f"Memory bank loaded from {bank_ckpt}")
+                logger2.info(memory_bank.summary())
+        else:
+            if rank == 0:
+                logger2.info("Memory bank: online accumulation (cold start)")
+
+        if rank == 0:
+            logger2.info(
+                f"Memory bank config: alpha={cfg.get('memory_bank_alpha', 1.0)} "
+                f"topk={bank_kwargs['topk']} "
+                f"query_before_update="
+                f"{cfg.get('memory_bank_query_before_update', True)} "
+                f"sync_ranks={cfg.get('memory_bank_sync_ranks', False)}"
+            )
+
     num_batches = len(data_loader)
     if rank == 0:
         all_logits = []
@@ -210,12 +308,20 @@ def evaluate(
     for i, batch in enumerate(data_loader):
         logger2.start_timer(rank, "batch time")
         with torch.no_grad():
-            res = model(batch)
+            res = model(batch, return_mb_data=True) if use_mb else model(batch)
             if rank == 0:
                 last_batch = batch
                 last_res = res
             logits_dict = evaluator.final_logits(res)
             logits = logits_dict["pair"]
+            if use_mb:
+                logits = _mb_apply_separate(
+                    memory_bank, res, logits, all_id_pair, cfg
+                )
+                sync_every = int(cfg.get("memory_bank_sync_every", 10))
+                if (cfg.get("memory_bank_sync_ranks", False)
+                        and (i + 1) % max(1, sync_every) == 0):
+                    memory_bank.sync_stats()
             logits_a = logits_dict["attr"]
             logits_o = logits_dict["obj"]
             logits_c_head = logits_dict["comp_head"]
@@ -369,6 +475,8 @@ def evaluate(
             f"    Comp Head Acc: {stats['c_head_acc']:.4f}\n"
             f"    CLS Head Acc:  {stats.get('cls_head_acc', float('nan')):.4f}"
         )
+        if use_mb:
+            logger2.info(memory_bank.summary())
 
         # --- SparsePatchSelector 可视化：最后一个样本 ---
         if last_batch is not None and last_res is not None:
