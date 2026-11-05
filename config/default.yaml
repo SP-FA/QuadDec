@@ -71,17 +71,24 @@ core:
   attr_dropout: 0.3
 
   # ---- Patch Memory Bank (separate attr / obj) ----
-  # 评估期在线累积的 PaDiM 式 patch 记忆库：每层一个共享协方差 + 每类均值，
-  # 只在推理时给 pair logits 加偏置 bias = -alpha * (d_attr[a] + d_obj[o])，
-  # 不参与训练。默认关闭；显存/耗时见 docs/memory_bank_branch_analysis.md。
-  use_memory_bank: false
+  # 评估期在线累积的 PaDiM 式 patch 记忆库：每层一个共享协方差 + 每类均值。
+  # v2：bank 不再改动主指标的 logits，而是与 raw logits 并行输出一份读数
+  #（S2/S3），因此无论 bank 好坏都不会污染 AUC。本实验分支默认开启；
+  # 想跑纯基线把它设成 false 即可（行为与之前完全一致）。
+  use_memory_bank: true
   memory_bank_topk: 10                    # 每层按分数取 top-K patch
-  memory_bank_epsilon: 0.01               # 共享协方差对角正则
-  memory_bank_alpha: 1.0                  # 偏置强度
+  memory_bank_epsilon: 0.1                # 相对岭系数：cov += eps * mean(diag(cov)) * I (S7)
+  memory_bank_alpha: 1.0                  # 偏置强度（单位 = 一个行内标准差，见 S4）
+  memory_bank_alpha_sweep: [0.1, 0.3, 1.0]  # S3：一次前向内扫描多组 alpha 并打印对比
+  memory_bank_l2norm: true                # 入库/查询的 patch 描述子做 L2 归一化 (S8)
+  memory_bank_score_mode: loglik          # loglik | lda | distance (S6)
+  memory_bank_row_zscore: true            # 按行在已观测类上 z-score (S4)
+  memory_bank_layer_weight: true          # 按层注意力质量加权，而非等权平均 (S17)
+  memory_bank_patch_weight: true          # 按 patch 注意力分数加权，而非等权平均 (S18)
   memory_bank_ckpt: ""                    # 可选统计量文件（会校验 layer_indices）
   memory_bank_refresh_every: 1            # 每 N 个 batch 重算协方差逆/白化均值
   memory_bank_query_before_update: true   # 先查询后累积，避免自污染
-  memory_bank_sync_ranks: false           # 是否 all_reduce 各 rank 的充分统计量
+  memory_bank_sync_ranks: true            # all_reduce 各 rank 的充分统计量（增量式，S12）
   memory_bank_sync_every: 10              # 开启同步时的间隔（batch）
 
 # CSPQ
@@ -212,4 +219,4 @@ a_infer_weight: 1.0
 o_infer_weight: 1.0
 c_infer_weight: 0.1
 
-checkpoint: "./output/checkpoint/checkpoint_epoch_39.pth"
+checkpoint: "./output/checkpoint/C-GQA/close_world/checkpoint_epoch_39.pth"

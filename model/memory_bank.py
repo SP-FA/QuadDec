@@ -2,27 +2,55 @@
 
 For every selected ViT layer the bank keeps one **shared** covariance of patch
 descriptors plus per-class Gaussian means.  Attribute and object live in two
-independent banks, and their Mahalanobis distances are added:
+independent banks, and their per-class scores are added:
 
-    bias[pair (a, o)] = -alpha * ( d_attr(a) + d_obj(o) )
+    score[pair (a, o)] = score_attr(a) + score_obj(o)
+    bias[pair (a, o)]  = alpha * zscore( score[pair] )   (observed classes only)
 
-The bank is built online from the model's own pseudo-labels (the *unbiased*
-argmax), so it can only sharpen decisions the model already makes.
+The bank is built online from the model's own pseudo-labels, so it can only
+sharpen decisions the model already makes.
 
-Port of ``feat/memory-bank-separate-core`` onto ``core_scheme3_gqa_twostage``
-with the corrections documented in ``docs/memory_bank_branch_analysis.md`` §8.1:
+Port of ``feat/memory-bank-separate-core`` onto ``core_scheme3_gqa_twostage``,
+then revised (v2) according to the plan in
+``docs/memory_bank_branch_analysis.md``:
 
-  A. Classes with no sample yet get **zero bias**.  The original filled their
-     distance with 0, which after ``-alpha * d`` silently *raised* them above
-     every observed class.
-  B. The bias of a batch is computed **before** that batch is accumulated into
-     the bank, so a sample never votes for its own pseudo-label.
-  C. Optional cross-rank synchronisation of the sufficient statistics.
-  D. Vectorised class means and the Gram identity
+  S6   ``score_mode`` selects how a class is scored:
 
-         (x - m)^T A (x - m) = x^T A x - 2 x^T A m + m^T A m
+         "loglik"   -0.5 * d^2          chi-square log-likelihood (default)
+         "lda"       x^T A mu - 0.5 mu^T A mu
+                                        linear (dot-product) form; identical
+                                        to "loglik" up to a per-row constant
+                                        -0.5 x^T A x, so ranking is preserved
+         "distance"  d = sqrt(d^2)      legacy behaviour
 
-     so no ``[B, C, K, D]`` tensor is ever materialised.
+       "loglik" / "lda" are the principled ones: they put the bank on a
+       log-probability scale, so adding it to ``cos(z, t) / temperature`` is
+       a Bayesian fusion of two log-likelihoods instead of adding an
+       unbounded, unitless distance.
+
+  S4   Per-row z-scoring over the *observed* classes only.  After z-scoring
+       alpha has the meaning "one standard deviation of the bank score", and
+       unobserved classes land on the row mean (0) instead of receiving a
+       large positive reward, which is what the old ``-alpha * d * valid``
+       did (P9).
+
+  S7   Relative ridge: ``cov += epsilon * trace(cov) / D * I``.  The old
+       absolute ``+ epsilon * I`` was near-no-op for unnormalised CLIP
+       features and is meaningless after S8.
+
+  S8   Optional L2 normalisation of patch descriptors on both write and
+       query, matching the ``F.normalize`` inside ``vocab_logits``.
+
+  S17  Optional per-layer weights (attention mass of the selected patches),
+       instead of giving all 12 layers an equal share.  The model's own
+       attention is concentrated on ~2 layers (``layer_foc`` in the logs), so
+       equal weighting dilutes the signal.
+
+  S18  Optional per-patch weights (attention score of each selected patch),
+       instead of a plain ``mean`` over the top-K.
+
+  S12  Cross-rank synchronisation of the sufficient statistics, using
+       **deltas** so repeated ``all_reduce`` does not double count.
 
 Layer identity is positional: bank layer ``l`` is the ``l``-th selected ViT
 layer in ascending layer order.  ``layer_indices`` is persisted with the bank
@@ -32,6 +60,9 @@ from typing import Dict, List, Optional
 
 import torch
 import torch.distributed as dist
+import torch.nn.functional as F
+
+_SCORE_MODES = ("loglik", "lda", "distance")
 
 
 class PatchMemoryBank:
@@ -43,10 +74,13 @@ class PatchMemoryBank:
         n_layers: int,
         n_attrs: int,
         n_objs: int,
-        epsilon: float = 0.01,
+        epsilon: float = 0.1,
         topk: int = 10,
         layer_indices: Optional[List[int]] = None,
         refresh_every: int = 1,
+        l2norm: bool = True,
+        score_mode: str = "loglik",
+        row_zscore: bool = True,
     ):
         self.dim = int(dim)
         self.n_layers = int(n_layers)
@@ -58,6 +92,13 @@ class PatchMemoryBank:
             [int(i) for i in layer_indices] if layer_indices is not None else None
         )
         self.refresh_every = max(1, int(refresh_every))
+        self.l2norm = bool(l2norm)
+        self.row_zscore = bool(row_zscore)
+        if score_mode not in _SCORE_MODES:
+            raise ValueError(
+                f"score_mode must be one of {_SCORE_MODES}, got {score_mode!r}"
+            )
+        self.score_mode = str(score_mode)
         self.device: Optional[torch.device] = None
         self.reset()
 
@@ -70,6 +111,9 @@ class PatchMemoryBank:
         self._n_updates = 0
         self._dirty = False
         self.device = None
+        # Snapshot of the last cross-rank synchronised statistics.  Used to
+        # all-reduce only the delta, so syncing twice does not double count.
+        self._synced = None
 
         self.global_N: Dict[int, torch.Tensor] = {
             l: torch.zeros(()) for l in range(self.n_layers)
@@ -121,11 +165,23 @@ class PatchMemoryBank:
             }
             for l, layer_entry in self.whiten.items()
         }
+        if self._synced is not None:
+            self._synced = {
+                k: (v.to(device) if torch.is_tensor(v) else v)
+                for k, v in self._synced.items()
+            }
         self.device = device
 
     # ------------------------------------------------------------------ #
     # accumulation
     # ------------------------------------------------------------------ #
+    def _prep(self, x: torch.Tensor) -> torch.Tensor:
+        """Detach, cast and optionally L2-normalise patch descriptors."""
+        x = x.detach().float()
+        if self.l2norm:
+            x = F.normalize(x, dim=-1)
+        return x
+
     @torch.no_grad()
     def update_batch(
         self,
@@ -136,8 +192,8 @@ class PatchMemoryBank:
     ):
         """Accumulate one batch of selected patches.
 
-        ``attr_labels`` / ``obj_labels`` are pseudo-labels (the model's own
-        unbiased argmax mapped back through ``all_id_pair``).
+        ``attr_labels`` / ``obj_labels`` are pseudo-labels (the attribute /
+        object head argmax).
         """
         B, L, K, D = attr_patches.shape
         if D != self.dim:
@@ -147,8 +203,8 @@ class PatchMemoryBank:
         device = attr_patches.device
         self._ensure_device(device)
 
-        a = attr_patches.detach().float()
-        o = obj_patches.detach().float()
+        a = self._prep(attr_patches)
+        o = self._prep(obj_patches)
         aid = attr_labels.to(device=device, dtype=torch.long)
         oid = obj_labels.to(device=device, dtype=torch.long)
 
@@ -193,16 +249,32 @@ class PatchMemoryBank:
             cov = 0.5 * (cov + cov.t())
             if eye is None or eye.shape[0] != cov.shape[0]:
                 eye = torch.eye(cov.shape[0], device=cov.device, dtype=cov.dtype)
-            cov = cov + self.epsilon * eye
 
-            try:
-                A = torch.linalg.inv(cov)
-            except RuntimeError:
-                A = torch.linalg.inv(cov + 10.0 * self.epsilon * eye)
+            # S7: relative ridge, scaled by the mean prior variance so that
+            # epsilon means "this fraction of the average per-dim variance".
+            avg_var = cov.diagonal().mean().clamp_min(0.0)
+            ridge = self.epsilon * avg_var
+            if not torch.isfinite(ridge) or ridge <= 0:
+                ridge = cov.diagonal().mean().clamp_min(1e-6) * 1e-3
+            cov = cov + ridge * eye
+
+            # Invert through an eigendecomposition and floor the spectrum:
+            # after S8 the descriptors are L2-normalised, so the covariance is
+            # rank-deficient on the first few batches (fewer samples than
+            # dims) and ``inv`` would silently return inf/NaN instead of
+            # raising.  A floored pseudo-inverse is exact on the well-conditioned
+            # directions and bounded (== ridge) on the null space.
+            evals, evecs = torch.linalg.eigh(cov)
+            evals = evals.clamp_min(ridge)
+            A = (evecs * evals.reciprocal().unsqueeze(0)) @ evecs.t()
+            if not torch.isfinite(A).all():
+                self.cov_inv.pop(l, None)
+                self.whiten.pop(l, None)
+                continue
             self.cov_inv[l] = A
 
             entry = {}
-            for key, n_classes in (("attr", self.n_attrs), ("obj", self.n_objs)):
+            for key in ("attr", "obj"):
                 n = self.class_N[l][key]
                 valid = n > 0
                 mu = self.class_sum[l][key] / n.clamp(min=1.0).unsqueeze(-1)
@@ -214,25 +286,62 @@ class PatchMemoryBank:
 
         self._dirty = False
 
+    def _sync_tensor_keys(self) -> List[str]:
+        keys = ["global_N", "global_sum", "global_sum_sq",
+                "class_N_attr", "class_sum_attr", "class_N_obj", "class_sum_obj"]
+        return keys
+
+    def _flat_stats(self) -> Dict[str, torch.Tensor]:
+        """Flatten every sufficient statistic into a dict of tensors."""
+        out = {}
+        for l in range(self.n_layers):
+            out[f"global_N_{l}"] = self.global_N[l].reshape(1)
+            out[f"global_sum_{l}"] = self.global_sum[l]
+            out[f"global_sum_sq_{l}"] = self.global_sum_sq[l]
+            for key in ("attr", "obj"):
+                out[f"class_N_{l}_{key}"] = self.class_N[l][key]
+                out[f"class_sum_{l}_{key}"] = self.class_sum[l][key]
+        return out
+
+    def _load_flat_stats(self, flat: Dict[str, torch.Tensor]):
+        for l in range(self.n_layers):
+            self.global_N[l] = flat[f"global_N_{l}"].reshape(())
+            self.global_sum[l] = flat[f"global_sum_{l}"]
+            self.global_sum_sq[l] = flat[f"global_sum_sq_{l}"]
+            for key in ("attr", "obj"):
+                self.class_N[l][key] = flat[f"class_N_{l}_{key}"]
+                self.class_sum[l][key] = flat[f"class_sum_{l}_{key}"]
+
     @torch.no_grad()
     def sync_stats(self):
-        """All-reduce the sufficient statistics across ranks (optional)."""
+        """All-reduce the sufficient statistics across ranks (S12).
+
+        Only the *delta* since the previous sync is reduced, so calling this
+        repeatedly accumulates correctly instead of summing the same global
+        statistics over and over.
+        """
         if not (dist.is_available() and dist.is_initialized()):
             return
         if dist.get_world_size() <= 1:
             return
-        for l in range(self.n_layers):
-            tensors = [
-                self.global_N[l].reshape(1),
-                self.global_sum[l],
-                self.global_sum_sq[l],
-                self.class_N[l]["attr"],
-                self.class_sum[l]["attr"],
-                self.class_N[l]["obj"],
-                self.class_sum[l]["obj"],
-            ]
-            for t in tensors:
-                dist.all_reduce(t, op=dist.ReduceOp.SUM)
+
+        flat = self._flat_stats()
+        base = self._synced
+        delta = {}
+        for k, v in flat.items():
+            if base is None:
+                delta[k] = v.clone()
+            else:
+                delta[k] = v - base[k]
+
+        for v in delta.values():
+            dist.all_reduce(v, op=dist.ReduceOp.SUM)
+
+        for k, v in delta.items():
+            flat[k] = (base[k] + v) if base is not None else v
+        self._load_flat_stats(flat)
+        self._synced = {k: v.clone() for k, v in flat.items()}
+
         self._dirty = True
         self.refresh()
 
@@ -240,43 +349,78 @@ class PatchMemoryBank:
     # inference
     # ------------------------------------------------------------------ #
     @torch.no_grad()
-    def _mahalanobis(
-        self, per_layer_patches: torch.Tensor, bank_key: str
+    def _class_scores(
+        self,
+        per_layer_patches: torch.Tensor,
+        bank_key: str,
+        layer_weights: Optional[torch.Tensor] = None,
+        patch_weights: Optional[torch.Tensor] = None,
     ) -> tuple:
-        """Mean Mahalanobis distance over layers.
+        """Score every class with the selected layers / patches.
+
+        Args:
+            per_layer_patches: [B, L, K, D]
+            bank_key:          "attr" | "obj"
+            layer_weights:     [B, L] or None.  Normalised layer importance
+                               (S17).  None -> uniform over ready layers.
+            patch_weights:     [B, L, K] or None.  Normalised patch importance
+                               (S18).  None -> uniform mean over the K patches.
 
         Returns:
-            d:     [B, C]  distance (0 for classes without samples)
-            valid: [C]     bool, class has at least one sample
+            score: [B, C]  d^2 / log-likelihood score / linear LDA score,
+                           depending on ``score_mode``.  Zero for classes
+                           without samples.
+            valid: [C]     bool, class has at least one sample.
         """
         B = per_layer_patches.shape[0]
         device = per_layer_patches.device
         n_classes = self.n_attrs if bank_key == "attr" else self.n_objs
 
-        d2_sum = torch.zeros(B, n_classes, device=device, dtype=torch.float32)
-        n_valid = torch.zeros(n_classes, device=device, dtype=torch.float32)
-        L = min(per_layer_patches.shape[1], self.n_layers)
+        acc = torch.zeros(B, n_classes, device=device, dtype=torch.float32)
+        w_sum = torch.zeros(B, device=device, dtype=torch.float32)
+        valid = torch.zeros(n_classes, device=device, dtype=torch.float32)
 
+        L = min(per_layer_patches.shape[1], self.n_layers)
         for l in range(L):
             entry = self.whiten.get(l)
             A = self.cov_inv.get(l)
             if entry is None or A is None or bank_key not in entry:
                 continue
-            M, q, valid = entry[bank_key]
+            M, q, class_valid = entry[bank_key]
 
-            x = per_layer_patches[:, l].float()      # [B, K, D]
-            xA = x @ A                                # [B, K, D]
-            xAx = (xA * x).sum(dim=-1)                # [B, K]
+            # S8: query descriptors must live in the same space as the ones
+            # stored by ``update_batch`` (both go through ``_prep``).
+            x = self._prep(per_layer_patches[:, l])  # [B, K, D]
             xM = x @ M.t()                            # [B, K, C]
-            d2_l = (xAx.unsqueeze(-1) - 2.0 * xM + q).mean(dim=1)  # [B, C]
 
-            d2_sum += d2_l * valid
-            n_valid += valid.float()
+            if self.score_mode == "lda":
+                # x^T A mu - 0.5 mu^T A mu  (higher = better)
+                s = xM - 0.5 * q.view(1, 1, -1)
+            else:
+                xAx = ((x @ A) * x).sum(dim=-1)       # [B, K]
+                s = xAx.unsqueeze(-1) - 2.0 * xM + q.view(1, 1, -1)  # d^2
 
-        d2 = d2_sum / n_valid.clamp(min=1.0)
-        valid = n_valid > 0
-        d = torch.sqrt(d2.clamp(min=0.0))
-        return d, valid
+            # S18: attention-weighted mean over the selected patches
+            if patch_weights is not None:
+                w = patch_weights[:, l].unsqueeze(-1)        # [B, K, 1]
+                s = (s * w).sum(dim=1) / w.sum(dim=1).clamp_min(1e-6)
+            else:
+                s = s.mean(dim=1)                            # [B, C]
+
+            # S17: attention-mass weighted mean over the layers
+            if layer_weights is not None:
+                wl = layer_weights[:, l]                     # [B]
+            else:
+                wl = torch.ones(B, device=device, dtype=torch.float32)
+            acc += s * wl.unsqueeze(-1)
+            w_sum += wl
+            valid = torch.maximum(valid, class_valid.float())
+
+        acc = acc / w_sum.clamp_min(1e-6).unsqueeze(-1)
+        if self.score_mode != "lda":
+            acc = acc.clamp_min(0.0)
+        acc = acc * valid.unsqueeze(0)
+        return acc, valid > 0
 
     @torch.no_grad()
     def compute_logit_biases(
@@ -285,26 +429,73 @@ class PatchMemoryBank:
         obj_patches: torch.Tensor,        # [B, L, K, D]
         all_id_pair: torch.Tensor,        # [n_pairs, 2]
         alpha: float = 1.0,
+        attr_layer_weights: Optional[torch.Tensor] = None,
+        obj_layer_weights: Optional[torch.Tensor] = None,
+        attr_patch_weights: Optional[torch.Tensor] = None,
+        obj_patch_weights: Optional[torch.Tensor] = None,
+        return_valid: bool = False,
     ) -> torch.Tensor:
-        """Additive pair-logit bias ``-alpha * (d_attr[a] + d_obj[o])``.
+        """Additive pair-logit bias built from the per-class bank scores.
 
-        Classes without samples receive exactly **zero** bias.
+        ``score_mode`` decides what is added:
+
+            "loglik"    bias = alpha * zscore(-0.5 * (d2_a + d2_o))
+            "lda"       bias = alpha * zscore(      s_a +  s_o )
+            "distance"  bias = alpha * zscore(-(d_a + d_o))
+
+        (the sign is folded into ``zscore`` so that larger is always better).
+        Classes without samples receive the row mean, i.e. exactly zero after
+        z-scoring - not the large positive reward that ``-alpha * d * valid``
+        used to hand them.
         """
         B = attr_patches.shape[0]
         device = attr_patches.device
         n_pairs = all_id_pair.shape[0]
+        zero = torch.zeros(B, n_pairs, device=device, dtype=torch.float32)
         if not self.built or not self.whiten:
-            return torch.zeros(B, n_pairs, device=device, dtype=torch.float32)
+            if return_valid:
+                return zero, torch.zeros(
+                    n_pairs, device=device, dtype=torch.bool
+                )
+            return zero
 
-        d_a, valid_a = self._mahalanobis(attr_patches, "attr")
-        d_o, valid_o = self._mahalanobis(obj_patches, "obj")
+        s_a, valid_a = self._class_scores(
+            attr_patches, "attr", attr_layer_weights, attr_patch_weights
+        )
+        s_o, valid_o = self._class_scores(
+            obj_patches, "obj", obj_layer_weights, obj_patch_weights
+        )
 
         aids = all_id_pair[:, 0].to(device=device, dtype=torch.long)
         oids = all_id_pair[:, 1].to(device=device, dtype=torch.long)
 
-        d_pair = d_a[:, aids] + d_o[:, oids]
-        valid = valid_a[aids] & valid_o[oids]
-        return -float(alpha) * d_pair * valid.unsqueeze(0).to(d_pair.dtype)
+        s_pair = s_a[:, aids] + s_o[:, oids]          # [B, P]
+        valid = (valid_a[aids] & valid_o[oids])       # [P]
+
+        # Sign: for d / d^2 smaller is better; for the LDA score larger is.
+        if self.score_mode == "lda":
+            b = s_pair
+        elif self.score_mode == "loglik":
+            b = -0.5 * s_pair
+        else:                                          # "distance"
+            b = -torch.sqrt(s_pair.clamp_min(0.0))
+
+        if self.row_zscore:
+            b = self._row_zscore(b, valid.to(b.dtype))
+
+        b = b * valid.unsqueeze(0).to(b.dtype)
+        b = (float(alpha) * b).to(zero.dtype)
+        if return_valid:
+            return b, valid
+        return b
+
+    @staticmethod
+    def _row_zscore(x: torch.Tensor, valid: torch.Tensor) -> torch.Tensor:
+        """Centre and scale each row over the observed classes only."""
+        denom = valid.sum().clamp_min(1.0)
+        mean = (x * valid.unsqueeze(0)).sum(dim=-1, keepdim=True) / denom
+        var = (((x - mean) ** 2) * valid.unsqueeze(0)).sum(dim=-1, keepdim=True) / denom
+        return (x - mean) / var.clamp_min(0.0).sqrt().clamp_min(1e-6)
 
     # ------------------------------------------------------------------ #
     # persistence
@@ -329,6 +520,9 @@ class PatchMemoryBank:
             n_objs=self.n_objs,
             epsilon=self.epsilon,
             topk=self.topk,
+            l2norm=self.l2norm,
+            score_mode=self.score_mode,
+            row_zscore=self.row_zscore,
         )
         if self.layer_indices is not None:
             d["_layer_indices"] = torch.tensor(self.layer_indices, dtype=torch.long)
@@ -345,6 +539,11 @@ class PatchMemoryBank:
                     )
             self.epsilon = float(meta.get("epsilon", self.epsilon))
             self.topk = int(meta.get("topk", self.topk))
+            # Statistics are only comparable if they were built in the same
+            # feature space / scoring convention.
+            self.l2norm = bool(meta.get("l2norm", self.l2norm))
+            self.score_mode = str(meta.get("score_mode", self.score_mode))
+            self.row_zscore = bool(meta.get("row_zscore", self.row_zscore))
 
         ckpt_layers = d.get("_layer_indices")
         if ckpt_layers is not None and self.layer_indices is not None:
@@ -358,6 +557,7 @@ class PatchMemoryBank:
                 )
 
         self.device = None
+        self._synced = None
         for l in range(self.n_layers):
             self.global_N[l] = d[f"global_N_{l}"].float()
             self.global_sum[l] = d[f"global_sum_{l}"].float()
@@ -384,7 +584,9 @@ class PatchMemoryBank:
         n_o = int((self.class_N[0]["obj"] > 0).sum().item()) if self.n_layers else 0
         return (
             f"PatchMemoryBank(separate) topk={self.topk} "
-            f"eps={self.epsilon} refresh={self.refresh_every}\n"
+            f"eps={self.epsilon} refresh={self.refresh_every} "
+            f"l2norm={self.l2norm} score_mode={self.score_mode} "
+            f"row_zscore={self.row_zscore}\n"
             f"  patches: {n_patches}  layers ready: {ready}/{self.n_layers}\n"
             f"  attrs: {n_a}/{self.n_attrs}  objs: {n_o}/{self.n_objs}"
         )

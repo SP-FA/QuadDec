@@ -182,56 +182,135 @@ def train_one_epoch(
     return avg_loss
 
 
-def _mb_apply_separate(memory_bank, res, logits, all_id_pair, cfg):
-    """Inject the separate memory-bank bias into unbiased pair logits.
+def _mb_layer_weights(scores, mask=None):
+    """Per-layer attention mass, normalised across layers (S17).
+
+    The bank scores every selected layer with equal weight, but the model's
+    own attention is concentrated on a couple of layers (``layer_foc`` in the
+    logs is ~[0,...,0,0.07,0.93,0]).  Weighting each layer by the attention
+    mass of its patches keeps the useful layers and mutes the rest.
+
+    Args:
+        scores: [B, L, n]  per-layer patch scores (higher = more relevant).
+        mask:   [B, L, n] or None.  If given, only masked patches contribute
+                (attention outside the key mask is exactly zero anyway).
+
+    Returns:
+        [B, L] float32, non-negative, rows summing to 1 (uniform if all zero).
+    """
+    if mask is not None:
+        scores = scores * mask.to(scores.dtype)
+    scores = scores.float()
+    mass = scores.clamp_min(0.0).sum(dim=-1)          # [B, L]
+    total = mass.sum(dim=-1, keepdim=True)
+    w = mass / total.clamp_min(1e-6)
+    degenerate = total.squeeze(-1) <= 1e-6
+    if bool(degenerate.any()):
+        uniform = torch.full_like(w, 1.0 / max(1, w.shape[-1]))
+        w = torch.where(degenerate.unsqueeze(-1), uniform, w)
+    return w
+
+
+def _mb_patch_weights(scores):
+    """Normalised per-patch weights inside each layer (S18).
+
+    ``_class_scores`` used to take a plain mean over the K selected patches,
+    treating the top-1 and the top-K patch as equally informative.  The
+    attention scores are already a relevance measure, so use them directly.
+
+    Args:
+        scores: [B, L, K]
+    Returns:
+        [B, L, K] float32, rows summing to 1 (uniform if all zero).
+    """
+    w = scores.float().clamp_min(0.0)
+    total = w.sum(dim=-1, keepdim=True)
+    w = w / total.clamp_min(1e-6)
+    degenerate = total.squeeze(-1) <= 1e-6
+    if bool(degenerate.any()):
+        uniform = torch.full_like(w, 1.0 / max(1, w.shape[-1]))
+        w = torch.where(degenerate.unsqueeze(-1), uniform, w)
+    return w
+
+
+def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=None):
+    """Compute the separate memory-bank bias for the pair logits.
 
     Order matters: the bias is computed from the statistics of the *previous*
-    batches, then the current batch is accumulated.  Otherwise a sample would
-    vote for its own pseudo-label class.
+    batches, then the current batch is accumulated (``query_before_update``),
+    so a sample never votes for its own pseudo-label.
+
+    The returned bias is **unit-scale** (``alpha = 1``).  The caller decides
+    how much of it to add, which lets the evaluator sweep ``alpha`` without
+    re-running the model (S2/S3).
+
+    Returns:
+        (bias, pair_valid): ``[B, n_pairs]`` float32 unit-scale bias and the
+        ``[n_pairs]`` bool mask of pairs the bank has statistics for; ``None``
+        for both if the model did not export the per-layer patch data.
     """
     per_layer_p = res.get("per_layer_patches")
     attr_sc = res.get("per_layer_attr_scores")
     obj_sc = res.get("per_layer_obj_scores")
     if per_layer_p is None or attr_sc is None or obj_sc is None:
-        return logits
+        return None, None
 
     device = per_layer_p.device
     D = per_layer_p.shape[-1]
     K = min(int(cfg.get("memory_bank_topk", 10)), attr_sc.shape[-1])
     query_first = cfg.get("memory_bank_query_before_update", True)
+    use_layer_w = bool(cfg.get("memory_bank_layer_weight", True))
+    use_patch_w = bool(cfg.get("memory_bank_patch_weight", True))
 
-    pair_pred = logits.argmax(dim=-1).detach()
     all_id_pair = all_id_pair.to(device=device, dtype=torch.long)
 
-    def _topk_patches(sc):
-        _, idx = sc.topk(K, dim=-1)                       # [B, L, K]
-        idx = idx.unsqueeze(-1).expand(-1, -1, -1, D)
-        return per_layer_p.gather(2, idx)                 # [B, L, K, D]
+    def _topk(sc):
+        """Top-K (score, patch) pairs for one bank, per layer."""
+        w, idx = sc.topk(K, dim=-1)                        # [B, L, K]
+        idx_e = idx.unsqueeze(-1).expand(-1, -1, -1, D)
+        return w, per_layer_p.gather(2, idx_e)             # [B,L,K], [B,L,K,D]
 
-    attr_p = _topk_patches(attr_sc)
-    obj_p = _topk_patches(obj_sc)
+    attr_topw, attr_p = _topk(attr_sc)
+    obj_topw, obj_p = _topk(obj_sc)
+
+    attr_lw = _mb_layer_weights(attr_sc) if use_layer_w else None
+    obj_lw = _mb_layer_weights(obj_sc) if use_layer_w else None
+    attr_pw = _mb_patch_weights(attr_topw) if use_patch_w else None
+    obj_pw = _mb_patch_weights(obj_topw) if use_patch_w else None
+
+    # S14: pseudo-labels from the dedicated attribute / object heads when
+    # available.  The pair argmax (acc ~0.27) is a strictly worse and more
+    # biased label than ``a_head`` / ``o_head`` (acc 0.40 / 0.51), and the
+    # bank is already split by attribute / object anyway.
+    if logits_heads is not None:
+        attr_pred = logits_heads["attr"].argmax(dim=-1).detach()
+        obj_pred = logits_heads["obj"].argmax(dim=-1).detach()
+    else:
+        pair_pred = logits.argmax(dim=-1).detach()
+        attr_pred = all_id_pair[pair_pred, 0]
+        obj_pred = all_id_pair[pair_pred, 1]
+
+    def _update():
+        memory_bank.update_batch(attr_p, obj_p, attr_pred, obj_pred)
+
+    def _bias():
+        return memory_bank.compute_logit_biases(
+            attr_p, obj_p, all_id_pair,
+            alpha=1.0,
+            attr_layer_weights=attr_lw,
+            obj_layer_weights=obj_lw,
+            attr_patch_weights=attr_pw,
+            obj_patch_weights=obj_pw,
+            return_valid=True,
+        )
 
     if query_first:
-        biases = memory_bank.compute_logit_biases(
-            attr_p, obj_p, all_id_pair,
-            alpha=cfg.get("memory_bank_alpha", 1.0),
-        )
-        logits = logits + biases.to(logits.dtype)
-        memory_bank.update_batch(
-            attr_p, obj_p,
-            all_id_pair[pair_pred, 0], all_id_pair[pair_pred, 1],
-        )
+        biases, pair_valid = _bias()
+        _update()
     else:
-        memory_bank.update_batch(
-            attr_p, obj_p,
-            all_id_pair[pair_pred, 0], all_id_pair[pair_pred, 1],
-        )
-        biases = memory_bank.compute_logit_biases(
-            attr_p, obj_p, all_id_pair,
-            alpha=cfg.get("memory_bank_alpha", 1.0),
-        )
-        logits = logits + biases.to(logits.dtype)
-    return logits
+        _update()
+        biases, pair_valid = _bias()
+    return biases.to(logits.dtype), pair_valid
 
 
 def evaluate(
@@ -263,10 +342,13 @@ def evaluate(
             n_layers=len(cfg.layer_indices),
             n_attrs=n_attrs,
             n_objs=n_objs,
-            epsilon=cfg.get("memory_bank_epsilon", 0.01),
+            epsilon=cfg.get("memory_bank_epsilon", 0.1),
             topk=cfg.get("memory_bank_topk", 10),
             layer_indices=list(cfg.layer_indices),
             refresh_every=cfg.get("memory_bank_refresh_every", 1),
+            l2norm=cfg.get("memory_bank_l2norm", True),
+            score_mode=cfg.get("memory_bank_score_mode", "loglik"),
+            row_zscore=cfg.get("memory_bank_row_zscore", True),
         )
         memory_bank = PatchMemoryBank(**bank_kwargs)
 
@@ -284,14 +366,22 @@ def evaluate(
             logger2.info(
                 f"Memory bank config: alpha={cfg.get('memory_bank_alpha', 1.0)} "
                 f"topk={bank_kwargs['topk']} "
+                f"eps={bank_kwargs['epsilon']} "
+                f"score_mode={bank_kwargs['score_mode']} "
+                f"l2norm={bank_kwargs['l2norm']} "
+                f"row_zscore={bank_kwargs['row_zscore']} "
+                f"layer_weight={cfg.get('memory_bank_layer_weight', True)} "
+                f"patch_weight={cfg.get('memory_bank_patch_weight', True)} "
                 f"query_before_update="
                 f"{cfg.get('memory_bank_query_before_update', True)} "
-                f"sync_ranks={cfg.get('memory_bank_sync_ranks', False)}"
+                f"sync_ranks={cfg.get('memory_bank_sync_ranks', True)}"
             )
 
     num_batches = len(data_loader)
     if rank == 0:
         all_logits = []
+        all_bias_mb = []        # S2: unit-scale bank biases, evaluated separately
+        all_valid_mb = []       # [B, P] which pairs the bank actually has stats for
         all_logits_a = []
         all_logits_o = []
         all_logits_c_head = []
@@ -303,6 +393,7 @@ def evaluate(
         }
         last_batch = None
         last_res = None
+        mb_bias_max = 0.0
 
     logger2.start_timer(rank, "eval time")
     for i, batch in enumerate(data_loader):
@@ -314,14 +405,29 @@ def evaluate(
                 last_res = res
             logits_dict = evaluator.final_logits(res)
             logits = logits_dict["pair"]
+            bias_mb = None
             if use_mb:
-                logits = _mb_apply_separate(
-                    memory_bank, res, logits, all_id_pair, cfg
+                # S2: keep the raw logits as the *primary* metric source and
+                # evaluate the bank-biased logits as an independent second
+                # readout.  The AUC machinery in the evaluator sweeps a single
+                # scalar bias over all unseen pairs; feeding it per-pair bank
+                # biases breaks the definition of that curve (P13), so the
+                # bank must never touch ``all_logits``.
+                bias_mb, pair_valid = _mb_compute_bias(
+                    memory_bank, res, logits, all_id_pair, cfg,
+                    logits_heads=logits_dict,
                 )
+                if pair_valid is not None:
+                    pair_valid = pair_valid.to(bias_mb.device)
+                    pair_valid = pair_valid.unsqueeze(0).expand(
+                        bias_mb.shape[0], -1).float()
                 sync_every = int(cfg.get("memory_bank_sync_every", 10))
-                if (cfg.get("memory_bank_sync_ranks", False)
+                if (cfg.get("memory_bank_sync_ranks", True)
                         and (i + 1) % max(1, sync_every) == 0):
                     memory_bank.sync_stats()
+                if rank == 0 and bias_mb is not None:
+                    # 只用来看偏差量级，不参与任何指标（P1 诊断）。
+                    mb_bias_max = max(mb_bias_max, float(bias_mb.abs().max()))
             logits_a = logits_dict["attr"]
             logits_o = logits_dict["obj"]
             logits_c_head = logits_dict["comp_head"]
@@ -406,6 +512,22 @@ def evaluate(
                 ]
                 dist.all_gather(gathered_logits_pair, logits_pair_pad)
 
+            # S2: bank biases are gathered alongside the raw logits so the
+            # rank-0 evaluator can sweep alpha without another forward pass.
+            if bias_mb is not None:
+                bias_mb_pad = pad_tensor(bias_mb)
+                valid_mb_pad = pad_tensor(pair_valid)
+                gathered_bias_mb = [
+                    torch.zeros_like(bias_mb_pad)
+                    for _ in range(dist.get_world_size())
+                ]
+                gathered_valid_mb = [
+                    torch.zeros_like(valid_mb_pad)
+                    for _ in range(dist.get_world_size())
+                ]
+                dist.all_gather(gathered_bias_mb, bias_mb_pad)
+                dist.all_gather(gathered_valid_mb, valid_mb_pad)
+
             # remove padding
             if rank == 0:
                 logits_list = []
@@ -413,6 +535,8 @@ def evaluate(
                 logits_o_list = []
                 logits_c_head_list = []
                 logits_pair_list = []
+                bias_mb_list = []
+                valid_mb_list = []
                 attr_list = []
                 obj_list = []
                 pair_list = []
@@ -426,6 +550,9 @@ def evaluate(
                     logits_c_head_list.append(gathered_logits_c_head[j][:bs])
                     if logits_pair is not None:
                         logits_pair_list.append(gathered_logits_pair[j][:bs])
+                    if bias_mb is not None:
+                        bias_mb_list.append(gathered_bias_mb[j][:bs])
+                        valid_mb_list.append(gathered_valid_mb[j][:bs])
                     attr_list.append(gathered_attr[j][:bs])
                     obj_list.append(gathered_obj[j][:bs])
                     pair_list.append(gathered_pair[j][:bs])
@@ -436,6 +563,9 @@ def evaluate(
                 all_logits_c_head.append(torch.cat(logits_c_head_list))
                 if logits_pair is not None and logits_pair_list:
                     all_logits_pair.append(torch.cat(logits_pair_list))
+                if bias_mb is not None and bias_mb_list:
+                    all_bias_mb.append(torch.cat(bias_mb_list))
+                    all_valid_mb.append(torch.cat(valid_mb_list))
                 all_gt["a_label"].append(torch.cat(attr_list))
                 all_gt["o_label"].append(torch.cat(obj_list))
                 all_gt["c_label"].append(torch.cat(pair_list))
@@ -475,8 +605,80 @@ def evaluate(
             f"    Comp Head Acc: {stats['c_head_acc']:.4f}\n"
             f"    CLS Head Acc:  {stats.get('cls_head_acc', float('nan')):.4f}"
         )
-        if use_mb:
+        if use_mb and all_bias_mb:
+            # ---- S2 / S3: bank readout as a *parallel* metric ----------------
+            # 主指标（AUC/Seen/Unseen/HM、以及 train.py 选 checkpoint 用的
+            # 那些 key）始终来自未加偏置的 raw logits；bank 只在这里另算一份，
+            # 并以 before → after → delta 的形式固定打印，用来判断 bank 到底
+            # 帮了还是害了，而不是混进主表里污染对比。
+            bias_mb = torch.cat(all_bias_mb, dim=0)
+            valid_mb = torch.cat(all_valid_mb, dim=0).bool()
+
+            # S3: 固定扫一遍 alpha。bias 是按行 z-score 的，alpha=1 意味着
+            # “一个行内标准差”，对 logits（跨度约 1.4）来说通常仍偏大；
+            # 扫一遍能直接看出是“力度问题”还是“方向问题”。
+            alphas = list(cfg.get("memory_bank_alpha_sweep", [0.1, 0.3, 1.0]))
+            primary_alpha = float(cfg.get("memory_bank_alpha", 1.0))
+            if primary_alpha not in alphas:
+                alphas.append(primary_alpha)
+
+            rows = []
+            stats_at = {}
+            for a in alphas:
+                s_mb = evaluator(
+                    all_logits + a * bias_mb, all_gt,
+                    all_logits_a, all_logits_o,
+                    all_logits_c_head, all_logits_pair,
+                )
+                stats_at[a] = s_mb
+                rows.append(
+                    f"    {a:>6.2f}{s_mb['AUC']:>10.4f}{s_mb['Seen']:>10.4f}"
+                    f"{s_mb['Unseen']:>10.4f}{s_mb['HM']:>10.4f}"
+                )
+            stats_mb = stats_at[primary_alpha]
+
+            # S3 (诊断): bank 自己当分类器时到底对不对？
+            # 只保留 close-world 且 bank 有统计量的 pair，与模型在同一子集上
+            # 的 top-1 对比。如果 bank-only 明显低于模型，说明“方向问题”；
+            # 如果接近或更高，说明只是融合权重没调好。
+            close = evaluator.close_mask.unsqueeze(0).expand_as(valid_mb)
+            allowed = valid_mb & close
+            gt = all_gt["c_label"]
+            gt_row = gt.view(-1, 1)
+            covered = allowed.gather(1, gt_row).squeeze(1)
+            bank_only = bias_mb.masked_fill(~allowed, -1e10).argmax(-1)
+            model_only = all_logits.masked_fill(~close, -1e10).argmax(-1)
+            n_cov = int(covered.sum())
+            if n_cov > 0:
+                bank_cov = float((bank_only[covered] == gt[covered]).float().mean())
+                model_cov = float((model_only[covered] == gt[covered]).float().mean())
+            else:
+                bank_cov = model_cov = float("nan")
+            bank_all = float((bank_only == gt).float().mean())
+            model_all = float((model_only == gt).float().mean())
+
+            def _delta(name):
+                return stats_mb[name] - stats[name]
+
+            logger2.info(
+                f"--- Memory Bank (parallel readout) ---\n"
+                f"    bias |max| (rank0, max over batches): {mb_bias_max:.4f}\n"
+                f"    raw:   AUC {stats['AUC']:.4f}  Seen {stats['Seen']:.4f}  "
+                f"Unseen {stats['Unseen']:.4f}  HM {stats['HM']:.4f}\n"
+                f"    {'alpha':>6}{'AUC':>10}{'Seen':>10}{'Unseen':>10}{'HM':>10}\n"
+                + "\n".join(rows) + "\n"
+                f"    delta@alpha={primary_alpha:g}: AUC {_delta('AUC'):+.4f}  "
+                f"Seen {_delta('Seen'):+.4f}  Unseen {_delta('Unseen'):+.4f}  "
+                f"HM {_delta('HM'):+.4f}\n"
+                f"    bank-only top1: all {bank_all:.4f} (model {model_all:.4f})  "
+                f"covered {bank_cov:.4f} (model {model_cov:.4f}, n={n_cov}/{len(gt)})"
+            )
             logger2.info(memory_bank.summary())
+        elif use_mb:
+            logger2.info(
+                "Memory bank: model did not export per-layer patch data "
+                "(return_mb_data) — bank readout skipped"
+            )
 
         # --- SparsePatchSelector 可视化：最后一个样本 ---
         if last_batch is not None and last_res is not None:

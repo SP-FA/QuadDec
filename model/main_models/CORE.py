@@ -307,10 +307,11 @@ class CORE(nn.Module):
             # 由 engine 逐层 top-K（不能复用上面的 mask）。
             if return_mb_data:
                 with torch.no_grad():
-                    # 属性分数：额外跑一次全图 a_attn（当前 a_attn 被 key mask
-                    # 限制在选中 patch 上，不能代表全部 patch 的相关性）
-                    _, attn_a_full = self.a_attn(a_query, img_feat, img_feat)
-                    attr_scores = attn_a_full.mean(1).squeeze(1)  # [B, N]
+                    # 属性分数：直接复用主前向那次已加 key mask 的 a_attn。
+                    # 旧实现重跑一次不加 mask 的 a_attn，入库的 patch 与模型
+                    # 实际用于判别的 patch 不是同一批（S15）。mask 外位置在
+                    # softmax 里被置 -1e9，权重精确为 0，不会污染 top-K。
+                    attr_scores = attn_a.mean(1).squeeze(1)  # [B, N]
                     # 物体分数：o_attn 的全图权重，上面的 scores 就是它
                     obj_scores = scores
                     D = img_feat.shape[-1]
