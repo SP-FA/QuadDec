@@ -61,6 +61,24 @@ def _checkpoint_path(cfg, name):
     return os.path.join(cfg.output_dir, f"checkpoint/{dataset_name}/{ow}/{name}")
 
 
+def _save_memory_bank(memory_bank, cfg, rank, name, sync=True):
+    """Save the training-time bank next to the model checkpoints.
+
+    ``sync`` is a collective: every rank must call it, so it happens before
+    the ``rank == 0`` write guard.  The state dict lives on CPU.
+    """
+    if memory_bank is None:
+        return
+    if sync:
+        memory_bank.sync_stats()
+    if rank != 0:
+        return
+    path = _checkpoint_path(cfg, name)
+    os.makedirs(os.path.dirname(path), exist_ok=True)
+    torch.save(memory_bank.state_dict(), path)
+    logger.info(f"Memory bank saved to {path}")
+
+
 def save_model(
     E, rank, model,
     optimizer, scheduler,
@@ -402,6 +420,41 @@ def main(rank, world_size, cfg):
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
     evaluator.set_vocab_embeddings(eval_dataset.vocab_embed["all"])
 
+    # ---- Training-time memory bank -------------------------------------
+    # 用 GT 标签在训练集上在线累积（不再是 eval 期的伪标签），每步把
+    # unit-scale 偏置加回 pair logits 做协同训练；eval 复用这份统计量。
+    memory_bank = None
+    train_id_pair = None
+    if (cfg.get("memory_bank_train", False)
+            and cfg.get("use_memory_bank", False)
+            and cfg.model_name == "core"):
+        from model.memory_bank import PatchMemoryBank
+
+        memory_bank = PatchMemoryBank(
+            dim=cfg.dim,
+            n_layers=len(cfg.layer_indices),
+            n_attrs=len(train_dataset.vocab["attr"]["id2str"]),
+            n_objs=len(train_dataset.vocab["obj"]["id2str"]),
+            epsilon=cfg.get("memory_bank_epsilon", 0.1),
+            topk=cfg.get("memory_bank_topk", 10),
+            layer_indices=list(cfg.layer_indices),
+            refresh_every=cfg.get("memory_bank_train_refresh_every", 20),
+            l2norm=cfg.get("memory_bank_l2norm", True),
+            score_mode=cfg.get("memory_bank_score_mode", "loglik"),
+            row_zscore=cfg.get("memory_bank_row_zscore", True),
+        )
+        train_id_pair = train_dataset.vocab["train_id_pair"]
+        if rank == 0:
+            logger.info(
+                f"Memory bank (training): GT-labelled online accumulation, "
+                f"alpha={cfg.get('memory_bank_train_alpha', 0.3)}, "
+                f"refresh={cfg.get('memory_bank_train_refresh_every', 20)}, "
+                f"sync={cfg.get('memory_bank_train_sync_every', 50)}, "
+                f"classes: {len(train_dataset.vocab['attr']['id2str'])} attr / "
+                f"{len(train_dataset.vocab['obj']['id2str'])} obj, "
+                f"pairs: {len(train_id_pair)}"
+            )
+
     start_epoch = 0
     history = defaultdict(list)
     best_metric = {}
@@ -445,6 +498,8 @@ def main(rank, world_size, cfg):
             E=E,
             rank=rank,
             cfg=cfg,
+            memory_bank=memory_bank,
+            train_id_pair=train_id_pair,
         )
         scheduler.step()
         if rank == 0:
@@ -454,6 +509,9 @@ def main(rank, world_size, cfg):
         if (E + 1) % cfg.eval_freq == 0 or (E + 1) == cfg.epochs:
             if rank == 0:
                 logger.info(f"Evaluating...")
+            if memory_bank is not None:
+                # 让各卡在评估前持有同一份统计量
+                memory_bank.sync_stats()
             stats = evaluate(
                 model=fsdp_model,
                 evaluator=evaluator,
@@ -462,7 +520,14 @@ def main(rank, world_size, cfg):
                 cfg=cfg,
                 epoch_label=str(E + 1),
                 all_id_pair=eval_dataset.vocab["all_id_pair"],
+                external_bank=memory_bank,
             )
+            # 与 checkpoint_epoch_{E}.pth 同名的 bank 快照，外加最新的
+            # memory_bank.pth（test.py 自动加载的默认路径）。
+            _save_memory_bank(
+                memory_bank, cfg, rank, f"memory_bank_epoch_{E}.pth", sync=False)
+            _save_memory_bank(
+                memory_bank, cfg, rank, "memory_bank.pth", sync=False)
 
             # 保存最佳模型
             if not best_metric:
@@ -488,6 +553,11 @@ def main(rank, world_size, cfg):
                 f"checkpoint_epoch_{E}.pth",
                 cfg,
             )
+
+    if memory_bank is not None:
+        _save_memory_bank(memory_bank, cfg, rank, "memory_bank.pth")
+        if rank == 0:
+            logger.info(memory_bank.summary())
 
     if len(history) > 0 and rank == 0:
         plot_loss_history(history, cfg.output_dir)

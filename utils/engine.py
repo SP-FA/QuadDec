@@ -22,11 +22,20 @@ def train_one_epoch(
     rank,
     E,
     cfg,
+    memory_bank=None,
+    train_id_pair=None,
 ):
     model.train()
     criterion.train()
     if hasattr(model, "set_epoch"):
         model.set_epoch(E)
+
+    # 训练期记忆库：用 GT 标签在线累积，并把 unit-scale 偏置加回 pair logits。
+    # bias 在 no_grad 下计算，梯度只经 ``loss_comp`` 回传到模型自己的 logits，
+    # 因此是「bank 与网络协同」而不是让 bank 参数可微。
+    use_bank = memory_bank is not None and train_id_pair is not None
+    bank_alpha = float(cfg.get("memory_bank_train_alpha", 0.3))
+    bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
 
     num_batches = len(data_loader)
     epoch_loss_meters = {}
@@ -42,9 +51,21 @@ def train_one_epoch(
         logger1.start_timer(rank, "batch time")
         t0 = time.perf_counter()
         with autocast(device_type="cuda", enabled=cfg.use_amp):
-            res = model(batch)
+            res = model(batch, return_mb_data=True) if use_bank else model(batch)
+            if use_bank:
+                # 先查旧库得到本 batch 的偏置，再把本 batch 用 GT 累积进库
+                bias_mb, _ = _mb_compute_bias(
+                    memory_bank, res, None, train_id_pair, cfg,
+                    gt_labels=(batch["attr_label"], batch["obj_label"]),
+                    update=True,
+                )
+                res["mb_bias"] = bias_mb * bank_alpha
             loss_dict = criterion(res, batch, model)
         t_fwd = time.perf_counter()
+
+        if use_bank and (i + 1) % bank_sync_every == 0:
+            # 跨卡同步充分统计量（增量式，不会重复计数）
+            memory_bank.sync_stats()
 
         # # 处理 loss
         total = loss_dict["total_loss"]
@@ -233,12 +254,20 @@ def _mb_patch_weights(scores):
     return w
 
 
-def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=None):
+def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=None,
+                     gt_labels=None, update=True):
     """Compute the separate memory-bank bias for the pair logits.
 
     Order matters: the bias is computed from the statistics of the *previous*
     batches, then the current batch is accumulated (``query_before_update``),
-    so a sample never votes for its own pseudo-label.
+    so a sample never votes for its own label.
+
+    Args:
+        gt_labels: optional ``(attr_label, obj_label)``.  When given, the bank
+            is accumulated with the **ground-truth** labels instead of the
+            model's pseudo-labels (training-time bank).
+        update: if False, only query the bank and leave its statistics intact
+            (evaluation against a bank built during training).
 
     The returned bias is **unit-scale** (``alpha = 1``).  The caller decides
     how much of it to add, which lets the evaluator sweep ``alpha`` without
@@ -282,7 +311,11 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
     # available.  The pair argmax (acc ~0.27) is a strictly worse and more
     # biased label than ``a_head`` / ``o_head`` (acc 0.40 / 0.51), and the
     # bank is already split by attribute / object anyway.
-    if logits_heads is not None:
+    if gt_labels is not None:
+        # 训练期：直接使用 GT，统计量干净，避免伪标签自我强化
+        attr_pred = gt_labels[0].detach().to(device=device, dtype=torch.long)
+        obj_pred = gt_labels[1].detach().to(device=device, dtype=torch.long)
+    elif logits_heads is not None:
         attr_pred = logits_heads["attr"].argmax(dim=-1).detach()
         obj_pred = logits_heads["obj"].argmax(dim=-1).detach()
     else:
@@ -304,13 +337,15 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
             return_valid=True,
         )
 
-    if query_first:
+    if not update:
+        biases, pair_valid = _bias()
+    elif query_first:
         biases, pair_valid = _bias()
         _update()
     else:
         _update()
         biases, pair_valid = _bias()
-    return biases.to(logits.dtype), pair_valid
+    return biases.to(logits.dtype) if logits is not None else biases, pair_valid
 
 
 def evaluate(
@@ -321,6 +356,7 @@ def evaluate(
     cfg,
     epoch_label="val",
     all_id_pair=None,
+    external_bank=None,
 ):
     model.eval()
 
@@ -332,7 +368,15 @@ def evaluate(
         and all_id_pair is not None
     )
     memory_bank = None
-    if use_mb:
+    update_bank = True
+    if use_mb and external_bank is not None:
+        # 训练期在线构建的记忆库：eval 只查询，不再累积（避免与训练统计混用）
+        memory_bank = external_bank
+        update_bank = False
+        if rank == 0:
+            logger2.info("Memory bank: using training-time statistics (query only)")
+            logger2.info(memory_bank.summary())
+    elif use_mb:
         from model.memory_bank import PatchMemoryBank
 
         n_attrs = int(all_id_pair[:, 0].max().item()) + 1
@@ -355,6 +399,9 @@ def evaluate(
         bank_ckpt = cfg.get("memory_bank_ckpt", "")
         if bank_ckpt and os.path.exists(bank_ckpt):
             memory_bank.load_state_dict(torch.load(bank_ckpt, map_location="cpu"))
+            # 训练期构建的库只查询；旧的 ckpt 仍按在线累积行为
+            if bool(cfg.get("memory_bank_train", False)):
+                update_bank = False
             if rank == 0:
                 logger2.info(f"Memory bank loaded from {bank_ckpt}")
                 logger2.info(memory_bank.summary())
@@ -416,13 +463,14 @@ def evaluate(
                 bias_mb, pair_valid = _mb_compute_bias(
                     memory_bank, res, logits, all_id_pair, cfg,
                     logits_heads=logits_dict,
+                    update=update_bank,
                 )
                 if pair_valid is not None:
                     pair_valid = pair_valid.to(bias_mb.device)
                     pair_valid = pair_valid.unsqueeze(0).expand(
                         bias_mb.shape[0], -1).float()
                 sync_every = int(cfg.get("memory_bank_sync_every", 10))
-                if (cfg.get("memory_bank_sync_ranks", True)
+                if (update_bank and cfg.get("memory_bank_sync_ranks", True)
                         and (i + 1) % max(1, sync_every) == 0):
                     memory_bank.sync_stats()
                 if rank == 0 and bias_mb is not None:

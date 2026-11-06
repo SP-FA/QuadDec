@@ -103,6 +103,15 @@ def main(rank, world_size, cfg):
     with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
         fsdp_model.load_state_dict(checkpoint["model_state_dict"])
     
+    # 训练期 bank：默认复用 train.py 同目录保存的统计量（只查询、不再累积）
+    if (cfg.get("memory_bank_train", False)
+            and not cfg.get("memory_bank_ckpt", "")):
+        bank_path = os.path.join(os.path.dirname(cfg.checkpoint), "memory_bank.pth")
+        if os.path.exists(bank_path):
+            cfg["memory_bank_ckpt"] = bank_path
+            if rank == 0:
+                logger.info(f"Using training-time memory bank: {bank_path}")
+
     if rank == 0:
         logger.info(f"Evaluating...")
     stats = evaluate(

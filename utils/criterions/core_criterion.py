@@ -35,6 +35,17 @@ class CORECriterion(SetCriterion):
             self.cfg.temperature,
         )
 
+        # --- Bank consistency（训练期记忆库的偏置加在 pair logits 上）---
+        # ``mb_bias`` 由 engine 用 GT 标签构建的 bank 在 no_grad 下算出，
+        # 梯度只回传到模型自身 z_c；Stage 1 不使用 lc，跳过。
+        mb_bias = res.get("mb_bias")
+        if mb_bias is not None and not is_stage1:
+            z_c = res["output_v"][:, 2, :]
+            lc = F.cross_entropy(
+                vocab_logits(z_c, t_c, self.cfg.temperature) + mb_bias,
+                pair_label,
+            )
+
         # --- Auxiliary object loss（Stage 1 self-consistency on selected patches）---
         aux_lo = torch.zeros((), device=d)
         if is_stage1 and "aux_o" in res:

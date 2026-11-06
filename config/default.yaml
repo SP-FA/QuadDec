@@ -91,6 +91,16 @@ core:
   memory_bank_sync_ranks: true            # all_reduce 各 rank 的充分统计量（增量式，S12）
   memory_bank_sync_every: 10              # 开启同步时的间隔（batch）
 
+  # ---- Training-time memory bank（协同训练）----
+  # true 时 bank 在训练集上用 **GT 标签**在线累积（query-before-update），
+  # 每个 batch 把 bank 偏置按 alpha 缩放后加回 pair logits 一起算 CE；
+  # 偏置在 no_grad 下计算，梯度只回传到模型自身的 z_c。eval 直接复用训练
+  # 统计量（只查询、不再累积）。需要 use_memory_bank: true 才会生效。
+  memory_bank_train: true
+  memory_bank_train_alpha: 0.3            # 加回 logits 的偏置强度（单位 = 行内标准差）
+  memory_bank_train_refresh_every: 20     # 每 N 个 batch 重算协方差逆/白化均值（训练内）
+  memory_bank_train_sync_every: 50        # 多卡 all_reduce 充分统计量的间隔（batch）
+
 # CSPQ
 cspq:
   num_layers: 2
