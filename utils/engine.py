@@ -34,8 +34,9 @@ def train_one_epoch(
     # bias 在 no_grad 下计算，梯度只经 ``loss_comp`` 回传到模型自己的 logits，
     # 因此是「bank 与网络协同」而不是让 bank 参数可微。
     use_bank = memory_bank is not None and train_id_pair is not None
-    bank_alpha = float(cfg.get("memory_bank_train_alpha", 0.3))
+    bank_alpha = float(cfg.get("memory_bank_train_alpha", 0.05))
     bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
+    bank_warmup = max(0, int(cfg.get("memory_bank_train_warmup", 0)))
 
     num_batches = len(data_loader)
     epoch_loss_meters = {}
@@ -59,7 +60,9 @@ def train_one_epoch(
                     gt_labels=(batch["attr_label"], batch["obj_label"]),
                     update=True,
                 )
-                res["mb_bias"] = bias_mb * bank_alpha
+                if bank_warmup <= 0 or (E * num_batches + i + 1) > bank_warmup:
+                    res["mb_bias"] = bias_mb * bank_alpha
+                # else: 暖机阶段只累积统计量，不施加偏置
             loss_dict = criterion(res, batch, model)
         t_fwd = time.perf_counter()
 
