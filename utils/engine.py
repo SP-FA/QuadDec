@@ -35,6 +35,8 @@ def train_one_epoch(
     # 因此是「bank 与网络协同」而不是让 bank 参数可微。
     use_bank = memory_bank is not None and train_id_pair is not None
     bank_alpha = float(cfg.get("memory_bank_train_alpha", 0.3))
+    bank_alpha_a = float(cfg.get("memory_bank_train_alpha_attr", bank_alpha))
+    bank_alpha_o = float(cfg.get("memory_bank_train_alpha_obj", bank_alpha))
     bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
 
     num_batches = len(data_loader)
@@ -54,12 +56,20 @@ def train_one_epoch(
             res = model(batch, return_mb_data=True) if use_bank else model(batch)
             if use_bank:
                 # 先查旧库得到本 batch 的偏置，再把本 batch 用 GT 累积进库
-                bias_mb, _ = _mb_compute_bias(
+                result = _mb_compute_bias(
                     memory_bank, res, None, train_id_pair, cfg,
                     gt_labels=(batch["attr_label"], batch["obj_label"]),
                     update=True,
+                    return_attr_obj=True,
                 )
+                bias_mb = result[0]
                 res["mb_bias"] = bias_mb * bank_alpha
+                bias_a = result[2]   # [B, n_attrs] or None
+                bias_o = result[4]   # [B, n_objs]  or None
+                if bias_a is not None:
+                    res["mb_bias_a"] = bias_a * bank_alpha_a
+                if bias_o is not None:
+                    res["mb_bias_o"] = bias_o * bank_alpha_o
             loss_dict = criterion(res, batch, model)
         t_fwd = time.perf_counter()
 
@@ -255,7 +265,7 @@ def _mb_patch_weights(scores):
 
 
 def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=None,
-                     gt_labels=None, update=True):
+                     gt_labels=None, update=True, return_attr_obj=False):
     """Compute the separate memory-bank bias for the pair logits.
 
     Order matters: the bias is computed from the statistics of the *previous*
@@ -268,21 +278,20 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
             model's pseudo-labels (training-time bank).
         update: if False, only query the bank and leave its statistics intact
             (evaluation against a bank built during training).
-
-    The returned bias is **unit-scale** (``alpha = 1``).  The caller decides
-    how much of it to add, which lets the evaluator sweep ``alpha`` without
-    re-running the model (S2/S3).
+        return_attr_obj: if True, also compute per-class attribute and object
+            biases (for adding to ``la`` / ``lo``) and return them as positions
+            2-5 of the result tuple.
 
     Returns:
-        (bias, pair_valid): ``[B, n_pairs]`` float32 unit-scale bias and the
-        ``[n_pairs]`` bool mask of pairs the bank has statistics for; ``None``
-        for both if the model did not export the per-layer patch data.
+        Always a 6-tuple: ``(bias, pair_valid, bias_a, valid_a, bias_o, valid_o)``.
+        Positions 2-5 are ``None`` unless ``return_attr_obj`` is True.
+        All positions are ``None`` when the model did not export per-layer data.
     """
     per_layer_p = res.get("per_layer_patches")
     attr_sc = res.get("per_layer_attr_scores")
     obj_sc = res.get("per_layer_obj_scores")
     if per_layer_p is None or attr_sc is None or obj_sc is None:
-        return None, None
+        return None, None, None, None, None, None
 
     device = per_layer_p.device
     D = per_layer_p.shape[-1]
@@ -327,7 +336,7 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
         memory_bank.update_batch(attr_p, obj_p, attr_pred, obj_pred)
 
     def _bias():
-        return memory_bank.compute_logit_biases(
+        out = memory_bank.compute_logit_biases(
             attr_p, obj_p, all_id_pair,
             alpha=1.0,
             attr_layer_weights=attr_lw,
@@ -335,17 +344,28 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
             attr_patch_weights=attr_pw,
             obj_patch_weights=obj_pw,
             return_valid=True,
+            return_attr_obj=return_attr_obj,
         )
+        if return_attr_obj:
+            biases, pair_valid, bias_a, valid_a, bias_o, valid_o = out
+            return biases, pair_valid, bias_a, valid_a, bias_o, valid_o
+        return out
 
     if not update:
-        biases, pair_valid = _bias()
+        result = _bias()
     elif query_first:
-        biases, pair_valid = _bias()
+        result = _bias()
         _update()
     else:
         _update()
-        biases, pair_valid = _bias()
-    return biases.to(logits.dtype) if logits is not None else biases, pair_valid
+        result = _bias()
+
+    if return_attr_obj:
+        biases, pair_valid, bias_a, valid_a, bias_o, valid_o = result
+        biases = biases.to(logits.dtype) if logits is not None else biases
+        return biases, pair_valid, bias_a, valid_a, bias_o, valid_o
+    biases, pair_valid = result
+    return biases.to(logits.dtype) if logits is not None else biases, pair_valid, None, None, None, None
 
 
 def evaluate(

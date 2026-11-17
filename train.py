@@ -447,7 +447,9 @@ def main(rank, world_size, cfg):
         if rank == 0:
             logger.info(
                 f"Memory bank (training): GT-labelled online accumulation, "
-                f"alpha={cfg.get('memory_bank_train_alpha', 0.3)}, "
+                f"alpha={cfg.get('memory_bank_train_alpha', 0.3)} "
+                f"(attr={cfg.get('memory_bank_train_alpha_attr', 'same')} "
+                f"obj={cfg.get('memory_bank_train_alpha_obj', 'same')}), "
                 f"refresh={cfg.get('memory_bank_train_refresh_every', 20)}, "
                 f"sync={cfg.get('memory_bank_train_sync_every', 50)}, "
                 f"classes: {len(train_dataset.vocab['attr']['id2str'])} attr / "
