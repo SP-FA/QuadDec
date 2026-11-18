@@ -100,7 +100,8 @@ core:
   memory_bank_train_alpha: 0.05           # 加回 logits 的偏置强度（单位 = 行内标准差；从 0.3 降到 0.05）
   memory_bank_train_refresh_every: 20     # 每 N 个 batch 重算协方差逆/白化均值（训练内）
   memory_bank_train_sync_every: 50        # 多卡 all_reduce 充分统计量的间隔（batch）
-  memory_bank_train_warmup: 200           # 前 N 个 batch 只累积不施加偏置（让协方差先稳定）
+  memory_bank_train_warmup_epochs: 5      # 前 N 个 epoch 只累积不施加偏置（warmup 期间不 reset）
+  memory_bank_train_reset_every: 1        # warmup 结束后每 N 个 epoch reset bank（1 = 每个 epoch）
 
 # CSPQ
 cspq:
