@@ -480,7 +480,7 @@ def evaluate(
                 # scalar bias over all unseen pairs; feeding it per-pair bank
                 # biases breaks the definition of that curve (P13), so the
                 # bank must never touch ``all_logits``.
-                bias_mb, pair_valid = _mb_compute_bias(
+                bias_mb, pair_valid, _, _, _, _ = _mb_compute_bias(
                     memory_bank, res, logits, all_id_pair, cfg,
                     logits_heads=logits_dict,
                     update=update_bank,
