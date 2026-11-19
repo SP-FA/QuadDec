@@ -41,10 +41,19 @@ class CORECriterion(SetCriterion):
         mb_bias = res.get("mb_bias")
         if mb_bias is not None and not is_stage1:
             z_c = res["output_v"][:, 2, :]
-            lc = F.cross_entropy(
-                vocab_logits(z_c, t_c, self.cfg.temperature) + mb_bias,
-                pair_label,
-            )
+            fusion = self.cfg.get("memory_bank_train_fusion", "add")
+            if fusion == "gate":
+                # logits *= (1 + scale·tanh(bias))：bank 通过 sigmoidal gate
+                # 放大/抑制各类 logits，而非线性平移。gate=1 时无影响。
+                gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
+                logits_c = vocab_logits(z_c, t_c, self.cfg.temperature)
+                gate = 1.0 + gate_scale * torch.tanh(mb_bias)
+                lc = F.cross_entropy(logits_c * gate, pair_label)
+            else:  # "add"
+                lc = F.cross_entropy(
+                    vocab_logits(z_c, t_c, self.cfg.temperature) + mb_bias,
+                    pair_label,
+                )
 
         # --- Auxiliary object loss（Stage 1 self-consistency on selected patches）---
         aux_lo = torch.zeros((), device=d)
