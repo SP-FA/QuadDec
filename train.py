@@ -445,11 +445,14 @@ def main(rank, world_size, cfg):
         )
         train_id_pair = train_dataset.vocab["train_id_pair"]
         if rank == 0:
+            fusion = cfg.get('memory_bank_train_fusion', 'add')
+            fusion_str = f"fusion={fusion}" + (f"(scale={cfg.get('memory_bank_gate_scale', 0.1)})" if fusion == "gate" else "")
             logger.info(
                 f"Memory bank (training): GT-labelled online accumulation, "
                 f"alpha={cfg.get('memory_bank_train_alpha', 0.05)}, "
-                f"warmup_epochs={cfg.get('memory_bank_train_warmup_epochs', 5)}, "
+f"warmup_epochs={cfg.get('memory_bank_train_warmup_epochs', 5)}, "
                 f"reset_every={cfg.get('memory_bank_train_reset_every', 1)}, "
+                f"{fusion_str}, "
                 f"refresh={cfg.get('memory_bank_train_refresh_every', 20)}, "
                 f"sync={cfg.get('memory_bank_train_sync_every', 50)}, "
                 f"score_mode={cfg.get('memory_bank_score_mode', 'lda')}, "
