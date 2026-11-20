@@ -434,6 +434,7 @@ class PatchMemoryBank:
         attr_patch_weights: Optional[torch.Tensor] = None,
         obj_patch_weights: Optional[torch.Tensor] = None,
         return_valid: bool = False,
+        return_attr_obj: bool = False,
     ) -> torch.Tensor:
         """Additive pair-logit bias built from the per-class bank scores.
 
@@ -447,12 +448,25 @@ class PatchMemoryBank:
         Classes without samples receive the row mean, i.e. exactly zero after
         z-scoring - not the large positive reward that ``-alpha * d * valid``
         used to hand them.
+
+        When ``return_attr_obj`` is True, per-class attr/obj biases are also
+        returned: ``(bias, valid, bias_a, valid_a, bias_o, valid_o)``.
         """
         B = attr_patches.shape[0]
         device = attr_patches.device
         n_pairs = all_id_pair.shape[0]
+        n_attrs, n_objs = self.n_attrs, self.n_objs
         zero = torch.zeros(B, n_pairs, device=device, dtype=torch.float32)
+        zero_a = torch.zeros(B, n_attrs, device=device, dtype=torch.float32)
+        zero_o = torch.zeros(B, n_objs, device=device, dtype=torch.float32)
         if not self.built or not self.whiten:
+            if return_attr_obj:
+                return (zero,
+                        torch.zeros(n_pairs, device=device, dtype=torch.bool),
+                        zero_a,
+                        torch.zeros(n_attrs, device=device, dtype=torch.bool),
+                        zero_o,
+                        torch.zeros(n_objs, device=device, dtype=torch.bool))
             if return_valid:
                 return zero, torch.zeros(
                     n_pairs, device=device, dtype=torch.bool
@@ -485,6 +499,26 @@ class PatchMemoryBank:
 
         b = b * valid.unsqueeze(0).to(b.dtype)
         b = (float(alpha) * b).to(zero.dtype)
+
+        # --- per-class attr / obj bias (used when added to la / lo) ----
+        if return_attr_obj:
+            if self.score_mode == "lda":
+                b_a, b_o = s_a, s_o
+            elif self.score_mode == "loglik":
+                b_a, b_o = -0.5 * s_a, -0.5 * s_o
+            else:  # "distance"
+                b_a = -torch.sqrt(s_a.clamp_min(0.0))
+                b_o = -torch.sqrt(s_o.clamp_min(0.0))
+            if self.row_zscore:
+                b_a = self._row_zscore(b_a, valid_a.to(b_a.dtype))
+                b_o = self._row_zscore(b_o, valid_o.to(b_o.dtype))
+            b_a = b_a * valid_a.unsqueeze(0).to(b_a.dtype)
+            b_o = b_o * valid_o.unsqueeze(0).to(b_o.dtype)
+            b_a = (float(alpha) * b_a).to(zero_a.dtype)
+            b_o = (float(alpha) * b_o).to(zero_o.dtype)
+
+        if return_attr_obj:
+            return b, valid, b_a, valid_a, b_o, valid_o
         if return_valid:
             return b, valid
         return b
