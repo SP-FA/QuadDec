@@ -60,8 +60,14 @@ def train_one_epoch(
                     gt_labels=(batch["attr_label"], batch["obj_label"]),
                     update=True,
                 )
-                if apply_bank_bias:
-                    res["mb_bias"] = bias_mb * bank_alpha
+if apply_bank_bias:
+                    fusion = cfg.get("memory_bank_train_fusion", "add")
+                    if fusion == "gate":
+                        # gate 模式下 alpha 由 gate_scale 控制，bias 先进 tanh 压缩再乘 scale；
+                        # 不需要 engine 侧预乘 alpha，否则 tanh(0.05·bias) ≈ 0.05·bias 近乎线性，gate 形同虚设
+                        res["mb_bias"] = bias_mb
+                    else:
+                        res["mb_bias"] = bias_mb * bank_alpha
                 # else: warmup epoch — 只累积统计量，不施加偏置
             loss_dict = criterion(res, batch, model)
         t_fwd = time.perf_counter()
