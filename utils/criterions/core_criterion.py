@@ -75,6 +75,25 @@ class CORECriterion(SetCriterion):
                 obj_label,
             )
 
+        # --- 把 bank 偏置也扩展到 attr / obj 单类分类 ---
+        # 偏置同样是 no_grad 下算出的 unit-scale 值，梯度只回传到模型自身的
+        # z_a / z_o。Stage 1 不使用 la，跳过。
+        mb_bias_a = res.get("mb_bias_a")
+        if mb_bias_a is not None and not is_stage1:
+            z_a = res["output_v"][:, 0, :]
+            la = F.cross_entropy(
+                vocab_logits(z_a, t_a, self.cfg.temperature) + mb_bias_a,
+                attr_label,
+            )
+
+        mb_bias_o = res.get("mb_bias_o")
+        if mb_bias_o is not None and not is_stage1:
+            z_o = res["output_v"][:, 1, :]
+            lo = F.cross_entropy(
+                vocab_logits(z_o, t_o, self.cfg.temperature) + mb_bias_o,
+                obj_label,
+            )
+
         # --- Auxiliary object loss（Stage 1 self-consistency on selected patches）---
         aux_lo = torch.zeros((), device=d)
         if is_stage1 and "aux_o" in res:

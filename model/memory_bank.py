@@ -459,6 +459,8 @@ class PatchMemoryBank:
         zero = torch.zeros(B, n_pairs, device=device, dtype=torch.float32)
         zero_a = torch.zeros(B, n_attrs, device=device, dtype=torch.float32)
         zero_o = torch.zeros(B, n_objs, device=device, dtype=torch.float32)
+        zero_a = torch.zeros(B, n_attrs, device=device, dtype=torch.float32)
+        zero_o = torch.zeros(B, n_objs, device=device, dtype=torch.float32)
         if not self.built or not self.whiten:
             if return_attr_obj:
                 return (zero,
