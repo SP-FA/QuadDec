@@ -13,8 +13,8 @@ clip_arch: "ViT-B/32"  # "ViT-L/14" | "ViT-B/32"
 
 # CLIP 多尺度特征提取：指定需要提取特征的 transformer 层索引
 # 负数表示从最后一层倒数，例如 [-1] = 仅最后一层
-# ViT-B/32 共 12 层，索引 0~11
-layer_indices: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11] | [1, 2, 3, -3, -2, -1] 
+# ViT-B/32 共 12 层，索引 0~11，ViT-L/14 共 24 层
+layer_indices: [4, 5, 6, 7, 8, 9, 10, 11]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11] | [1, 2, 3, -3, -2, -1] 
 
 # dim: 768
 dim_ffn: 1024
@@ -78,8 +78,8 @@ core:
   use_memory_bank: true
   memory_bank_topk: 10                    # 每层按分数取 top-K patch
   memory_bank_epsilon: 0.1                # 相对岭系数：cov += eps * mean(diag(cov)) * I (S7)
-  memory_bank_alpha: 1.0                  # 偏置强度（单位 = 一个行内标准差，见 S4）
-  memory_bank_alpha_sweep: [0.01, 0.03, 0.05, 0.1, 0.3, 1.0]  # 细化低 alpha 区域
+  memory_bank_alpha: 0.1                  # 偏置强度（单位 = 一个行内标准差，见 S4）
+  memory_bank_alpha_sweep: [0.01, 0.03, 0.04, 0.05, 0.06]  # 细化低 alpha 区域
   memory_bank_l2norm: true                # 入库/查询的 patch 描述子做 L2 归一化 (S8)
   memory_bank_score_mode: lda              # lda | loglik | distance (S6)
   memory_bank_row_zscore: true            # 按行在已观测类上 z-score (S4)
@@ -98,8 +98,6 @@ core:
   # 统计量（只查询、不再累积）。需要 use_memory_bank: true 才会生效。
   memory_bank_train: true
   memory_bank_train_alpha: 0.05           # 加回 logits 的偏置强度（pair；单位 = 行内标准差；从 0.3 降到 0.05）
-  memory_bank_train_alpha_attr: 0.05    # attr 分支的独立强度（add 模式；gate 模式下由 gate_scale 统一控制）
-  memory_bank_train_alpha_obj: 0.05     # obj 分支的独立强度（add 模式；gate 模式下由 gate_scale 统一控制）
   memory_bank_train_refresh_every: 20     # 每 N 个 batch 重算协方差逆/白化均值（训练内）
   memory_bank_train_sync_every: 50        # 多卡 all_reduce 充分统计量的间隔（batch）
   memory_bank_train_warmup_epochs: 5      # 前 N 个 epoch 只累积不施加偏置
