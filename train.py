@@ -452,7 +452,7 @@ def main(rank, world_size, cfg):
                 f"alpha={cfg.get('memory_bank_train_alpha', 0.05)} "
                 f"(attr={cfg.get('memory_bank_train_alpha_attr', 'same')} "
                 f"obj={cfg.get('memory_bank_train_alpha_obj', 'same')}), "
-f"warmup={cfg.get('memory_bank_train_warmup', 200)}, "
+f"warmup_epochs={cfg.get('memory_bank_train_warmup_epochs', 5)}, "
                 f"{fusion_str}, "
                 f"refresh={cfg.get('memory_bank_train_refresh_every', 20)}, "
                 f"sync={cfg.get('memory_bank_train_sync_every', 50)}, "
@@ -496,6 +496,14 @@ f"warmup={cfg.get('memory_bank_train_warmup', 200)}, "
     for E in range(start_epoch, cfg.epochs):
         train_sampler.set_epoch(E)
         eval_sampler.set_epoch(E)
+
+        # ---- epoch-level bank lifecycle (warmup only, no reset) ----
+        # warmup 期间 bank 连续累积不施加偏置；warmup 结束后持续施加。
+        if memory_bank is not None:
+            warmup_epochs = int(cfg.get("memory_bank_train_warmup_epochs", 5))
+            apply_bias = bool(E >= warmup_epochs)
+            cfg["_apply_bank_bias"] = apply_bias
+        # ----------------------------------------------------------------
 
         avg_loss = train_one_epoch(
             model=fsdp_model,
