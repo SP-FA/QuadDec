@@ -79,7 +79,7 @@ core:
   memory_bank_topk: 10                    # 每层按分数取 top-K patch
   memory_bank_epsilon: 0.1                # 相对岭系数：cov += eps * mean(diag(cov)) * I (S7)
   memory_bank_alpha: 0.1                  # 偏置强度（单位 = 一个行内标准差，见 S4）
-  memory_bank_alpha_sweep: [0.01, 0.03, 0.04, 0.05, 0.06]  # 细化低 alpha 区域
+  memory_bank_alpha_sweep: [0.03, 0.04, 0.05, 0.06, 0.1, 0.2]  # 细化低 alpha 区域
   memory_bank_l2norm: true                # 入库/查询的 patch 描述子做 L2 归一化 (S8)
   memory_bank_score_mode: lda              # lda | loglik | distance (S6)
   memory_bank_row_zscore: true            # 按行在已观测类上 z-score (S4)
