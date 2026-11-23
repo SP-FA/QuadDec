@@ -36,8 +36,12 @@ def train_one_epoch(
     use_bank = memory_bank is not None and train_id_pair is not None
     apply_bank_bias = bool(cfg.get("_apply_bank_bias", True))
     bank_alpha = float(cfg.get("memory_bank_train_alpha", 0.05))
+    bank_alpha_a = float(cfg.get("memory_bank_train_alpha_attr", None))
+    bank_alpha_o = float(cfg.get("memory_bank_train_alpha_obj", None))
+    bank_warmup = max(0, int(cfg.get("memory_bank_train_warmup", 0)))
     bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
     fusion = cfg.get("memory_bank_train_fusion", "add")
+    use_attr_obj = (bank_alpha_a is not None) and (bank_alpha_o is not None)
 
     num_batches = len(data_loader)
     epoch_loss_meters = {}
@@ -56,17 +60,29 @@ def train_one_epoch(
             res = model(batch, return_mb_data=True) if use_bank else model(batch)
             if use_bank:
                 # 先查旧库得到本 batch 的偏置，再把本 batch 用 GT 累积进库
-                bias_mb, _, _, _, _, _ = _mb_compute_bias(
+                result = _mb_compute_bias(
                     memory_bank, res, None, train_id_pair, cfg,
                     gt_labels=(batch["attr_label"], batch["obj_label"]),
                     update=True,
+                    return_attr_obj=use_attr_obj,
                 )
-                if apply_bank_bias:
+                bias_mb = result[0]
+                bias_a = result[2] if use_attr_obj else None
+                bias_o = result[4] if use_attr_obj else None
+                if apply_bank_bias and (bank_warmup <= 0 or (E * num_batches + i + 1) > bank_warmup):
                     if fusion == "gate":
                         res["mb_bias"] = bias_mb
+                        if bias_a is not None:
+                            res["mb_bias_a"] = bias_a
+                        if bias_o is not None:
+                            res["mb_bias_o"] = bias_o
                     else:
                         res["mb_bias"] = bias_mb * bank_alpha
-                # else: warmup epoch
+                        if bias_a is not None:
+                            res["mb_bias_a"] = bias_a * bank_alpha_a
+                        if bias_o is not None:
+                            res["mb_bias_o"] = bias_o * bank_alpha_o
+                # else: warmup — 只累积统计量，不施加偏置
             loss_dict = criterion(res, batch, model)
         t_fwd = time.perf_counter()
 

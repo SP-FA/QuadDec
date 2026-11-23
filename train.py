@@ -495,12 +495,18 @@ f"warmup_epochs={cfg.get('memory_bank_train_warmup_epochs', 5)}, "
         train_sampler.set_epoch(E)
         eval_sampler.set_epoch(E)
 
-        # ---- epoch-level bank lifecycle (warmup only, no reset) ----
-        # warmup 期间 bank 连续累积不施加偏置；warmup 结束后持续施加。
+        # ---- bank lifecycle ----
+        # "epoch":  warmup_epochs 控制（可选 reset_every）
+        # "batch":  warmup (batch 数) 控制（engine 内部处理）
         if memory_bank is not None:
-            warmup_epochs = int(cfg.get("memory_bank_train_warmup_epochs", 5))
-            apply_bias = bool(E >= warmup_epochs)
-            cfg["_apply_bank_bias"] = apply_bias
+            if "memory_bank_train_warmup_epochs" in cfg.get("core", cfg):
+                warmup_epochs = int(cfg.get("memory_bank_train_warmup_epochs", 5))
+                reset_every = max(1, int(cfg.get("memory_bank_train_reset_every", 0)))
+                if reset_every > 0 and E >= warmup_epochs and (E - warmup_epochs) % reset_every == 0:
+                    memory_bank.reset()
+                cfg["_apply_bank_bias"] = bool(E >= warmup_epochs)
+            else:
+                cfg["_apply_bank_bias"] = True  # batch warmup handled in engine
         # ----------------------------------------------------------------
 
         avg_loss = train_one_epoch(
