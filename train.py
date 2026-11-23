@@ -452,8 +452,7 @@ def main(rank, world_size, cfg):
                 f"alpha={cfg.get('memory_bank_train_alpha', 0.05)} "
                 f"(attr={cfg.get('memory_bank_train_alpha_attr', 'same')} "
                 f"obj={cfg.get('memory_bank_train_alpha_obj', 'same')}), "
-f"warmup_epochs={cfg.get('memory_bank_train_warmup_epochs', 5)}, "
-                f"reset_every={cfg.get('memory_bank_train_reset_every', 1)}, "
+f"warmup={cfg.get('memory_bank_train_warmup', 200)}, "
                 f"{fusion_str}, "
                 f"refresh={cfg.get('memory_bank_train_refresh_every', 20)}, "
                 f"sync={cfg.get('memory_bank_train_sync_every', 50)}, "
@@ -497,19 +496,6 @@ f"warmup_epochs={cfg.get('memory_bank_train_warmup_epochs', 5)}, "
     for E in range(start_epoch, cfg.epochs):
         train_sampler.set_epoch(E)
         eval_sampler.set_epoch(E)
-
-        # ---- epoch-level bank lifecycle --------------------------------
-        # warmup 期间 bank 连续累积不 reset；warmup 结束后每 reset_every
-        # 个 epoch 清空重来，确保 bank 只见过当前 epoch 的稳定特征。
-        if memory_bank is not None:
-            warmup_epochs = int(cfg.get("memory_bank_train_warmup_epochs", 5))
-            reset_every = max(1, int(cfg.get("memory_bank_train_reset_every", 1)))
-            if E >= warmup_epochs and (E - warmup_epochs) % reset_every == 0:
-                memory_bank.reset()
-                # reset 后 bank 在 CPU 且各 rank 一致空，无需 sync
-            apply_bias = bool(E >= warmup_epochs)
-            cfg["_apply_bank_bias"] = apply_bias
-        # -------------------------------------------------------------------
 
         avg_loss = train_one_epoch(
             model=fsdp_model,

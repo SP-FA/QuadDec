@@ -34,11 +34,12 @@ def train_one_epoch(
     # bias 在 no_grad 下计算，梯度只经 ``loss_comp`` 回传到模型自己的 logits，
     # 因此是「bank 与网络协同」而不是让 bank 参数可微。
     use_bank = memory_bank is not None and train_id_pair is not None
-    apply_bank_bias = bool(cfg.get("_apply_bank_bias", True))
     bank_alpha = float(cfg.get("memory_bank_train_alpha", 0.05))
     bank_alpha_a = float(cfg.get("memory_bank_train_alpha_attr", bank_alpha))
     bank_alpha_o = float(cfg.get("memory_bank_train_alpha_obj", bank_alpha))
     bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
+    bank_warmup = max(0, int(cfg.get("memory_bank_train_warmup", 0)))
+    fusion = cfg.get("memory_bank_train_fusion", "add")
 
     num_batches = len(data_loader)
     epoch_loss_meters = {}
@@ -66,17 +67,21 @@ def train_one_epoch(
                 bias_mb = result[0]
                 bias_a = result[2]   # [B, n_attrs] or None
                 bias_o = result[4]   # [B, n_objs]  or None
-                if apply_bank_bias:
-                    fusion = cfg.get("memory_bank_train_fusion", "add")
+                if bank_warmup <= 0 or (E * num_batches + i + 1) > bank_warmup:
                     if fusion == "gate":
+                        # gate 模式：bias 先进 tanh 压缩再乘 gate_scale，不需要 engine 侧预乘 alpha
                         res["mb_bias"] = bias_mb
+                        if bias_a is not None:
+                            res["mb_bias_a"] = bias_a
+                        if bias_o is not None:
+                            res["mb_bias_o"] = bias_o
                     else:
                         res["mb_bias"] = bias_mb * bank_alpha
-                    if bias_a is not None:
-                        res["mb_bias_a"] = bias_a * bank_alpha_a
-                    if bias_o is not None:
-                        res["mb_bias_o"] = bias_o * bank_alpha_o
-                # else: warmup epoch — 只累积统计量，不施加偏置
+                        if bias_a is not None:
+                            res["mb_bias_a"] = bias_a * bank_alpha_a
+                        if bias_o is not None:
+                            res["mb_bias_o"] = bias_o * bank_alpha_o
+                # else: 暖机阶段只累积统计量，不施加偏置
             loss_dict = criterion(res, batch, model)
         t_fwd = time.perf_counter()
 
