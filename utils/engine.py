@@ -56,7 +56,7 @@ def train_one_epoch(
             res = model(batch, return_mb_data=True) if use_bank else model(batch)
             if use_bank:
                 # 先查旧库得到本 batch 的偏置，再把本 batch 用 GT 累积进库
-                bias_mb, _ = _mb_compute_bias(
+                bias_mb, _, _, _, _ = _mb_compute_bias(
                     memory_bank, res, None, train_id_pair, cfg,
                     gt_labels=(batch["attr_label"], batch["obj_label"]),
                     update=True,
