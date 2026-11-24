@@ -36,8 +36,12 @@ def train_one_epoch(
     use_bank = memory_bank is not None and train_id_pair is not None
     apply_bank_bias = bool(cfg.get("_apply_bank_bias", True))
     bank_alpha = float(cfg.get("memory_bank_train_alpha", 0.05))
-    bank_alpha_a = float(cfg.get("memory_bank_train_alpha_attr", None))
-    bank_alpha_o = float(cfg.get("memory_bank_train_alpha_obj", None))
+    bank_alpha_a = cfg.get("memory_bank_train_alpha_attr")
+    bank_alpha_o = cfg.get("memory_bank_train_alpha_obj")
+    if bank_alpha_a is not None:
+        bank_alpha_a = float(bank_alpha_a)
+    if bank_alpha_o is not None:
+        bank_alpha_o = float(bank_alpha_o)
     bank_warmup = max(0, int(cfg.get("memory_bank_train_warmup", 0)))
     bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
     fusion = cfg.get("memory_bank_train_fusion", "add")
