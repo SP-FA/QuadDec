@@ -302,18 +302,20 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
     use_layer_w = bool(cfg.get("memory_bank_layer_weight", True))
     use_patch_w = bool(cfg.get("memory_bank_patch_weight", True))
 
-    # 稀疏 mask：只允许选中 patch 进入 top-K，防止混入 mask 外 dummy patch。
+    # 稀疏 mask：mask 外 patch 不得进入 top-K。
+    # 用 -inf 屏蔽 → topk(K) 对每个样本自动取 min(K, n_valid_sample) 个。
+    # mask 内不足 K 的样本，多余位 score=-inf，S18 patch_weight 给 0 权重。
     # patch_masks [B, 1, L*Np] → [B, L, Np] bool
     sel_mask = res.get("patch_masks")
     if sel_mask is not None:
         sel_mask = sel_mask.view(B, L, Np).bool().to(device=device)
-        K = min(K, int(sel_mask.sum(dim=-1).min().item()))
-    # 无 mask 时不限制
 
     all_id_pair = all_id_pair.to(device=device, dtype=torch.long)
 
     def _topk(sc):
-        """Top-K (score, patch) pairs for one bank, per layer."""
+        """Top-K (score, patch) pairs, restricted to mask-selected patches."""
+        if sel_mask is not None:
+            sc = sc.masked_fill(~sel_mask, float("-inf"))
         w, idx = sc.topk(K, dim=-1)                        # [B, L, K]
         idx_e = idx.unsqueeze(-1).expand(-1, -1, -1, D)
         return w, per_layer_p.gather(2, idx_e)             # [B,L,K], [B,L,K,D]
