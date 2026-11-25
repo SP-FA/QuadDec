@@ -10,6 +10,15 @@ import torch.nn.functional as F
 from utils import vocab_logits
 
 
+# 评估指标的固定返回顺序。所有 rank 都按这个顺序比较 / 广播「最佳模型」决策，
+# 避免依赖 dict 顺序或对象广播。
+EVAL_METRIC_KEYS = (
+    "AUC", "HM", "Seen", "Unseen",
+    "a_acc", "o_acc", "a_head_acc", "o_head_acc",
+    "c_head_acc", "cls_head_acc",
+)
+
+
 class SetEvaluator(nn.Module):
     def __init__(self, dataset, cfg):
         super().__init__()
@@ -37,7 +46,6 @@ class SetEvaluator(nn.Module):
 
         z_a = a
         z_o = o
-        # z_c = res.get("composition_feature", a + o + interaction)
         z_c = c
 
         # prompt 开启时优先使用模型 forward 里按最新 prompt 重算的词表特征
@@ -61,10 +69,6 @@ class SetEvaluator(nn.Module):
             logits_pair = vocab_logits(img_cls, t_c, self.temperature)  # [B, K_c]
         else:
             logits_pair = None
-
-        # epsilon head output alone (without a+o), for Comp Head Acc diagnostic
-        # z_eps = output_v[:, 2, :]
-        # logits_c_head = vocab_logits(z_eps, t_c, self.temperature)  # [B, K_c]
 
         pred_a = F.softmax(logits_a, dim=-1)
         pred_o = F.softmax(logits_o, dim=-1)
@@ -294,6 +298,8 @@ class SetEvaluator(nn.Module):
             (pred_res['unbiased'][1].squeeze(-1) == all_gt["o_label"]).float()
         ))
         res = self.evaluate_predictions(pred_res, all_gt, logits, 1)
+        # 先补齐所有指标键（不可用的记为 nan），保证 train.py 用固定顺序比较
+        res.update({k: float("nan") for k in EVAL_METRIC_KEYS if k not in res})
         res["a_acc"] = a_acc
         res["o_acc"] = o_acc
         if logits_a is not None:

@@ -19,21 +19,23 @@ class Attention(nn.Module):
             mask: [B, 1, N, N] or [B, N, N]
         Returns:
             output: 注意力输出 [B, n_heads, N, C]
-            attn: 注意力权重 [B, n_heads, N, N]
+            scores: softmax 前的注意力 logits [B, n_heads, N, N]。
+                    CORE 的末层阈值 patch 选择与 per-layer 统计依赖该 logit，
+                    下游若需要归一化权重请自行 softmax。
         """
         _, _, C, _ = q.shape
         if normalized: scores = torch.matmul(q, k.transpose(-2, -1))
         else:          scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(C)
-        
+
         if mask is not None:
             scores = scores.masked_fill(mask == 0, -1e9)
-        
+
         if bias is not None:
             scores = scores + bias
 
         attn = self.dropout(F.softmax(scores, dim=-1))
         output = torch.matmul(attn, v)
-        return output, attn
+        return output, scores
 
 
 class MultiHeadAttention(nn.Module):
@@ -66,7 +68,7 @@ class MultiHeadAttention(nn.Module):
 
         Returns:
             output: 注意力输出 [B, N, C]
-            attn: 注意力权重 [B, n_heads, N, N]
+            scores: softmax 前的注意力 logits [B, n_heads, N, N]
         """
         B = q.shape[0]
         q = self.Q(q).view(B, -1, self.n_heads, self.d_heads).transpose(1, 2)  # [B, n_heads, N, d_heads]

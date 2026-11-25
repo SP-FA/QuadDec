@@ -21,6 +21,8 @@ class CORE(nn.Module):
         self.current_epoch = -1
         self.layer_indices = cfg.get("layer_indices", [-1])
         self.n_layers = len(self.layer_indices)  # for per-layer score diagnostics
+        # "stage1" 时才计算 aux_o（Stage 1 的物体自洽损失）；由 train.py 设置
+        self.current_stage = "stage2"
 
         self.backbone = CLIP2(
             cfg.clip_arch,
@@ -39,6 +41,19 @@ class CORE(nn.Module):
             prompt_progress=cfg.get("prompt_progress", True),
             attr_dropout=cfg.get("attr_dropout", 0.0),
         )
+        num_vit_layers = self.backbone.num_layers
+        bad = [i for i in self.layer_indices
+               if not (-num_vit_layers <= i < num_vit_layers)]
+        if bad:
+            raise ValueError(
+                f"layer_indices out of range for {num_vit_layers} ViT layers: {bad}")
+        # 正负索引可能指向同一层（如 0 与 -12），去重后仍需与 n_layers 一致，
+        # 否则多尺度拼接的 patch 数无法按层整除。
+        resolved = [i % num_vit_layers for i in self.layer_indices]
+        if len(set(resolved)) != len(resolved):
+            raise ValueError(
+                f"layer_indices resolve to duplicate ViT layers: {self.layer_indices}")
+
         self.o_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
         self.a_query = nn.Parameter(torch.randn(1, 1, self.dim) * .02)
 
@@ -100,7 +115,10 @@ class CORE(nn.Module):
         scores_l = scores.detach().view(-1, self.n_layers, n_patches_per_layer)
         layer_mean = scores_l.mean(-1)  # [B, L]
         layer_std = scores_l.std(-1)    # [B, L]
-        layer_k_frac = mask.float().view(-1, self.n_layers, n_patches_per_layer).sum(-1) / mask.float().sum(-1, keepdim=True)
+        # mask 是「末层 n 维平铺到所有层」，各层选中数相同；分母应为每层 patch 数，
+        # 用 mask 总和会得到恒定的 1/L。
+        layer_k = mask.float().view(-1, self.n_layers, n_patches_per_layer).sum(-1)
+        layer_k_frac = layer_k / float(n_patches_per_layer)
 
         # Cross-layer normalized score mass: softmax over layers
         # → shows which layer the model focuses on (sums to 1 across layers)
@@ -160,11 +178,6 @@ class CORE(nn.Module):
         evidence, attn_a = self.a_attn(a_query, img_feat, img_feat, mask=key_mask)
         evidence = evidence.squeeze(1)  # [B, C]
 
-        # --- Auxiliary object prediction (self-consistency on selected patches) ---
-        # o_query.detach() 防止 aux loss 和主 loss 对 o_query 梯度冲突
-        aux_o_feat, _ = self.o_attn(o_query.detach(), img_feat, img_feat, mask=key_mask)
-        aux_o = self.o_head(aux_o_feat.squeeze(1))  # [B, C]
-
         gs = {}
         if self.n_layers > 1:
             gs.update(self._perlayer_score_stats(scores, mask))
@@ -182,8 +195,13 @@ class CORE(nn.Module):
             "img_cls": img_cls,
             "selector_scores": scores,
             "attn_a": attn_a,
-            "aux_o": aux_o,
         }
+        if self.current_stage == "stage1":
+            # Auxiliary object prediction (self-consistency on selected patches).
+            # o_query.detach() 防止 aux loss 和主 loss 对 o_query 梯度冲突。
+            aux_o_feat, _ = self.o_attn(
+                o_query.detach(), img_feat, img_feat, mask=key_mask)
+            result["aux_o"] = self.o_head(aux_o_feat.squeeze(1))  # [B, C]
 
         # --- 导出 per-layer patch / score，供记忆库使用 ---
         # mask 是「末层 49 维平铺 12 层」，各层位置相同；记忆库需要每层

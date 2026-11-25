@@ -1,4 +1,5 @@
 # dataset
+dataset_name: "C_GQA"  # "C_GQA" | "MIT_States" | "UT_Zappos"
 dataset: "/home/data/C-GQA"
 train_split: "train"  # train, val, test
 eval_split: "val"
@@ -16,28 +17,14 @@ clip_arch: "ViT-B/32"  # "ViT-L/14" | "ViT-B/32"
 layer_indices: [4, 5, 6, 7, 8, 9, 10, 11]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11] | [1, 2, 3, -3, -2, -1]
 
 # dim: 768
-dim_ffn: 1024
 dropout: 0.1
-activation: "relu"  # "relu", "gelu", "glu", or "silu"
 n_heads: 8
 
-# 预测头（a_head / o_head，以及 CEF/QuadDec 的 c_head）
+# 预测头（a_head / o_head）
 head_hidden_mult: 2     # 隐藏层宽度 = dim * mult
 head_dropout: 0.2
 
-# Experiment model.  `quaddec` preserves the original implementation;
-model_name: "core"  # "quaddec" | "artq" | "core" | "cspq" | "cef"
-
-# ARTQ
-artq:
-  num_layers: 2
-  sparse_patch_ratio: 0.5
-  num_attr_types: 6
-  attr_type_names: ["color", "material", "state", "shape", "action", "other"]
-  attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
-  queries_per_type: 2
-  refinement_steps: 2
-  lambda_type: 1
+model_name: "core"  # "core" | "cspq"
 
 # CORE
 core:
@@ -55,7 +42,7 @@ core:
   # Two-stage GQA bbox training (Scheme 3)
   # Set stage1_epochs > 0 to enable automatic Stage 1 → Stage 2 training.
   stage1_epochs: 20                # 0 = disabled
-  stage1_lr: 0.0001               # Stage 1 learning rate (selector/o_attn/o_head from scratch)
+  stage1_lr: 0.0001               # Stage 1 learning rate (o_attn/o_head/o_query from scratch)
   stage1_weight_decay: 0.00001
   lambda_aux_obj: 0.1              # Stage 1 中 aux_o（选中 patch 上的物体自洽损失）权重
   # Regularization for learnable prompt embeddings (CIA-CZSL/Troika: 0.3)
@@ -81,7 +68,7 @@ core:
 
   # ---- Training-time memory bank（协同训练）----
   # true 时 bank 在训练集上用 **GT 标签**在线累积（query-before-update），
-  # 每个 batch 把 bank 偏置按 alpha 缩放后加回 pair logits 一起算 CE；
+  # 每个 batch 把 bank 偏置经 gate 缩放后加回 pair logits 一起算 CE；
   # 偏置在 no_grad 下计算，梯度只回传到模型自身的 z_c。eval 直接复用训练
   # 统计量（只查询、不再累积）。需要 use_memory_bank: true 才会生效。
   memory_bank_train: true
@@ -95,43 +82,14 @@ core:
 
 # CSPQ
 cspq:
-  num_layers: 2
-  sparse_patch_ratio: 0.1
+  sparse_patch_ratio: 0.1        # 每层选取的 patch 比例
+  sparse_patch_temperature: 1.0  # STE gumbel-softmax 温度
   num_attr_types: 6
   attr_type_names: ["color", "material", "state", "shape", "action", "other"]
   attr_type_map: "/home/spfa/repo/QuadDec/config/type_map/cgqa_attr_type_map.json"
   queries_per_type: 2
   lambda_type: 1
-
-# QuadDec
-quaddec:
-  num_layers: 2
-  a_query: 5
-  o_query: 5
-  epsilon_query: 5
-  delta_query: 5
-  k_query: 5           # 每组激活的 query 数量
-  eps_patch_ratio: 0.2  # epsilon 关注的 patch 比例 (~20%)
-  delta_patch_ratio: 0.4  # delta 关注的 patch 比例 (~40%)
-  p_block_ao: 0.02   # 训练时阻断 a<->o attention 的概率
-  p_block_eps: 0.02  # 训练时阻断 epsilon 看到 a/o 的概率
-
-# CEF
-cef:
-  num_layers: 2
-  # Shared-support conditional evidence regularization.
-  # It aligns primitive semantics across compositions without forcing the
-  # attribute and object attention maps to be spatially disjoint.
-  use_primitive_consistency: false
-  lambda_primitive_consistency: 0.5
-  use_composition_cycle: false
-  lambda_composition_cycle: 0.2
-
-  # Use the new independent batch sampler to place an observed 2x2
-  # attribute-object cycle in every per-GPU training batch.
-  use_cycle_sampler: false
-  cycle_sampler_seed: 3407
-  cycle_sampler_num_cycles: 1
+  c_head_hidden_mult: 1          # 组合头隐藏层宽度 = dim * mult
 
 #########################################################################################
 # training
@@ -181,10 +139,6 @@ prompt_progress: false  # 在 rank 0 打印 prompt 词表编码的分块进度�
 #########################################################################################
 # loss
 temperature: 0.07
-
-# SetCriterion（quaddec / cef）中属性 / 物体分类损失的权重
-attr_loss_weight: 1.0
-obj_loss_weight: 1.0
 
 #########################################################################################
 # eval

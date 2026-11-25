@@ -21,6 +21,7 @@ def train_one_epoch(
     rank,
     E,
     cfg,
+    scaler=None,
     memory_bank=None,
     train_id_pair=None,
 ):
@@ -64,10 +65,15 @@ def train_one_epoch(
             # 跨卡同步充分统计量（增量式，不会重复计数）
             memory_bank.sync_stats()
 
-        # 处理 loss
+        # 处理 loss（use_amp 时用 GradScaler 防止 fp16 梯度下溢）
         total = loss_dict["total_loss"]
-        total.backward()
-        optimizer.step()
+        if scaler is not None:
+            scaler.scale(total).backward()
+            scaler.step(optimizer)
+            scaler.update()
+        else:
+            total.backward()
+            optimizer.step()
         optimizer.zero_grad()
 
         with torch.no_grad():

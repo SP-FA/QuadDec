@@ -1,10 +1,7 @@
-import sys
-
 from dataset.C_GQA.loader import CGQADataset
 from dataset.MIT_States.loader import MITStatesDataset
 from dataset.UT_Zappos.loader import UTZapposDataset
 from dataset.base_dataset import BaseTrainDataset, BaseEvalDataset
-from dataset.cycle_sampler import CompositionCycleBatchSampler
 
 
 class C_GQATrainDataset(CGQADataset, BaseTrainDataset): pass
@@ -26,7 +23,7 @@ def make_dataset(dataset, root, train_split, eval_split, ow):
         train_split (str): "train" / "test" / "val"
         eval_split (str): "train" / "test" / "val"
         ow (bool): 是否是开放世界
-    
+
     Returns:
         train_dataset (BaseDataset)
         eval_dataset (BaseDataset)

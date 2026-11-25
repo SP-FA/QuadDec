@@ -7,13 +7,12 @@ import torch.multiprocessing as mp
 from torch.utils.data.distributed import DistributedSampler
 from torch.distributed.fsdp import (
     FullyShardedDataParallel as FSDP,
-    FullStateDictConfig,
     StateDictType,
     ShardingStrategy,
 )
 
-from model import QuadDec, ARTQ, CORE, CSPQ, CEF
-from utils import load_yaml, get_logger
+from model import CORE, CSPQ
+from utils import get_logger, load_matching_state_dict, load_yaml, worker_loader_kwargs
 from utils.engine import evaluate
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
@@ -34,7 +33,9 @@ def main(rank, world_size, cfg):
     setup(rank, world_size)
 
     logger.start_timer(rank, "load data")
-    train_dataset, eval_dataset = make_dataset("C_GQA", cfg.dataset, cfg.train_split, cfg.eval_split, cfg.ow)
+    _, eval_dataset = make_dataset(
+        cfg.get("dataset_name", "C_GQA"), cfg.dataset,
+        cfg.train_split, cfg.eval_split, cfg.ow)
     
     if rank == 0:
         v = eval_dataset.vocab
@@ -55,24 +56,18 @@ def main(rank, world_size, cfg):
         eval_dataset,
         batch_size=cfg.B // world_size,
         sampler=eval_sampler,
-        num_workers=local_workers,
         collate_fn=eval_dataset.collate_fn,
         shuffle=False,
         pin_memory=True,
         drop_last=False,
-        # persistent_workers / prefetch_factor 仅在有 worker 子进程时合法
-        **({"persistent_workers": True,
-            "prefetch_factor": 4,
-            "multiprocessing_context": "spawn"} if local_workers > 0 else {}),
+        **worker_loader_kwargs(local_workers),
     )
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load model")
 
-    if cfg.model_name == "artq": model = ARTQ(cfg).to(rank)
-    elif cfg.model_name == "core": model = CORE(cfg).to(rank)
+    if cfg.model_name == "core":   model = CORE(cfg).to(rank)
     elif cfg.model_name == "cspq": model = CSPQ(cfg).to(rank)
-    elif cfg.model_name == "cef": model = CEF(cfg).to(rank)
-    else: model = QuadDec(cfg).to(rank)
+    else: raise ValueError(f"Unknown model_name={cfg.model_name!r}")
 
     logger.start_timer(rank, "vocab embedding")
     visual_backbone = model.image.backbone if hasattr(model, "image") else model.backbone
@@ -105,20 +100,13 @@ def main(rank, world_size, cfg):
 
     # model (tolerant: 旧 checkpoint 可能带有已删除的死参数)
     with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
-        own = fsdp_model.state_dict()
-        matched = {
-            k: v for k, v in checkpoint["model_state_dict"].items()
-            if k in own and own[k].shape == v.shape
-        }
-        own.update(matched)
-        fsdp_model.load_state_dict(own)
-    if rank == 0:
-        n_skipped = len(checkpoint["model_state_dict"]) - len(matched)
-        if n_skipped:
-            logger.info(
-                f"Checkpoint: skipped {n_skipped} retired parameter(s) "
-                f"not present in the current model"
-            )
+        _, n_skipped = load_matching_state_dict(
+            fsdp_model, checkpoint["model_state_dict"])
+    if rank == 0 and n_skipped:
+        logger.info(
+            f"Checkpoint: skipped {n_skipped} retired parameter(s) "
+            f"not present in the current model"
+        )
     
     # 训练期 bank：默认复用 train.py 同目录保存的统计量（只查询、不再累积）
     if (cfg.get("memory_bank_train", False)

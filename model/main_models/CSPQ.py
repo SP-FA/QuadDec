@@ -8,7 +8,7 @@ from model.sparse_patch import SparsePatchSelector
 
 
 class CSPQ(nn.Module):
-    """Conditional sparse primitive queries: a one-pass ARTQ control model."""
+    """Conditional sparse primitive queries."""
     def __init__(self, cfg):
         super().__init__()
         self.dim = cfg.dim
@@ -39,7 +39,11 @@ class CSPQ(nn.Module):
         self.cross_attn_o = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
         self.cross_attn_a = MultiHeadAttention(self.dim, cfg.n_heads, cfg.dropout)
 
-        self.selector = SparsePatchSelector(self.dim, cfg.get("sparse_patch_ratio", 1.0))
+        self.selector = SparsePatchSelector(
+            self.dim,
+            ratio=cfg.get("sparse_patch_ratio", 1.0),
+            tau=cfg.get("sparse_patch_temperature", 1.0),
+        )
         self.router = nn.Sequential(
             nn.Linear(self.dim * 2, self.dim), 
             nn.GELU(), 
@@ -48,11 +52,12 @@ class CSPQ(nn.Module):
 
         self.a_head = PredictHead(self.dim, cfg.get("head_hidden_mult", 2), cfg.get("head_dropout", 0.2))
         self.o_head = PredictHead(self.dim, cfg.get("head_hidden_mult", 2), cfg.get("head_dropout", 0.2))
+        c_hidden = self.dim * cfg.get("c_head_hidden_mult", 1)
         self.c_head = nn.Sequential(
-            nn.Linear(self.dim * 2, self.dim), 
-            nn.LayerNorm(self.dim), 
-            nn.GELU(), 
-            nn.Linear(self.dim, self.dim)
+            nn.Linear(self.dim * 2, c_hidden),
+            nn.LayerNorm(c_hidden),
+            nn.GELU(),
+            nn.Linear(c_hidden, self.dim)
         )
 
     def set_epoch(self, epoch_id):

@@ -19,19 +19,23 @@ from torch.distributed.fsdp import (
 if torch.__version__ >= "2.4.0": from torch.amp import GradScaler
 else:                            from torch.cuda.amp import GradScaler
 
-from model import QuadDec, CORE, ARTQ, CSPQ, CEF
-from utils import load_yaml, get_logger, plot_loss_history
+from model import CORE, CSPQ
+from utils import (
+    get_logger,
+    load_matching_state_dict,
+    load_yaml,
+    plot_loss_history,
+    worker_loader_kwargs,
+)
 from utils.engine import train_one_epoch, evaluate, stage1_evaluate
 
-from utils.criterions.criterion import SetCriterion
-from utils.criterions.artq_criterion import ARTQCriterion
 from utils.criterions.core_criterion import CORECriterion
 from utils.criterions.cspq_criterion import CSPQCriterion
 
 from utils.attr_types import build_attr_type_ids
-from utils.evaluator import SetEvaluator
+from utils.evaluator import EVAL_METRIC_KEYS, SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
-from dataset import CompositionCycleBatchSampler, make_dataset
+from dataset import make_dataset
 
 logger = get_logger(__name__, "./log", "main.log")
 
@@ -48,15 +52,13 @@ def setup_optimizer(model, cfg):
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = optim.AdamW(params, lr=float(cfg.lr), weight_decay=float(cfg.weight_decay))
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
-    
-    if cfg.use_amp: scaler = GradScaler()
-    else:           scaler = None
-    return optimizer, scheduler
+    scaler = GradScaler() if cfg.use_amp else None
+    return optimizer, scheduler, scaler
 
 
 def _checkpoint_path(cfg, name):
     """Build checkpoint path consistent with save_model()."""
-    dataset_name = cfg.dataset.split("/")[-1]
+    dataset_name = os.path.basename(cfg.dataset.rstrip("/"))
     ow = "open_world" if cfg.ow else "close_world"
     return os.path.join(cfg.output_dir, f"checkpoint/{dataset_name}/{ow}/{name}")
 
@@ -112,7 +114,7 @@ def setup_stage1_optimizer(model, cfg):
     optimizer = optim.AdamW(params, lr=float(cfg.stage1_lr), weight_decay=float(cfg.stage1_weight_decay))
     scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
     scaler = GradScaler() if cfg.use_amp else None
-    return optimizer, scheduler
+    return optimizer, scheduler, scaler
 
 
 def _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size):
@@ -145,7 +147,9 @@ def main(rank, world_size, cfg):
     setup(rank, world_size)
 
     logger.start_timer(rank, "load data")
-    train_dataset, eval_dataset = make_dataset("C_GQA", cfg.dataset, cfg.train_split, cfg.eval_split, cfg.ow)
+    train_dataset, eval_dataset = make_dataset(
+        cfg.get("dataset_name", "C_GQA"), cfg.dataset,
+        cfg.train_split, cfg.eval_split, cfg.ow)
 
     if rank == 0:
         logger.info(
@@ -158,42 +162,19 @@ def main(rank, world_size, cfg):
             f"val   data number: {len(eval_dataset.data_info['val'  ])}\n"
         )
     local_batch_size = cfg.B // world_size
-    if cfg.get("use_cycle_sampler", False) and cfg.model_name == "cef":
-        train_sampler = CompositionCycleBatchSampler(
-            train_dataset,
-            batch_size=local_batch_size,
-            num_replicas=world_size,
-            rank=rank,
-            shuffle=True,
-            seed=cfg.get("cycle_sampler_seed", 0),
-            drop_last=True,
-            num_cycles=cfg.get("cycle_sampler_num_cycles", 1),
-        )
-        train_dataloader = DataLoader(
-            train_dataset,
-            batch_sampler=train_sampler,
-            num_workers=cfg.num_workers // world_size,
-            collate_fn=train_dataset.collate_fn,
-            pin_memory=True,
-            persistent_workers=True,
-            prefetch_factor=4,
-            multiprocessing_context="spawn" if cfg.num_workers > 0 else None,
-        )
-    else:
-        train_sampler = DistributedSampler(train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
-        train_dataloader = DataLoader(
-            train_dataset,
-            batch_size=local_batch_size,
-            sampler=train_sampler,
-            num_workers=cfg.num_workers // world_size,
-            collate_fn=train_dataset.collate_fn,
-            shuffle=False,
-            pin_memory=True,
-            drop_last=True,
-            persistent_workers=True,
-            prefetch_factor=4,
-            multiprocessing_context="spawn" if cfg.num_workers > 0 else None,
-        )
+    local_workers = cfg.num_workers // world_size
+    train_sampler = DistributedSampler(
+        train_dataset, num_replicas=world_size, rank=rank, shuffle=True)
+    train_dataloader = DataLoader(
+        train_dataset,
+        batch_size=local_batch_size,
+        sampler=train_sampler,
+        collate_fn=train_dataset.collate_fn,
+        shuffle=False,
+        pin_memory=True,
+        drop_last=True,
+        **worker_loader_kwargs(local_workers),
+    )
     logger.stop_timer(rank, "load data", "Train Dataset initialized")
     logger.start_timer(rank, "load data")
 
@@ -202,14 +183,11 @@ def main(rank, world_size, cfg):
         eval_dataset,
         batch_size=cfg.B // world_size,
         sampler=eval_sampler,
-        num_workers=cfg.num_workers // world_size,
         collate_fn=eval_dataset.collate_fn,
         shuffle=False,
         pin_memory=True,
         drop_last=False,
-        persistent_workers=True,
-        prefetch_factor=4,
-        multiprocessing_context="spawn" if cfg.num_workers > 0 else None,
+        **worker_loader_kwargs(local_workers),
     )
     logger.stop_timer(rank, "load data", "Eval Dataset initialized")
 
@@ -225,6 +203,7 @@ def main(rank, world_size, cfg):
     if stage1_epochs > 0 and cfg.model_name == "core":
         logger.start_timer(rank, "load model")
         model = CORE(cfg).to(rank)
+        model.current_stage = "stage1"
 
         # CLIP2 already freezes all CLIP params internally.
         # Additionally freeze CORE-level params that should NOT train in Stage 1.
@@ -262,7 +241,7 @@ def main(rank, world_size, cfg):
         criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
 
         # Stage 1 optimizer (higher lr)
-        s1_optimizer, s1_scheduler = setup_stage1_optimizer(fsdp_model, cfg)
+        s1_optimizer, s1_scheduler, s1_scaler = setup_stage1_optimizer(fsdp_model, cfg)
 
         # Evaluator
         evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
@@ -293,6 +272,7 @@ def main(rank, world_size, cfg):
                 E=E,
                 rank=rank,
                 cfg=cfg,
+                scaler=s1_scaler,
             )
             s1_scheduler.step()
 
@@ -352,11 +332,9 @@ def main(rank, world_size, cfg):
     #  Stage 2: Full CZSL training
     # ==================================================================
     logger.start_timer(rank, "load model")
-    if cfg.model_name == "artq":   model = ARTQ(cfg).to(rank)
-    elif cfg.model_name == "core": model = CORE(cfg).to(rank)
+    if cfg.model_name == "core":   model = CORE(cfg).to(rank)
     elif cfg.model_name == "cspq": model = CSPQ(cfg).to(rank)
-    elif cfg.model_name == "cef":  model = CEF(cfg).to(rank)
-    else:                          model = QuadDec(cfg).to(rank)
+    else: raise ValueError(f"Unknown model_name={cfg.model_name!r}")
 
     # Load Stage 1 pretrained weights (o_attn, o_head, o_query)
     if stage1_epochs > 0 and stage1_ckpt_path and os.path.exists(stage1_ckpt_path):
@@ -384,28 +362,19 @@ def main(rank, world_size, cfg):
     fsdp_model = _wrap_fsdp(model, rank)
     logger.stop_timer(rank, "load model", "Stage 2 model initialized")
 
-    if cfg.model_name == "artq":
-        criterion = ARTQCriterion(cfg).to(rank)
+    if cfg.model_name == "core":
+        criterion = CORECriterion(cfg).to(rank)
+        criterion.current_stage = "stage2"
+    else:  # cspq
+        criterion = CSPQCriterion(cfg).to(rank)
         criterion.set_attr_type_ids(build_attr_type_ids(
             eval_dataset.vocab["attr"]["id2str"],
             tuple(cfg.attr_type_names),
             cfg.attr_type_map,
         ))
-    elif cfg.model_name == "core":
-        criterion = CORECriterion(cfg).to(rank)
-        criterion.current_stage = "stage2"
-    elif cfg.model_name == "cspq":
-        criterion = CSPQCriterion(cfg).to(rank)
-        criterion.set_attr_type_ids(build_attr_type_ids(
-            eval_dataset.vocab["attr"]["id2str"],
-            tuple(cfg.attr_type_names),
-            cfg.attr_type_map
-        ))
-    else:
-        criterion = SetCriterion(cfg).to(rank)
     criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
 
-    optimizer, scheduler = setup_optimizer(fsdp_model, cfg)
+    optimizer, scheduler, scaler = setup_optimizer(fsdp_model, cfg)
 
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
     evaluator.set_vocab_embeddings(eval_dataset.vocab_embed["all"])
@@ -454,20 +423,13 @@ def main(rank, world_size, cfg):
 
         # model (tolerant: 旧 checkpoint 可能带有已删除的死参数)
         with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
-            own = fsdp_model.state_dict()
-            matched = {
-                k: v for k, v in checkpoint["model_state_dict"].items()
-                if k in own and own[k].shape == v.shape
-            }
-            own.update(matched)
-            fsdp_model.load_state_dict(own)
-        if rank == 0:
-            n_skipped = len(checkpoint["model_state_dict"]) - len(matched)
-            if n_skipped:
-                logger.info(
-                    f"Resume: skipped {n_skipped} retired parameter(s) "
-                    f"not present in the current model"
-                )
+            _, n_skipped = load_matching_state_dict(
+                fsdp_model, checkpoint["model_state_dict"])
+        if rank == 0 and n_skipped:
+            logger.info(
+                f"Resume: skipped {n_skipped} retired parameter(s) "
+                f"not present in the current model"
+            )
 
         # optimizer
         opt_state_dict = FSDP.optim_state_dict_to_load(
@@ -482,7 +444,7 @@ def main(rank, world_size, cfg):
             scheduler.load_state_dict(checkpoint["scheduler_state_dict"])
 
         start_epoch = checkpoint["epoch"] + 1
-        history = checkpoint["loss"]
+        history = defaultdict(list, checkpoint["loss"])
         best_metric = checkpoint["best_metric"]
 
     if rank == 0:
@@ -501,6 +463,7 @@ def main(rank, world_size, cfg):
             E=E,
             rank=rank,
             cfg=cfg,
+            scaler=scaler,
             memory_bank=memory_bank,
             train_id_pair=train_id_pair,
         )
@@ -532,21 +495,33 @@ def main(rank, world_size, cfg):
             _save_memory_bank(
                 memory_bank, cfg, rank, "memory_bank.pth", sync=False)
 
-            # 保存最佳模型
-            if not best_metric:
-                best_metric = copy.deepcopy(stats)
-            else:
-                for k, v in best_metric.items():
-                    if stats[k] <= v: continue
-                    best_metric[k] = stats[k]
-                    save_model(
-                        E, rank, fsdp_model,
-                        optimizer, scheduler,
-                        history,
-                        best_metric,
-                        f"checkpoint_best_{k}.pth",
-                        cfg,
-                    )
+            # 保存最佳模型。
+            # FSDP 的 FULL_STATE_DICT state_dict() 是集合操作，必须所有 rank 参与；
+            # rank0 用固定指标顺序算出改进位，再广播成张量给所有 rank 统一调用。
+            improved_flag = torch.zeros(len(EVAL_METRIC_KEYS))
+            if rank == 0:
+                if not best_metric:
+                    best_metric = copy.deepcopy(stats)
+                else:
+                    for i, k in enumerate(EVAL_METRIC_KEYS):
+                        v = stats[k]
+                        # 旧 checkpoint 的 best_metric 可能缺少新增键；nan 比较为 False
+                        if v > best_metric.get(k, float("-inf")):
+                            best_metric[k] = v
+                            improved_flag[i] = 1.0
+            improved_flag = improved_flag.to(rank)
+            dist.broadcast(improved_flag, src=0)
+            for k, flag in zip(EVAL_METRIC_KEYS, improved_flag.tolist()):
+                if flag <= 0:
+                    continue
+                save_model(
+                    E, rank, fsdp_model,
+                    optimizer, scheduler,
+                    history,
+                    best_metric,
+                    f"checkpoint_best_{k}.pth",
+                    cfg,
+                )
         if (E + 1) % cfg.save_freq == 0 or (E + 1) == cfg.epochs:
             save_model(
                 E, rank, fsdp_model,

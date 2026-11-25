@@ -1,6 +1,6 @@
 """Patch selection utilities shared by the CZSL variants.
 
-The selector deliberately has no dependency on QuadDec.  It exposes the
+The selector deliberately has no dependency on the main models.  It exposes the
 selected patch sequence as well as its mask so models can use either hard
 selection (for attention efficiency) or the mask for auxiliary losses.
 

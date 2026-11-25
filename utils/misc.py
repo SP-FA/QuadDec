@@ -1,12 +1,10 @@
 import os
 import yaml
-import copy
 import subprocess
 from functools import lru_cache
 from easydict import EasyDict
 
 import torch
-from torch import nn
 import torch.nn.functional as F
 from torchvision.transforms import (
     CenterCrop, Compose, InterpolationMode,
@@ -54,18 +52,11 @@ def transform_image(mode):
 
 def load_yaml(path):
     with open(path, 'r') as f:
-        try:
-            cfg = yaml.load(f, Loader=yaml.FullLoader)
-        except Exception:
-            cfg = yaml.load(f)
+        cfg = yaml.safe_load(f)
     return EasyDict(cfg)
 
 
-def clone_layers(module, N):
-    return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
-
-
-def load_matching_state_dict(module, state_dict, strict=False):
+def load_matching_state_dict(module, state_dict):
     """Load only the keys whose shapes match the current module.
 
     Checkpoints written before the dead-parameter cleanup still carry a few
@@ -81,8 +72,25 @@ def load_matching_state_dict(module, state_dict, strict=False):
         if k in own and own[k].shape == v.shape
     }
     own.update(matched)
-    module.load_state_dict(own, strict=strict)
+    module.load_state_dict(own)
     return len(matched), len(state_dict) - len(matched)
+
+
+def worker_loader_kwargs(num_workers):
+    """DataLoader options that are only legal when worker processes exist.
+
+    PyTorch rejects ``persistent_workers`` / ``prefetch_factor`` when
+    ``num_workers == 0`` (e.g. a single-GPU debug run), so only pass them then.
+    """
+    num_workers = max(0, int(num_workers))
+    kwargs = {"num_workers": num_workers}
+    if num_workers > 0:
+        kwargs.update(
+            persistent_workers=True,
+            prefetch_factor=4,
+            multiprocessing_context="spawn",
+        )
+    return kwargs
 
 
 def vocab_logits(
