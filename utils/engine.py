@@ -44,7 +44,6 @@ def train_one_epoch(
         bank_alpha_o = float(bank_alpha_o)
     bank_warmup = max(0, int(cfg.get("memory_bank_train_warmup", 0)))
     bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
-    fusion = cfg.get("memory_bank_train_fusion", "add")
     use_attr_obj = (bank_alpha_a is not None) and (bank_alpha_o is not None)
 
     num_batches = len(data_loader)
@@ -74,18 +73,11 @@ def train_one_epoch(
                 bias_a = result[2] if use_attr_obj else None
                 bias_o = result[4] if use_attr_obj else None
                 if apply_bank_bias and (bank_warmup <= 0 or (E * num_batches + i + 1) > bank_warmup):
-                    if fusion == "gate":
-                        res["mb_bias"] = bias_mb
-                        if bias_a is not None:
-                            res["mb_bias_a"] = bias_a
-                        if bias_o is not None:
-                            res["mb_bias_o"] = bias_o
-                    else:
-                        res["mb_bias"] = bias_mb * bank_alpha
-                        if bias_a is not None:
-                            res["mb_bias_a"] = bias_a * bank_alpha_a
-                        if bias_o is not None:
-                            res["mb_bias_o"] = bias_o * bank_alpha_o
+                    res["mb_bias"] = bias_mb
+                    if bias_a is not None:
+                        res["mb_bias_a"] = bias_a
+                    if bias_o is not None:
+                        res["mb_bias_o"] = bias_o
                 # else: warmup — 只累积统计量，不施加偏置
             loss_dict = criterion(res, batch, model)
         t_fwd = time.perf_counter()
@@ -146,12 +138,6 @@ def train_one_epoch(
                 epoch_loss_meters[k] += v
             
             if i % cfg.print_freq == 0 or i == num_batches - 1:
-                # logger1.info(
-                #     f"E: [{E}] [{i}/{num_batches - 1}] "
-                #     f"fwd={t_fwd - t0:.3f}s bwd={t_bwd - t_fwd:.3f}s "
-                #     f"opt={t_opt - t_bwd:.3f}s"
-                # )
-                
                 loss_str = f"loss: {reduced_loss_dict['total_loss']:.4f} ("
                 for k, v in reduced_loss_dict.items():
                     loss_str += f"{k}: {v:.3f} "
@@ -310,18 +296,28 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
         return None, None, None, None, None, None
 
     device = per_layer_p.device
-    D = per_layer_p.shape[-1]
-    K = min(int(cfg.get("memory_bank_topk", 10)), attr_sc.shape[-1])
+    B, L, Np, D = per_layer_p.shape
+    K = min(int(cfg.get("memory_bank_topk", 10)), Np)
     query_first = cfg.get("memory_bank_query_before_update", True)
     use_layer_w = bool(cfg.get("memory_bank_layer_weight", True))
     use_patch_w = bool(cfg.get("memory_bank_patch_weight", True))
 
+    # 稀疏 mask：只允许选中 patch 进入 top-K，防止混入 mask 外 dummy patch。
+    # patch_masks [B, 1, L*Np] → [B, L, Np] bool
+    sel_mask = res.get("patch_masks")
+    if sel_mask is not None:
+        sel_mask = sel_mask.view(B, L, Np).bool().to(device=device)
+    else:
+        sel_mask = torch.ones(B, L, Np, dtype=torch.bool, device=device)
+
     all_id_pair = all_id_pair.to(device=device, dtype=torch.long)
 
     def _topk(sc):
-        """Top-K (score, patch) pairs for one bank, per layer."""
-        w, idx = sc.topk(K, dim=-1)                        # [B, L, K]
+        """Top-K (score, patch) pairs, restricted to mask-selected patches."""
+        sc_m = sc.masked_fill(~sel_mask, float("-inf"))      # [B, L, Np]
+        w, idx = sc_m.topk(K, dim=-1)                         # [B, L, K]
         idx_e = idx.unsqueeze(-1).expand(-1, -1, -1, D)
+        return w, per_layer_p.gather(2, idx_e)                # [B,L,K], [B,L,K,D]
         return w, per_layer_p.gather(2, idx_e)             # [B,L,K], [B,L,K,D]
 
     attr_topw, attr_p = _topk(attr_sc)
