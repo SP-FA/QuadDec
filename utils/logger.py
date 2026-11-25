@@ -1,8 +1,6 @@
 import time
-from typing import Optional, Union, Callable, Any
+from typing import Optional, Union
 from pathlib import Path
-from contextlib import contextmanager
-from functools import wraps
 
 import logging
 from logging import FileHandler
@@ -56,51 +54,15 @@ class DistTimeLogger(logging.Logger):
         if rank != 0: return
         if name not in self._timers:
             self.warning(f"计时器 '{name}' 不存在或已被停止")
+            return None
 
         elapsed = time.perf_counter() - self._timers[name]
         if message:
             self.log(level, f"{message} | 耗时：{elapsed:.4f}s")
-        
+
         if reset: del self._timers[name]
         return elapsed
 
-    @contextmanager
-    def timer(self, rank: int, message: str, level: int=logging.INFO):
-        """上下文管理器，用于代码块计时
-        
-        用法:
-            with logger.timer("处理数据"):
-                process_data()
-        """
-        start = time.perf_counter()
-        try: yield
-        finally:
-            if rank != 0: return
-            elapsed = time.perf_counter() - start
-            self.log(level, f"{message} | 耗时: {elapsed:.4f}s")
-
-    def timed(self, rank: int, message: Optional[str], level: int=logging.INFO):
-        """装饰器，用于函数计时
-        
-        用法:
-            @logger.timed("执行复杂计算")
-            def complex_calculation():
-                pass
-        """
-        def decorator(func: Callable) -> Callable:
-            @wraps(func)
-            def wrapper(*args, **kwargs) -> Any:
-                nonlocal message
-                if message is None: message = f"执行函数 {func.__name__}"
-                
-                start = time.perf_counter()
-                try: return func(*args, **kwargs)
-                finally:
-                    if rank != 0: return
-                    elapsed = time.perf_counter() - start
-                    self.log(level, f"{message} | 耗时: {elapsed:.4f}s")
-            return wrapper
-        return decorator
 
 logging.setLoggerClass(DistTimeLogger)
 

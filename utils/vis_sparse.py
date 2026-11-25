@@ -1,6 +1,6 @@
-"""SparsePatchSelector 可视化工具。
+"""Patch 选择可视化工具。
 
-将每轮 refinement、每层特征图的 patch 选择叠加到 CLIP 图像上。
+将每层特征图的 patch 选择叠加到 CLIP 图像上。
 布局：CLIP 图 + 各层 patch 选择 / score 热力图 / attr attention。
 """
 from __future__ import annotations
@@ -195,11 +195,11 @@ def _draw_attn_cell(ax: plt.Axes, layer_attn: np.ndarray, grid: int,
 #  行绘制
 # ---------------------------------------------------------------------------
 
-def _draw_mask_row(axes, row_idx, image, patch_masks, round_idx,
+def _draw_mask_row(axes, row_idx, image, patch_masks,
                    num_layers, grid, patch_size):
     _draw_image_cell(axes[row_idx, 0], image, grid, patch_size)
     for l in range(num_layers):
-        layer_mask = _per_layer_mask(patch_masks[round_idx], l, num_layers, grid)
+        layer_mask = _per_layer_mask(patch_masks, l, num_layers, grid)
         _draw_mask_cell(axes[row_idx, 1 + l], layer_mask, grid, patch_size)
 
 
@@ -281,18 +281,18 @@ def visualize_sparse_patches(
       Col 1..: 各层 patch 选择
 
     行顺序（从上到下）:
-      Row 0..R-1: 每轮 refinement 的 mask（如有）
+      Row 0:     patch 选择 mask
       — selector scores —
-      Row R:     val per-layer 归一化 scores
-      Row R+1:   val 统一归一化 scores
+      Row 1:     val per-layer 归一化 scores
+      Row 2:     val 统一归一化 scores
       — attr attention —
-      Row R+2:   val per-layer 归一化 attn（仅选中 patch 填色）
-      Row R+3:   val 统一归一化 attn
+      Row 3:     val per-layer 归一化 attn（仅选中 patch 填色）
+      Row 4:     val 统一归一化 attn
       — train（如有）—
-      Row R+4:   train per-layer scores
-      Row R+5:   train unified scores
-      Row R+6:   train per-layer attn
-      Row R+7:   train unified attn
+      Row 5:     train per-layer scores
+      Row 6:     train unified scores
+      Row 7:     train per-layer attn
+      Row 8:     train unified attn
     """
     draw_mask = patch_masks is not None
     draw_score = selector_scores is not None
@@ -317,29 +317,18 @@ def visualize_sparse_patches(
 
     image = _denormalize(image_tensor)
 
-    # ---- 覆盖率 ----
+    # ---- 覆盖率（单轮选择） ----
     coverage = 1.0
-    rounds = 1
     if draw_mask:
-        rounds = patch_masks.shape[0]
-        spatial_bool_per_round = []
-        for r in range(rounds):
-            agg = np.zeros((grid, grid), dtype=bool)
-            for l in range(num_layers):
-                agg = agg | _per_layer_mask(patch_masks[r], l, num_layers, grid)
-            spatial_bool_per_round.append(agg)
-        if rounds > 1:
-            intersection = np.ones((grid, grid), dtype=bool)
-            union_ = np.zeros((grid, grid), dtype=bool)
-            for sb in spatial_bool_per_round:
-                intersection = intersection & sb
-                union_ = union_ | sb
-            coverage = intersection.sum() / max(union_.sum(), 1)
+        agg = np.zeros((grid, grid), dtype=bool)
+        for l in range(num_layers):
+            agg = agg | _per_layer_mask(patch_masks[0], l, num_layers, grid)
+        coverage = agg.sum() / max(agg.size, 1)
 
     # ---- attention scatter ----
     val_attn_map = None
     if draw_attn and draw_mask:
-        mask_np = patch_masks[0].bool().cpu().numpy()  # round 0 mask
+        mask_np = patch_masks[0].bool().cpu().numpy()
         val_attn_map = _scatter_attn(attn_weights, mask_np, total_patches)
 
     train_attn_map = None
@@ -350,7 +339,7 @@ def visualize_sparse_patches(
 
     # ---- 布局 ----
     n_cols = num_layers + 1
-    mask_rows = rounds if draw_mask else 0
+    mask_rows = 1 if draw_mask else 0
     val_score_rows = 2 if draw_score else 0
     val_attn_rows = 2 if (draw_attn and val_attn_map is not None) else 0
     train_score_rows = 2 if has_train else 0
@@ -367,16 +356,11 @@ def visualize_sparse_patches(
 
     # ---- mask 行 ----
     if draw_mask:
-        for r in range(rounds):
-            _draw_mask_row(
-                axes, row_idx + r, image, patch_masks, r,
-                num_layers, grid, patch_size,
-            )
-            axes[row_idx + r, 0].set_ylabel(
-                f"Round {r + 1}", fontsize=10, fontweight="bold",
-                rotation=0, labelpad=20, va="center",
-            )
-        row_idx += rounds
+        _draw_mask_row(
+            axes, row_idx, image, patch_masks[0],
+            num_layers, grid, patch_size,
+        )
+        row_idx += 1
 
     # ---- val: per-layer 归一化 scores ----
     if draw_score:

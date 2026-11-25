@@ -65,6 +65,26 @@ def clone_layers(module, N):
     return nn.ModuleList([copy.deepcopy(module) for i in range(N)])
 
 
+def load_matching_state_dict(module, state_dict, strict=False):
+    """Load only the keys whose shapes match the current module.
+
+    Checkpoints written before the dead-parameter cleanup still carry a few
+    retired entries (e.g. ``LRPM.scale_a/gamma_a``); dropping them keeps old
+    runs loadable without silently reshaping anything.
+
+    Returns:
+        (n_loaded, n_skipped)
+    """
+    own = module.state_dict()
+    matched = {
+        k: v for k, v in state_dict.items()
+        if k in own and own[k].shape == v.shape
+    }
+    own.update(matched)
+    module.load_state_dict(own, strict=strict)
+    return len(matched), len(state_dict) - len(matched)
+
+
 def vocab_logits(
     z: torch.Tensor,
     vocab_emb: torch.Tensor,

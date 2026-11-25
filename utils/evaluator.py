@@ -1,4 +1,3 @@
-from scipy.stats import hmean
 import numpy as np
 
 if hasattr(np, 'trapezoid'): _trapz = np.trapezoid
@@ -30,8 +29,7 @@ class SetEvaluator(nn.Module):
         self.register_buffer("vocab_t_c", t_c, persistent=False)
 
     def final_logits(self, res):
-        if self.cfg.auxiliary_loss: output_v = res["output_v"][-1]
-        else:                       output_v = res["output_v"]
+        output_v = res["output_v"]
 
         a = output_v[:, 0, :]
         o = output_v[:, 1, :]
@@ -71,19 +69,23 @@ class SetEvaluator(nn.Module):
         pred_a = F.softmax(logits_a, dim=-1)
         pred_o = F.softmax(logits_o, dim=-1)
 
-        for i in range(logits_c.shape[-1]):
-            id_a = self.all_id_pair[i, 0]
-            id_o = self.all_id_pair[i, 1]
-
-            weighted_pred_a = 1 if not self.cfg.a_infer_weight else pred_a[:, id_a] * self.cfg.a_infer_weight
-            weighted_pred_o = 1 if not self.cfg.o_infer_weight else pred_o[:, id_o] * self.cfg.o_infer_weight
-
-            logits_c[:, i] = (
-                logits_c[:, i] * self.cfg.c_infer_weight +
-                weighted_pred_a * weighted_pred_o
-            )
-            if logits_pair is not None:
-                logits_c[:, i] += logits_pair[:, i] * cls_weight
+        # 向量化融合：logits_c[:, i] = logits_c[:, i] * c_w + a_post(o_post)
+        # a/o_infer_weight 为 0 时退化为常数 1（保持原有语义）。
+        w_a = self.cfg.a_infer_weight
+        w_o = self.cfg.o_infer_weight
+        ids_a = self.all_id_pair[:, 0]
+        ids_o = self.all_id_pair[:, 1]
+        if w_a:
+            a_post = pred_a[:, ids_a] * w_a
+        else:
+            a_post = 1
+        if w_o:
+            o_post = pred_o[:, ids_o] * w_o
+        else:
+            o_post = 1
+        logits_c = logits_c * self.cfg.c_infer_weight + a_post * o_post
+        if logits_pair is not None:
+            logits_c = logits_c + logits_pair * cls_weight
         return {
             "pair": logits_c,
             "attr": logits_a,
@@ -252,10 +254,16 @@ class SetEvaluator(nn.Module):
         unseen_accuracy = np.array(unseen_accuracy)
         area = _trapz(seen_accuracy, unseen_accuracy)
 
-        try:
-            harmonic_mean = hmean([seen_accuracy, unseen_accuracy], axis=0)
-        except BaseException:
-            harmonic_mean = 0
+        # hmean needs strictly positive inputs; fall back to the element-wise
+        # harmonic mean with zero denominators treated as zero so the reported
+        # HM stays comparable across runs.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            harmonic_mean = np.where(
+                (seen_accuracy > 0) & (unseen_accuracy > 0),
+                2 * seen_accuracy * unseen_accuracy
+                / (seen_accuracy + unseen_accuracy),
+                0.0,
+            )
 
         return {
             "Unseen": np.max(unseen_accuracy),

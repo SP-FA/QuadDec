@@ -220,14 +220,11 @@ def main(rank, world_size, cfg):
     stage1_ckpt_path = None
 
     # ==================================================================
-    #  Stage 1: Bbox 定位训练
+    #  Stage 1: Object Evidence Warmup（仅训练 o_attn / o_head / o_query）
     # ==================================================================
     if stage1_epochs > 0 and cfg.model_name == "core":
         logger.start_timer(rank, "load model")
-        # Create Stage 1 model with sparse_patch_ratio=1.0 (DFL needs all scores)
-        s1_cfg = copy.deepcopy(cfg)
-        s1_cfg["sparse_patch_ratio"] = 1.0
-        model = CORE(s1_cfg).to(rank)
+        model = CORE(cfg).to(rank)
 
         # CLIP2 already freezes all CLIP params internally.
         # Additionally freeze CORE-level params that should NOT train in Stage 1.
@@ -274,7 +271,7 @@ def main(rank, world_size, cfg):
         # --- Stage 1 training loop ---
         if rank == 0:
             logger.info(
-                f"Stage 1: Object Localization Training\n"
+                f"Stage 1: Object Evidence Warmup\n"
                 f"Epochs:    {stage1_epochs}\n"
                 f"Trainable: o_attn, o_head, o_query, LRPM\n"
                 f"Losses:    loss_obj, loss_aux_obj\n"
@@ -362,20 +359,13 @@ def main(rank, world_size, cfg):
     else:                          model = QuadDec(cfg).to(rank)
 
     # Load Stage 1 pretrained weights (o_attn, o_head, o_query)
-    if stage1_epochs > 0 and stage1_ckpt_path:
-        if cfg.model_name == "core":
-            n_keys, n_params = model.load_stage1_pretrained(stage1_ckpt_path)
-            if rank == 0:
-                logger.info(
-                    f"Stage 2: loaded {n_keys} keys ({n_params:,} params) "
-                    f"from {stage1_ckpt_path}"
-                )
-        else:
-            if rank == 0:
-                logger.warning(
-                    f"Stage 1 checkpoint exists but model is {cfg.model_name!r}, "
-                    f"not CORE — skipping load."
-                )
+    if stage1_epochs > 0 and stage1_ckpt_path and os.path.exists(stage1_ckpt_path):
+        n_keys, n_params = model.load_stage1_pretrained(stage1_ckpt_path)
+        if rank == 0:
+            logger.info(
+                f"Stage 2: loaded {n_keys} keys ({n_params:,} params) "
+                f"from {stage1_ckpt_path}"
+            )
 
     # CLIP2 already freezes all CLIP backbone params internally.
     # CORE-level params start trainable by default — correct for Stage 2.
@@ -440,18 +430,16 @@ def main(rank, world_size, cfg):
             layer_indices=list(cfg.layer_indices),
             refresh_every=cfg.get("memory_bank_train_refresh_every", 20),
             l2norm=cfg.get("memory_bank_l2norm", True),
-            score_mode=cfg.get("memory_bank_score_mode", "loglik"),
             row_zscore=cfg.get("memory_bank_row_zscore", True),
         )
         train_id_pair = train_dataset.vocab["train_id_pair"]
         if rank == 0:
             logger.info(
                 f"Memory bank (training): GT-labelled online accumulation, "
-                f"alpha={cfg.get('memory_bank_train_alpha', 0.05)}, "
-                f"warmup_epochs={cfg.get('memory_bank_train_warmup_epochs', 5)}, "
+                f"gate_scale={cfg.get('memory_bank_gate_scale', 0.1)}, "
+                f"warmup_batches={cfg.get('memory_bank_train_warmup', 200)}, "
                 f"refresh={cfg.get('memory_bank_train_refresh_every', 20)}, "
                 f"sync={cfg.get('memory_bank_train_sync_every', 50)}, "
-                f"score_mode={cfg.get('memory_bank_score_mode', 'lda')}, "
                 f"classes: {len(train_dataset.vocab['attr']['id2str'])} attr / "
                 f"{len(train_dataset.vocab['obj']['id2str'])} obj, "
                 f"pairs: {len(train_id_pair)}"
@@ -464,9 +452,22 @@ def main(rank, world_size, cfg):
         if rank == 0: logger.info(f"Loading checkpoint from {cfg.resume}")
         checkpoint = torch.load(cfg.resume, map_location="cpu", weights_only=False)
 
-        # model
+        # model (tolerant: 旧 checkpoint 可能带有已删除的死参数)
         with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
-            fsdp_model.load_state_dict(checkpoint["model_state_dict"])
+            own = fsdp_model.state_dict()
+            matched = {
+                k: v for k, v in checkpoint["model_state_dict"].items()
+                if k in own and own[k].shape == v.shape
+            }
+            own.update(matched)
+            fsdp_model.load_state_dict(own)
+        if rank == 0:
+            n_skipped = len(checkpoint["model_state_dict"]) - len(matched)
+            if n_skipped:
+                logger.info(
+                    f"Resume: skipped {n_skipped} retired parameter(s) "
+                    f"not present in the current model"
+                )
 
         # optimizer
         opt_state_dict = FSDP.optim_state_dict_to_load(
@@ -491,20 +492,6 @@ def main(rank, world_size, cfg):
     for E in range(start_epoch, cfg.epochs):
         train_sampler.set_epoch(E)
         eval_sampler.set_epoch(E)
-
-        # ---- bank lifecycle ----
-        # "epoch":  warmup_epochs 控制（可选 reset_every）
-        # "batch":  warmup (batch 数) 控制（engine 内部处理）
-        if memory_bank is not None:
-            if "memory_bank_train_warmup_epochs" in cfg.get("core", cfg):
-                warmup_epochs = int(cfg.get("memory_bank_train_warmup_epochs", 5))
-                reset_every = max(1, int(cfg.get("memory_bank_train_reset_every", 0)))
-                if reset_every > 0 and E >= warmup_epochs and (E - warmup_epochs) % reset_every == 0:
-                    memory_bank.reset()
-                cfg["_apply_bank_bias"] = bool(E >= warmup_epochs)
-            else:
-                cfg["_apply_bank_bias"] = True  # batch warmup handled in engine
-        # ----------------------------------------------------------------
 
         avg_loss = train_one_epoch(
             model=fsdp_model,
@@ -585,12 +572,10 @@ if __name__ == "__main__":
     import argparse
     parser = argparse.ArgumentParser()
     parser.add_argument('--config', type=str, default='./config/default.yaml')
-    parser.add_argument('--vis', action='store_true', help='Generate paper visualizations after training')
     args = parser.parse_args()
 
     path = args.config
     cfg = load_yaml(path)
-    cfg.vis = args.vis
 
     if cfg.clip_arch == "ViT-B/32": cfg.dim = 512
     else:                           cfg.dim = 768

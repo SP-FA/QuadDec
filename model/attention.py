@@ -1,9 +1,8 @@
+import math
+
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-import math
-
-from model.FFN import AddNorm, FeedForwardNetwork
 
 
 # ---------------------------------------------------------------------------
@@ -163,89 +162,3 @@ class MultiHeadSlotAttention(nn.Module):
         output = self.linear(output)
         output = self.dropout(output)
         return output, attn
-
-
-# ---------------------------------------------------------------------------
-# 以下为原有变体（保留，不做改动）
-# ---------------------------------------------------------------------------
-
-class Attention_PostSoftmax(nn.Module):
-    def __init__(self, dropout=0.1):
-        super().__init__()
-        self.dropout = nn.Dropout(dropout)
-        
-    def forward(self, q, k, v, mask=None, normalized=False, bias=None):
-        """
-        Args:
-            q: [B, n_heads, N, C]
-            k: [B, n_heads, N, C]
-            v: [B, n_heads, N, C]
-            mask: [B, 1, N, N] or [B, N, N]
-        Returns:
-            output: 注意力输出 [B, n_heads, N, C]
-            attn: 注意力权重 [B, n_heads, N, N]
-        """
-        _, _, C, _ = q.shape
-        if normalized: scores = torch.matmul(q, k.transpose(-2, -1))
-        else:          scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(C)
-        
-        if mask is not None:
-            scores = scores.masked_fill(mask == 0, -1e9)
-        
-        attn = F.softmax(scores, dim=-1)
-
-        if bias is not None:
-            attn = attn * bias
-            attn = attn / (attn.sum(dim=-1, keepdim=True) + 1e-8)
-
-        attn = self.dropout(attn)
-        output = torch.matmul(attn, v)
-        return output, attn
-
-
-class Attention_PreSoftmax(nn.Module):
-    def __init__(self, dropout=0.1):
-        super().__init__()
-        self.dropout = nn.Dropout(dropout)
-        
-    def forward(self, q, k, v, mask=None, normalized=False, bias=None):
-        """
-        Args:
-            q: [B, n_heads, N, C]
-            k: [B, n_heads, N, C]
-            v: [B, n_heads, N, C]
-            mask: [B, 1, N, N] or [B, N, N]
-        Returns:
-            output: 注意力输出 [B, n_heads, N, C]
-            attn: 注意力权重 [B, n_heads, N, N]
-        """
-        _, _, C, _ = q.shape
-        if normalized: scores = torch.matmul(q, k.transpose(-2, -1))
-        else:          scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(C)
-        
-        if mask is not None:
-            scores = scores.masked_fill(mask == 0, -1e9)
-        
-        if bias is not None:
-            scores = scores * bias
-
-        attn = self.dropout(F.softmax(scores, dim=-1))
-        output = torch.matmul(attn, v)
-        return output, attn
-
-
-class AttentionBlock(nn.Module):
-    def __init__(self, dim, n_heads, dropout=0.1):
-        super().__init__()
-        self.attn = MultiHeadAttention(dim, n_heads, dropout)
-        self.ffn = FeedForwardNetwork(dim, dim * 4, dropout)
-        self.addnorm1 = AddNorm(dim, dropout)
-        self.addnorm2 = AddNorm(dim, dropout)
-
-    def forward(self, q, k, v, mask=None, normalized=False, bias=None):
-        x2, attn = self.attn(q, k, v, mask, normalized, bias)
-        x = self.addnorm1(q, x2)
-        x2 = self.ffn(x)
-        x = self.addnorm2(x, x2)
-        return x, attn
-

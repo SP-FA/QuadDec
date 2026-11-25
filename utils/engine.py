@@ -3,7 +3,6 @@ from datetime import datetime
 
 import torch
 import torch.distributed as dist
-import time
 if torch.__version__ >= "2.0.0": from torch.amp import autocast
 else:                            from torch.cuda.amp import autocast
 
@@ -34,17 +33,8 @@ def train_one_epoch(
     # bias 在 no_grad 下计算，梯度只经 ``loss_comp`` 回传到模型自己的 logits，
     # 因此是「bank 与网络协同」而不是让 bank 参数可微。
     use_bank = memory_bank is not None and train_id_pair is not None
-    apply_bank_bias = bool(cfg.get("_apply_bank_bias", True))
-    bank_alpha = float(cfg.get("memory_bank_train_alpha", 0.05))
-    bank_alpha_a = cfg.get("memory_bank_train_alpha_attr")
-    bank_alpha_o = cfg.get("memory_bank_train_alpha_obj")
-    if bank_alpha_a is not None:
-        bank_alpha_a = float(bank_alpha_a)
-    if bank_alpha_o is not None:
-        bank_alpha_o = float(bank_alpha_o)
     bank_warmup = max(0, int(cfg.get("memory_bank_train_warmup", 0)))
     bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
-    use_attr_obj = (bank_alpha_a is not None) and (bank_alpha_o is not None)
 
     num_batches = len(data_loader)
     epoch_loss_meters = {}
@@ -53,46 +43,32 @@ def train_one_epoch(
     k_epoch_sum, k_epoch_cnt = 0.0, 0
     k_epoch_min, k_epoch_max = float("inf"), -1
 
-    lambda_lb = cfg.get("lambda_load_balance", 0.01)
-
     logger1.start_timer(rank, "train time")
     for i, batch in enumerate(data_loader):
         logger1.start_timer(rank, "batch time")
-        t0 = time.perf_counter()
         with autocast(device_type="cuda", enabled=cfg.use_amp):
             res = model(batch, return_mb_data=True) if use_bank else model(batch)
             if use_bank:
-                # 先查旧库得到本 batch 的偏置，再把本 batch 用 GT 累积进库
-                result = _mb_compute_bias(
-                    memory_bank, res, None, train_id_pair, cfg,
+                # 先查旧库得到本 batch 的偏置，再把本 batch 用 GT 累积进库。
+                # warmup 期间只累积统计量，不施加偏置。
+                bias_mb, _ = _mb_compute_bias(
+                    memory_bank, res, train_id_pair, cfg,
                     gt_labels=(batch["attr_label"], batch["obj_label"]),
                     update=True,
-                    return_attr_obj=use_attr_obj,
                 )
-                bias_mb = result[0]
-                bias_a = result[2] if use_attr_obj else None
-                bias_o = result[4] if use_attr_obj else None
-                if apply_bank_bias and (bank_warmup <= 0 or (E * num_batches + i + 1) > bank_warmup):
+                if bank_warmup <= 0 or (E * num_batches + i + 1) > bank_warmup:
                     res["mb_bias"] = bias_mb
-                    if bias_a is not None:
-                        res["mb_bias_a"] = bias_a
-                    if bias_o is not None:
-                        res["mb_bias_o"] = bias_o
-                # else: warmup — 只累积统计量，不施加偏置
-            loss_dict = criterion(res, batch, model)
-        t_fwd = time.perf_counter()
+        loss_dict = criterion(res, batch, model)
 
         if use_bank and (i + 1) % bank_sync_every == 0:
             # 跨卡同步充分统计量（增量式，不会重复计数）
             memory_bank.sync_stats()
 
-        # # 处理 loss
+        # 处理 loss
         total = loss_dict["total_loss"]
         total.backward()
-        t_bwd = time.perf_counter()
         optimizer.step()
         optimizer.zero_grad()
-        t_opt = time.perf_counter()
 
         with torch.no_grad():
             loss_names = sorted(loss_dict.keys())
@@ -147,16 +123,7 @@ def train_one_epoch(
                 gs = res.get("gate_stats", None)
                 if gs is not None and len(gs) >= 1:
                     g0 = gs[0]
-                    # Gate diagnostics (multi-round only)
-                    if len(gs) >= 2 and "gate_mean" in g0:
-                        g1 = gs[1]
-                        gate_info = (
-                            f"gate_r0=[μ:{g0['gate_mean']:.3f} σ:{g0['gate_std']:.3f} "
-                            f"z:{g0['gate_zero_frac']:.2f} Δ:{g0['delta_norm']:.3f}] "
-                            f"gate_r1=[μ:{g1['gate_mean']:.3f} σ:{g1['gate_std']:.3f} "
-                            f"z:{g1['gate_zero_frac']:.2f} Δ:{g1['delta_norm']:.3f}]"
-                        )
-                    # Per-layer score distribution (round 0 only)
+                    # Per-layer score distribution
                     n_layers = sum(1 for k in g0 if k.startswith("L") and k.endswith("_mean"))
                     if n_layers >= 2:
                         means = [f"{g0[f'L{li}_mean']:.3f}" for li in range(n_layers)]
@@ -170,11 +137,6 @@ def train_one_epoch(
                             f"min:{dyn_k['min']} max:{dyn_k['max']} "
                             f"degen:{dyn_k['degen']:.2f}]"
                         )
-
-                # Query fusion gate diagnostics (rounds==1 minimal model)
-                af_mean = res.get("ao_fusion_mean", None)
-                if af_mean is not None:
-                    gate_info += f" ao_fusion=[μ:{af_mean:.3f} σ:{res['ao_fusion_std']:.3f}]"
 
                 logger1.info(
                     f"E: [{E}] [{i}/{num_batches - 1}] "
@@ -216,7 +178,7 @@ def train_one_epoch(
     return avg_loss
 
 
-def _mb_layer_weights(scores, mask=None):
+def _mb_layer_weights(scores):
     """Per-layer attention mass, normalised across layers (S17).
 
     The bank scores every selected layer with equal weight, but the model's
@@ -226,14 +188,10 @@ def _mb_layer_weights(scores, mask=None):
 
     Args:
         scores: [B, L, n]  per-layer patch scores (higher = more relevant).
-        mask:   [B, L, n] or None.  If given, only masked patches contribute
-                (attention outside the key mask is exactly zero anyway).
 
     Returns:
         [B, L] float32, non-negative, rows summing to 1 (uniform if all zero).
     """
-    if mask is not None:
-        scores = scores * mask.to(scores.dtype)
     scores = scores.float()
     mass = scores.clamp_min(0.0).sum(dim=-1)          # [B, L]
     total = mass.sum(dim=-1, keepdim=True)
@@ -267,8 +225,8 @@ def _mb_patch_weights(scores):
     return w
 
 
-def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=None,
-                     gt_labels=None, update=True, return_attr_obj=False):
+def _mb_compute_bias(memory_bank, res, all_id_pair, cfg, logits_heads=None,
+                     gt_labels=None, update=True):
     """Compute the separate memory-bank bias for the pair logits.
 
     Order matters: the bias is computed from the statistics of the *previous*
@@ -279,25 +237,24 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
         gt_labels: optional ``(attr_label, obj_label)``.  When given, the bank
             is accumulated with the **ground-truth** labels instead of the
             model's pseudo-labels (training-time bank).
+        logits_heads: optional ``{"attr": logits, "obj": logits}`` used for
+            pseudo-labels when ``gt_labels`` is None (evaluation).
         update: if False, only query the bank and leave its statistics intact
             (evaluation against a bank built during training).
-        return_attr_obj: if True, also compute per-class attr/obj biases and
-            return them as positions 2-5 of the result tuple.
 
     Returns:
-        Always a 6-tuple ``(bias, pair_valid, bias_a, valid_a, bias_o, valid_o)``.
-        Positions 2-5 are ``None`` when ``return_attr_obj`` is False or the
-        model did not export per-layer data.
+        ``(bias, pair_valid)``; ``(None, None)`` when the model did not export
+        per-layer data.
     """
     per_layer_p = res.get("per_layer_patches")
     attr_sc = res.get("per_layer_attr_scores")
     obj_sc = res.get("per_layer_obj_scores")
     if per_layer_p is None or attr_sc is None or obj_sc is None:
-        return None, None, None, None, None, None
+        return None, None
 
     device = per_layer_p.device
     B, L, Np, D = per_layer_p.shape
-    K = min(int(cfg.get("memory_bank_topk", 10)), Np)
+    K = min(memory_bank.topk, Np)
     query_first = cfg.get("memory_bank_query_before_update", True)
     use_layer_w = bool(cfg.get("memory_bank_layer_weight", True))
     use_patch_w = bool(cfg.get("memory_bank_patch_weight", True))
@@ -350,9 +307,10 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
         attr_pred = logits_heads["attr"].argmax(dim=-1).detach()
         obj_pred = logits_heads["obj"].argmax(dim=-1).detach()
     else:
-        pair_pred = logits.argmax(dim=-1).detach()
-        attr_pred = all_id_pair[pair_pred, 0]
-        obj_pred = all_id_pair[pair_pred, 1]
+        raise ValueError(
+            "memory bank needs either gt_labels (training) or logits_heads "
+            "(evaluation) to label the accumulated patches"
+        )
 
     def _update():
         memory_bank.update_batch(
@@ -361,7 +319,7 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
         )
 
     def _bias():
-        out = memory_bank.compute_logit_biases(
+        return memory_bank.compute_logit_biases(
             attr_p, obj_p, all_id_pair,
             alpha=1.0,
             attr_layer_weights=attr_lw,
@@ -369,28 +327,17 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
             attr_patch_weights=attr_pw,
             obj_patch_weights=obj_pw,
             return_valid=True,
-            return_attr_obj=return_attr_obj,
         )
-        if return_attr_obj:
-            biases, pair_valid, bias_a, valid_a, bias_o, valid_o = out
-            return biases, pair_valid, bias_a, valid_a, bias_o, valid_o
-        return out
 
     if not update:
-        result = _bias()
-    elif query_first:
+        return _bias()
+    if query_first:
         result = _bias()
         _update()
     else:
         _update()
         result = _bias()
-
-    if return_attr_obj:
-        biases, pair_valid, bias_a, valid_a, bias_o, valid_o = result
-        biases = biases.to(logits.dtype) if logits is not None else biases
-        return biases, pair_valid, bias_a, valid_a, bias_o, valid_o
-    biases, pair_valid = result
-    return biases.to(logits.dtype) if logits is not None else biases, pair_valid, None, None, None, None
+    return result
 
 
 def evaluate(
@@ -436,7 +383,6 @@ def evaluate(
             layer_indices=list(cfg.layer_indices),
             refresh_every=cfg.get("memory_bank_refresh_every", 1),
             l2norm=cfg.get("memory_bank_l2norm", True),
-            score_mode=cfg.get("memory_bank_score_mode", "loglik"),
             row_zscore=cfg.get("memory_bank_row_zscore", True),
         )
         memory_bank = PatchMemoryBank(**bank_kwargs)
@@ -456,10 +402,10 @@ def evaluate(
 
         if rank == 0:
             logger2.info(
-                f"Memory bank config: alpha={cfg.get('memory_bank_alpha', 1.0)} "
+                f"Memory bank config: "
+                f"gate_scale={cfg.get('memory_bank_gate_scale', 0.1)} "
                 f"topk={bank_kwargs['topk']} "
                 f"eps={bank_kwargs['epsilon']} "
-                f"score_mode={bank_kwargs['score_mode']} "
                 f"l2norm={bank_kwargs['l2norm']} "
                 f"row_zscore={bank_kwargs['row_zscore']} "
                 f"layer_weight={cfg.get('memory_bank_layer_weight', True)} "
@@ -505,8 +451,8 @@ def evaluate(
                 # scalar bias over all unseen pairs; feeding it per-pair bank
                 # biases breaks the definition of that curve (P13), so the
                 # bank must never touch ``all_logits``.
-                bias_mb, pair_valid, _, _, _, _ = _mb_compute_bias(
-                    memory_bank, res, logits, all_id_pair, cfg,
+                bias_mb, pair_valid = _mb_compute_bias(
+                    memory_bank, res, all_id_pair, cfg,
                     logits_heads=logits_dict,
                     update=update_bank,
                 )
@@ -707,28 +653,29 @@ def evaluate(
             bias_mb = torch.cat(all_bias_mb, dim=0)
             valid_mb = torch.cat(all_valid_mb, dim=0).bool()
 
-            # S3: 固定扫一遍 alpha。bias 是按行 z-score 的，alpha=1 意味着
-            # “一个行内标准差”，对 logits（跨度约 1.4）来说通常仍偏大；
-            # 扫一遍能直接看出是“力度问题”还是“方向问题”。
-            alphas = list(cfg.get("memory_bank_alpha_sweep", [0.1, 0.3, 1.0]))
-            primary_alpha = float(cfg.get("memory_bank_alpha", 1.0))
-            if primary_alpha not in alphas:
-                alphas.append(primary_alpha)
+            # 融合方式必须与训练期一致：CORECriterion 用
+            #   logits *= 1 + gate_scale * tanh(bias)
+            # 因此这里也扫 gate_scale，而不是另一套加性 alpha。
+            gate_scales = list(cfg.get("memory_bank_gate_scale_sweep",
+                                       [0.02, 0.05, 0.1, 0.2, 0.4]))
+            primary_scale = float(cfg.get("memory_bank_gate_scale", 0.1))
+            if primary_scale not in gate_scales:
+                gate_scales.append(primary_scale)
 
             rows = []
             stats_at = {}
-            for a in alphas:
+            for g in gate_scales:
                 s_mb = evaluator(
-                    all_logits + a * bias_mb, all_gt,
+                    all_logits * (1.0 + g * torch.tanh(bias_mb)), all_gt,
                     all_logits_a, all_logits_o,
                     all_logits_c_head, all_logits_pair,
                 )
-                stats_at[a] = s_mb
+                stats_at[g] = s_mb
                 rows.append(
-                    f"    {a:>6.2f}{s_mb['AUC']:>10.4f}{s_mb['Seen']:>10.4f}"
+                    f"    {g:>6.2f}{s_mb['AUC']:>10.4f}{s_mb['Seen']:>10.4f}"
                     f"{s_mb['Unseen']:>10.4f}{s_mb['HM']:>10.4f}"
                 )
-            stats_mb = stats_at[primary_alpha]
+            stats_mb = stats_at[primary_scale]
 
             # S3 (诊断): bank 自己当分类器时到底对不对？
             # 只保留 close-world 且 bank 有统计量的 pair，与模型在同一子集上
@@ -758,9 +705,9 @@ def evaluate(
                 f"    bias |max| (rank0, max over batches): {mb_bias_max:.4f}\n"
                 f"    raw:   AUC {stats['AUC']:.4f}  Seen {stats['Seen']:.4f}  "
                 f"Unseen {stats['Unseen']:.4f}  HM {stats['HM']:.4f}\n"
-                f"    {'alpha':>6}{'AUC':>10}{'Seen':>10}{'Unseen':>10}{'HM':>10}\n"
+                f"    {'gate':>6}{'AUC':>10}{'Seen':>10}{'Unseen':>10}{'HM':>10}\n"
                 + "\n".join(rows) + "\n"
-                f"    delta@alpha={primary_alpha:g}: AUC {_delta('AUC'):+.4f}  "
+                f"    delta@gate={primary_scale:g}: AUC {_delta('AUC'):+.4f}  "
                 f"Seen {_delta('Seen'):+.4f}  Unseen {_delta('Unseen'):+.4f}  "
                 f"HM {_delta('HM'):+.4f}\n"
                 f"    bank-only top1: all {bank_all:.4f} (model {model_all:.4f})  "
@@ -773,13 +720,13 @@ def evaluate(
                 "(return_mb_data) — bank readout skipped"
             )
 
-        # --- SparsePatchSelector 可视化：最后一个样本 ---
+        # --- Sparse patch 可视化：最后一个样本 ---
         if last_batch is not None and last_res is not None:
             patch_masks = last_res.get("patch_masks", None)
             if patch_masks is not None:
                 # 取最后一个样本
                 image_tensor = last_batch["image"][-1]            # [3, 224, 224]
-                mask = patch_masks[-1].cpu()                      # [rounds, 294]
+                mask = patch_masks[-1].cpu()                      # [1, 294]
                 attr_id = last_batch["attr_label"][-1].item()
                 obj_id  = last_batch["obj_label"][-1].item()
                 vocab = evaluator.data.vocab
@@ -789,7 +736,6 @@ def evaluate(
                     get_viz_path(cfg.output_dir, "vis_sparse_patches"),
                     f"{datetime.now().strftime('%Y%m%d_%H%M')}_{epoch_label}.png",
                 )
-                # Stage 1 (ratio=1.0) 时 mask 全选无信息量，score 热力图是关键
                 r0_scores = last_res.get("selector_scores", None)
                 if r0_scores is not None:
                     r0_scores = r0_scores[-1].cpu()  # [N] 最后一个样本
@@ -798,7 +744,7 @@ def evaluate(
                 attn_a = last_res.get("attn_a", None)
                 attn_weights = None
                 if attn_a is not None:
-                    # [B, n_heads, 1, k] → mean heads → [B, 1, k] → [k]
+                    # [B, n_heads, 1, N] → mean heads → [B, 1, N] → [N]
                     attn_weights = attn_a[-1].mean(dim=0).squeeze().cpu().float().numpy()
 
                 visualize_sparse_patches(

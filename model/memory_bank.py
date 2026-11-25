@@ -14,16 +14,11 @@ Port of ``feat/memory-bank-separate-core`` onto ``core_scheme3_gqa_twostage``,
 then revised (v2) according to the plan in
 ``docs/memory_bank_branch_analysis.md``:
 
-  S6   ``score_mode`` selects how a class is scored:
+  S6   Classes are scored with the linear LDA form
 
-         "loglik"   -0.5 * d^2          chi-square log-likelihood (default)
-         "lda"       x^T A mu - 0.5 mu^T A mu
-                                        linear (dot-product) form; identical
-                                        to "loglik" up to a per-row constant
-                                        -0.5 x^T A x, so ranking is preserved
-         "distance"  d = sqrt(d^2)      legacy behaviour
+         s = x^T A mu - 0.5 mu^T A mu
 
-       "loglik" / "lda" are the principled ones: they put the bank on a
+       (A = shared covariance inverse).  It puts the bank on a
        log-probability scale, so adding it to ``cos(z, t) / temperature`` is
        a Bayesian fusion of two log-likelihoods instead of adding an
        unbounded, unitless distance.
@@ -40,6 +35,10 @@ then revised (v2) according to the plan in
 
   S8   Optional L2 normalisation of patch descriptors on both write and
        query, matching the ``F.normalize`` inside ``vocab_logits``.
+
+  S6   Only the LDA scoring path is kept: it feeds the shared-covariance
+       whitened means (``M = mu A``, ``q = diag(mu A mu^T)``) directly, so no
+       full ``cov_inv`` matrix needs to be retained at inference time.
 
   S17  Optional per-layer weights (attention mass of the selected patches),
        instead of giving all 12 layers an equal share.  The model's own
@@ -60,9 +59,6 @@ from typing import Dict, List, Optional
 
 import torch
 import torch.distributed as dist
-import torch.nn.functional as F
-
-_SCORE_MODES = ("loglik", "lda", "distance")
 
 
 class PatchMemoryBank:
@@ -79,7 +75,6 @@ class PatchMemoryBank:
         layer_indices: Optional[List[int]] = None,
         refresh_every: int = 1,
         l2norm: bool = True,
-        score_mode: str = "loglik",
         row_zscore: bool = True,
     ):
         self.dim = int(dim)
@@ -94,11 +89,6 @@ class PatchMemoryBank:
         self.refresh_every = max(1, int(refresh_every))
         self.l2norm = bool(l2norm)
         self.row_zscore = bool(row_zscore)
-        if score_mode not in _SCORE_MODES:
-            raise ValueError(
-                f"score_mode must be one of {_SCORE_MODES}, got {score_mode!r}"
-            )
-        self.score_mode = str(score_mode)
         self.device: Optional[torch.device] = None
         self.reset()
 
@@ -140,7 +130,6 @@ class PatchMemoryBank:
         }
 
         # Derived quantities (rebuilt by refresh()).
-        self.cov_inv: Dict[int, torch.Tensor] = {}
         # whiten[l][key] = (M, q, valid)
         #   M = mu @ A            [C, D]
         #   q = diag(mu A mu^T)   [C]
@@ -157,7 +146,6 @@ class PatchMemoryBank:
             for key in ("attr", "obj"):
                 self.class_N[l][key] = self.class_N[l][key].to(device)
                 self.class_sum[l][key] = self.class_sum[l][key].to(device)
-        self.cov_inv = {l: v.to(device) for l, v in self.cov_inv.items()}
         self.whiten = {
             l: {
                 key: tuple(t.to(device) for t in entry)
@@ -259,14 +247,13 @@ class PatchMemoryBank:
 
     @torch.no_grad()
     def refresh(self):
-        """Rebuild covariance inverses and whitened class means."""
+        """Rebuild whitened class means (M = mu A, q = mu A mu^T)."""
         if not self._dirty:
             return
         eye = None
         for l in range(self.n_layers):
             N = float(self.global_N[l].item())
             if N < 2:
-                self.cov_inv.pop(l, None)
                 self.whiten.pop(l, None)
                 continue
 
@@ -294,10 +281,8 @@ class PatchMemoryBank:
             evals = evals.clamp_min(ridge)
             A = (evecs * evals.reciprocal().unsqueeze(0)) @ evecs.t()
             if not torch.isfinite(A).all():
-                self.cov_inv.pop(l, None)
                 self.whiten.pop(l, None)
                 continue
-            self.cov_inv[l] = A
 
             entry = {}
             for key in ("attr", "obj"):
@@ -311,11 +296,6 @@ class PatchMemoryBank:
             self.whiten[l] = entry
 
         self._dirty = False
-
-    def _sync_tensor_keys(self) -> List[str]:
-        keys = ["global_N", "global_sum", "global_sum_sq",
-                "class_N_attr", "class_sum_attr", "class_N_obj", "class_sum_obj"]
-        return keys
 
     def _flat_stats(self) -> Dict[str, torch.Tensor]:
         """Flatten every sufficient statistic into a dict of tensors."""
@@ -393,13 +373,17 @@ class PatchMemoryBank:
                                (S18).  None -> uniform mean over the K patches.
 
         Returns:
-            score: [B, C]  d^2 / log-likelihood score / linear LDA score,
-                           depending on ``score_mode``.  Zero for classes
-                           without samples.
+            score: [B, C]  linear LDA score x^T A mu - 0.5 mu^T A mu.
+                           Zero for classes without samples.
             valid: [C]     bool, class has at least one sample.
         """
         B = per_layer_patches.shape[0]
         device = per_layer_patches.device
+        # A bank restored from a checkpoint (or built on CPU) still holds CPU
+        # statistics; migrate them on the first query.  ``update_batch`` does
+        # this too, but the query-only path (eval against a loaded bank) never
+        # goes through it.
+        self._ensure_device(device)
         n_classes = self.n_attrs if bank_key == "attr" else self.n_objs
 
         acc = torch.zeros(B, n_classes, device=device, dtype=torch.float32)
@@ -409,22 +393,17 @@ class PatchMemoryBank:
         L = min(per_layer_patches.shape[1], self.n_layers)
         for l in range(L):
             entry = self.whiten.get(l)
-            A = self.cov_inv.get(l)
-            if entry is None or A is None or bank_key not in entry:
+            if entry is None or bank_key not in entry:
                 continue
             M, q, class_valid = entry[bank_key]
 
             # S8: query descriptors must live in the same space as the ones
             # stored by ``update_batch`` (both go through ``_prep``).
             x = self._prep(per_layer_patches[:, l])  # [B, K, D]
+            #
+            # S6: LDA score  s = x^T A mu - 0.5 mu^T A mu  (higher = better).
             xM = x @ M.t()                            # [B, K, C]
-
-            if self.score_mode == "lda":
-                # x^T A mu - 0.5 mu^T A mu  (higher = better)
-                s = xM - 0.5 * q.view(1, 1, -1)
-            else:
-                xAx = ((x @ A) * x).sum(dim=-1)       # [B, K]
-                s = xAx.unsqueeze(-1) - 2.0 * xM + q.view(1, 1, -1)  # d^2
+            s = xM - 0.5 * q.view(1, 1, -1)
 
             # S18: attention-weighted mean over the selected patches
             if patch_weights is not None:
@@ -443,8 +422,6 @@ class PatchMemoryBank:
             valid = torch.maximum(valid, class_valid.float())
 
         acc = acc / w_sum.clamp_min(1e-6).unsqueeze(-1)
-        if self.score_mode != "lda":
-            acc = acc.clamp_min(0.0)
         acc = acc * valid.unsqueeze(0)
         return acc, valid > 0
 
@@ -464,13 +441,10 @@ class PatchMemoryBank:
     ) -> torch.Tensor:
         """Additive pair-logit bias built from the per-class bank scores.
 
-        ``score_mode`` decides what is added:
+        The LDA score is already "higher = better", so
 
-            "loglik"    bias = alpha * zscore(-0.5 * (d2_a + d2_o))
-            "lda"       bias = alpha * zscore(      s_a +  s_o )
-            "distance"  bias = alpha * zscore(-(d_a + d_o))
+            bias = alpha * zscore(s_a + s_o)
 
-        (the sign is folded into ``zscore`` so that larger is always better).
         Classes without samples receive the row mean, i.e. exactly zero after
         z-scoring - not the large positive reward that ``-alpha * d * valid``
         used to hand them.
@@ -483,8 +457,6 @@ class PatchMemoryBank:
         n_pairs = all_id_pair.shape[0]
         n_attrs, n_objs = self.n_attrs, self.n_objs
         zero = torch.zeros(B, n_pairs, device=device, dtype=torch.float32)
-        zero_a = torch.zeros(B, n_attrs, device=device, dtype=torch.float32)
-        zero_o = torch.zeros(B, n_objs, device=device, dtype=torch.float32)
         zero_a = torch.zeros(B, n_attrs, device=device, dtype=torch.float32)
         zero_o = torch.zeros(B, n_objs, device=device, dtype=torch.float32)
         if not self.built or not self.whiten:
@@ -514,13 +486,8 @@ class PatchMemoryBank:
         s_pair = s_a[:, aids] + s_o[:, oids]          # [B, P]
         valid = (valid_a[aids] & valid_o[oids])       # [P]
 
-        # Sign: for d / d^2 smaller is better; for the LDA score larger is.
-        if self.score_mode == "lda":
-            b = s_pair
-        elif self.score_mode == "loglik":
-            b = -0.5 * s_pair
-        else:                                          # "distance"
-            b = -torch.sqrt(s_pair.clamp_min(0.0))
+        # LDA scores are higher = better; no sign flip needed.
+        b = s_pair
 
         if self.row_zscore:
             b = self._row_zscore(b, valid.to(b.dtype))
@@ -530,13 +497,7 @@ class PatchMemoryBank:
 
         # --- per-class attr / obj bias (used when added to la / lo) ----
         if return_attr_obj:
-            if self.score_mode == "lda":
-                b_a, b_o = s_a, s_o
-            elif self.score_mode == "loglik":
-                b_a, b_o = -0.5 * s_a, -0.5 * s_o
-            else:  # "distance"
-                b_a = -torch.sqrt(s_a.clamp_min(0.0))
-                b_o = -torch.sqrt(s_o.clamp_min(0.0))
+            b_a, b_o = s_a, s_o
             if self.row_zscore:
                 b_a = self._row_zscore(b_a, valid_a.to(b_a.dtype))
                 b_o = self._row_zscore(b_o, valid_o.to(b_o.dtype))
@@ -583,7 +544,6 @@ class PatchMemoryBank:
             epsilon=self.epsilon,
             topk=self.topk,
             l2norm=self.l2norm,
-            score_mode=self.score_mode,
             row_zscore=self.row_zscore,
         )
         if self.layer_indices is not None:
@@ -604,7 +564,6 @@ class PatchMemoryBank:
             # Statistics are only comparable if they were built in the same
             # feature space / scoring convention.
             self.l2norm = bool(meta.get("l2norm", self.l2norm))
-            self.score_mode = str(meta.get("score_mode", self.score_mode))
             self.row_zscore = bool(meta.get("row_zscore", self.row_zscore))
 
         ckpt_layers = d.get("_layer_indices")
@@ -628,7 +587,6 @@ class PatchMemoryBank:
                 self.class_N[l][key] = d[f"class_N_{l}_{key}"].float()
                 self.class_sum[l][key] = d[f"class_sum_{l}_{key}"].float()
 
-        self.cov_inv = {}
         self.whiten = {}
         self.built = True
         self._dirty = True
@@ -647,8 +605,7 @@ class PatchMemoryBank:
         return (
             f"PatchMemoryBank(separate) topk={self.topk} "
             f"eps={self.epsilon} refresh={self.refresh_every} "
-            f"l2norm={self.l2norm} score_mode={self.score_mode} "
-            f"row_zscore={self.row_zscore}\n"
+            f"l2norm={self.l2norm} row_zscore={self.row_zscore}\n"
             f"  patches: {n_patches}  layers ready: {ready}/{self.n_layers}\n"
             f"  attrs: {n_a}/{self.n_attrs}  objs: {n_o}/{self.n_objs}"
         )
