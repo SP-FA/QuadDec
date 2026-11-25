@@ -179,7 +179,8 @@ class PatchMemoryBank:
         """Detach, cast and optionally L2-normalise patch descriptors."""
         x = x.detach().float()
         if self.l2norm:
-            x = F.normalize(x, dim=-1)
+            norm = x.norm(dim=-1, keepdim=True)
+            x = torch.where(norm > 1e-12, x / norm, torch.zeros_like(x))
         return x
 
     @torch.no_grad()
@@ -189,11 +190,14 @@ class PatchMemoryBank:
         obj_patches: torch.Tensor,    # [B, L, K, D]
         attr_labels: torch.Tensor,    # [B]
         obj_labels: torch.Tensor,     # [B]
+        attr_mask: Optional[torch.Tensor] = None,  # [B, L, K] bool
+        obj_mask: Optional[torch.Tensor] = None,   # [B, L, K] bool
     ):
         """Accumulate one batch of selected patches.
 
         ``attr_labels`` / ``obj_labels`` are pseudo-labels (the attribute /
-        object head argmax).
+        object head argmax).  ``attr_mask`` / ``obj_mask`` optionally mark
+        valid patch positions (False = dummy, contributes nothing).
         """
         B, L, K, D = attr_patches.shape
         if D != self.dim:
@@ -208,19 +212,41 @@ class PatchMemoryBank:
         aid = attr_labels.to(device=device, dtype=torch.long)
         oid = obj_labels.to(device=device, dtype=torch.long)
 
+        # Apply mask: zero out dummy patches so they don't affect sums
+        if attr_mask is not None:
+            a = a * attr_mask.to(a.dtype).unsqueeze(-1)
+            a_cnt = attr_mask.to(a.dtype).sum(dim=2)      # [B, L]
+        else:
+            a_cnt = a.new_full((B, L), float(K))
+        if obj_mask is not None:
+            o = o * obj_mask.to(o.dtype).unsqueeze(-1)
+            o_cnt = obj_mask.to(o.dtype).sum(dim=2)       # [B, L]
+        else:
+            o_cnt = o.new_full((B, L), float(K))
+
         a_sum = a.sum(dim=2)  # [B, L, D]
         o_sum = o.sum(dim=2)  # [B, L, D]
-        per_sample = a.new_full((B,), float(K))
 
         for l in range(min(L, self.n_layers)):
             self.class_sum[l]["attr"].index_add_(0, aid, a_sum[:, l])
-            self.class_N[l]["attr"].index_add_(0, aid, per_sample)
+            self.class_N[l]["attr"].index_add_(0, aid, a_cnt[:, l])
             self.class_sum[l]["obj"].index_add_(0, oid, o_sum[:, l])
-            self.class_N[l]["obj"].index_add_(0, oid, per_sample)
+            self.class_N[l]["obj"].index_add_(0, oid, o_cnt[:, l])
 
-            all_p = torch.cat(
-                [a[:, l].reshape(-1, D), o[:, l].reshape(-1, D)], dim=0
-            )  # [2*B*K, D]
+            # Global stats: only count non-dummy patches
+            am = a[:, l].reshape(-1, D)
+            om = o[:, l].reshape(-1, D)
+            # Non-zero rows are valid patches (zero rows are dummies)
+            a_valid = (am.abs().sum(dim=-1) > 1e-12) if (attr_mask is not None) else None
+            o_valid = (om.abs().sum(dim=-1) > 1e-12) if (obj_mask is not None) else None
+            if a_valid is not None and o_valid is not None:
+                all_p = torch.cat([am[a_valid], om[o_valid]], dim=0)
+            elif a_valid is not None:
+                all_p = torch.cat([am[a_valid], om], dim=0)
+            elif o_valid is not None:
+                all_p = torch.cat([am, om[o_valid]], dim=0)
+            else:
+                all_p = torch.cat([am, om], dim=0)
             self.global_N[l] += all_p.shape[0]
             self.global_sum[l] += all_p.sum(dim=0)
             self.global_sum_sq[l] += all_p.t() @ all_p

@@ -313,15 +313,25 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
     all_id_pair = all_id_pair.to(device=device, dtype=torch.long)
 
     def _topk(sc):
-        """Top-K (score, patch) pairs, restricted to mask-selected patches."""
+        """Top-K (score, patch) pairs, restricted to mask-selected patches.
+
+        Returns (scores, patches, valid_mask):
+            scores:      [B, L, K]  dummy positions have -inf
+            patches:     [B, L, K, D]  dummy positions are zeroed
+            valid_mask:  [B, L, K] bool, False = dummy
+        """
         if sel_mask is not None:
             sc = sc.masked_fill(~sel_mask, float("-inf"))
         w, idx = sc.topk(K, dim=-1)                        # [B, L, K]
+        valid = w.isfinite()
         idx_e = idx.unsqueeze(-1).expand(-1, -1, -1, D)
-        return w, per_layer_p.gather(2, idx_e)             # [B,L,K], [B,L,K,D]
+        patches = per_layer_p.gather(2, idx_e)              # [B, L, K, D]
+        # Zero out dummy patches so they don't affect bank sums
+        patches = patches * valid.to(patches.dtype).unsqueeze(-1)
+        return w, patches, valid
 
-    attr_topw, attr_p = _topk(attr_sc)
-    obj_topw, obj_p = _topk(obj_sc)
+    attr_topw, attr_p, attr_vm = _topk(attr_sc)
+    obj_topw, obj_p, obj_vm = _topk(obj_sc)
 
     attr_lw = _mb_layer_weights(attr_sc) if use_layer_w else None
     obj_lw = _mb_layer_weights(obj_sc) if use_layer_w else None
@@ -345,7 +355,10 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
         obj_pred = all_id_pair[pair_pred, 1]
 
     def _update():
-        memory_bank.update_batch(attr_p, obj_p, attr_pred, obj_pred)
+        memory_bank.update_batch(
+            attr_p, obj_p, attr_pred, obj_pred,
+            attr_mask=attr_vm, obj_mask=obj_vm,
+        )
 
     def _bias():
         out = memory_bank.compute_logit_biases(
