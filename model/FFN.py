@@ -21,56 +21,44 @@ class AddNorm(nn.Module):
 
 
 class FeedForwardNetwork(nn.Module):
+    """Two-layer MLP; residual/add-norm is applied by the caller (AddNorm)."""
     def __init__(self, dim, dim_ffn, dropout=0.1, activation="relu"):
         super().__init__()
         self.linear1 = nn.Linear(dim, dim_ffn)
         self.activation = _get_activation(activation)
         self.dropout = nn.Dropout(dropout)
         self.linear2 = nn.Linear(dim_ffn, dim)
-        self.add_norm = AddNorm(dim, dropout)
-    
+
     def forward(self, x):
         with autocast(device_type="cuda", enabled=False):
-            x2 = self.activation(self.linear1(x))
-            x2 = self.dropout(x2)
-            x2 = self.linear2(x2)
-        x = self.add_norm(x, x2)
+            x = self.activation(self.linear1(x))
+            x = self.dropout(x)
+            x = self.linear2(x)
         return x
 
 
 class PredictHead(nn.Module):
-    def __init__(self, dim):
+    def __init__(self, dim, hidden_mult=2, dropout=0.2):
         super().__init__()
-        self.linear1 = nn.Linear(dim, dim)
-        self.linear2 = nn.Linear(dim, dim)
+        hidden = dim * hidden_mult
+        self.linear1 = nn.Linear(dim, hidden)
+        self.linear2 = nn.Linear(hidden, dim)
         self.relu = nn.ReLU()
-        self.norm = nn.LayerNorm(dim)
+        self.norm = nn.BatchNorm1d(hidden)
+        self.drop = nn.Dropout(p=dropout)
 
-        self.pool = nn.Sequential(
-            nn.Linear(dim, dim),
-            nn.Tanh(),
-            nn.Linear(dim, 1)
-        )
-    
     def forward(self, x):
         """
         Args:
             x (torch.tensor): [B, N, C] 或 [B, C]
 
         Returns:
-            torch.tensor: [B, 1, C]
+            torch.tensor: [B, C]
         """
-        if x.dim() == 2: x = x.unsqueeze(1)
-        N = x.shape[1]
-
-        x = self.relu(self.linear1(x))
-        x = self.norm(x)
+        x = self.linear1(x)
+        x = self.relu(self.norm(x))
+        x = self.drop(x)
         x = self.linear2(x)
-
-        if N != 1:
-            scores = self.pool(x)
-            w = F.softmax(scores, dim=1)
-            x = torch.sum(w * x, dim=1, keepdim=True)
         return x
 
 

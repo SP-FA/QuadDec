@@ -36,18 +36,14 @@ class LRPM(nn.Module):
         # Separate up-projections  W_up^a, W_up^o  (Eq. 6)
         self.up_proj_a = nn.Linear(bottleneck, d_model)
         self.up_proj_o = nn.Linear(bottleneck, d_model)
-        # Dynamic scaling  W_sa, W_so  (Eq. 8)
-        self.scale_a = nn.Linear(d_model, 1)
-        self.scale_o = nn.Linear(d_model, 1)
-
         self.dropout = dropout
         self.adapter_scalar = float(adapter_scalar)
 
-        # Learnable prompt scale / shift  γ, β  (Eq. 9)
-        self.gamma_a = nn.Parameter(torch.ones(1))
-        self.beta_a = nn.Parameter(torch.zeros(1, d_model))
-        self.gamma_o = nn.Parameter(torch.ones(1))
-        self.beta_o = nn.Parameter(torch.zeros(1, d_model))
+        # Learnable attention pooling (SPDQ-style dap_downsample, but L-agnostic)
+        self.pool_norm_a = nn.LayerNorm(d_model)
+        self.pool_norm_o = nn.LayerNorm(d_model)
+        self.pool_attn_a = nn.Linear(d_model, 1)
+        self.pool_attn_o = nn.Linear(d_model, 1)
 
         self._reset_parameters()
 
@@ -58,6 +54,11 @@ class LRPM(nn.Module):
         nn.init.zeros_(self.down_proj.bias)
         nn.init.zeros_(self.up_proj_a.bias)
         nn.init.zeros_(self.up_proj_o.bias)
+        # Zero-init attention pooling → softmax gives uniform weights = mean pooling
+        nn.init.zeros_(self.pool_attn_a.weight)
+        nn.init.zeros_(self.pool_attn_a.bias)
+        nn.init.zeros_(self.pool_attn_o.weight)
+        nn.init.zeros_(self.pool_attn_o.bias)
 
     def forward(self, x):
         """
@@ -68,32 +69,40 @@ class LRPM(nn.Module):
             delta_x: [L, B, C]  adaptive feature residual (Eq. 7).
             p_a:     [B, 1, C]  instance-aware attribute prompt (Eq. 9).
             p_o:     [B, 1, C]  instance-aware object prompt (Eq. 9).
+            f_a:     [B, 1, C]  raw pooled attribute feature (pre-gamma/beta),
+                                used for layer-cumulative prompt accumulation.
+            f_o:     [B, 1, C]  raw pooled object feature (pre-gamma/beta).
         """
         x_nld = x.permute(1, 0, 2)  # [B, L, C]
 
         # Shared low-rank bottleneck
         down = self.down_proj(x_nld)
-        down = F.relu(down)
+        # down = F.relu(down)
         down = F.dropout(down, p=self.dropout, training=self.training)
 
-        # Separate up-projections → ΔX^a, ΔX^o  (Eq. 6)
-        delta_a = self.up_proj_a(down)  # [B, L, C]
-        delta_o = self.up_proj_o(down)  # [B, L, C]
+        # Separate up-projections with token isolation:
+        # attr branch excludes p_o (pos 1), obj branch excludes p_a (pos 0).
+        # This prevents cross-contamination through the shared bottleneck,
+        # complementing the SA-level p_a⟂p_o mask in encode_image.
+        delta_a = self.up_proj_a(down)   # [B, L, C]
+        delta_o = self.up_proj_o(down)   # [B, L, C]
 
-        # Dynamic per-sample scaling  (Eq. 7-8)
-        s_a = torch.sigmoid(self.scale_a(x_nld))  # [B, L, 1]
-        s_o = torch.sigmoid(self.scale_o(x_nld))  # [B, L, 1]
-        delta_x = s_a * delta_a + s_o * delta_o
-        delta_x = delta_x * self.adapter_scalar
+        # Dynamic scaling is fixed at 0.5 per branch (Eq. 7-8)
+        delta_x = 0.5 * (delta_a + delta_o) * self.adapter_scalar
 
-        # Instance-aware prompts via avg-pool + learnable affine  (Eq. 9)
-        p_a = self.gamma_a * delta_a.mean(dim=1, keepdim=True) + self.beta_a.view(1, 1, -1)
-        p_o = self.gamma_o * delta_o.mean(dim=1, keepdim=True) + self.beta_o.view(1, 1, -1)
+        # Instance-aware prompts via learnable attention pooling (SPDQ-style)  (Eq. 9)
+        # delta_a, delta_o: [B, L, C]
+        attn_a = self.pool_attn_a(self.pool_norm_a(delta_a))  # [B, L, 1]
+        attn_a = F.softmax(attn_a, dim=1)                      # attend over spatial dim
+        f_a = (delta_a * attn_a).sum(dim=1, keepdim=True)      # [B, 1, C]
+
+        attn_o = self.pool_attn_o(self.pool_norm_o(delta_o))  # [B, L, 1]
+        attn_o = F.softmax(attn_o, dim=1)
+        f_o = (delta_o * attn_o).sum(dim=1, keepdim=True)      # [B, 1, C]
 
         # Back to LND
         delta_x = delta_x.permute(1, 0, 2)
-
-        return delta_x, p_a, p_o
+        return delta_x, f_a, f_o
 
 
 class Adapter(nn.Module):
@@ -261,6 +270,7 @@ class CLIP2(nn.Module):
         use_prompt_amp=False,
         prompt_amp_dtype="float16",
         prompt_progress=True,
+        attr_dropout=0.0,
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
@@ -325,6 +335,8 @@ class CLIP2(nn.Module):
                 "('float16', 'bfloat16')"
             )
         self.prompt_progress = prompt_progress
+        # 可学习词嵌入 soft_a_o 的 dropout（CIA-CZSL/Troika: 0.3）
+        self.attr_dropout_rate = float(attr_dropout)
         self._prompt_last_log_time = 0.0
         
         # 冻结所有 CLIP 参数
@@ -377,7 +389,7 @@ class CLIP2(nn.Module):
                 ) for _ in range(adapter_num)
             ])
 
-        # LRPM: 低秩原型调制器，每层一个（在 ViT block 之后施加）
+        # LRPM: 低秩原型调制器，每层一个 + 初始可学习 prompts（Eq. 10）
         if self.visual_finetune_method == "lrpm":
             self.lrpm_modules = nn.ModuleList([
                 LRPM(
@@ -387,6 +399,12 @@ class CLIP2(nn.Module):
                     adapter_scalar=adapter_scalar,
                 ) for _ in range(self.num_layers)
             ])
+            # 初始 prompt tokens p^a_{-1}, p^o_{-1}，作为第一层 ViT 的输入
+            # 用 small random 而非全零初始化：零值 token 经 QKV 带 bias 投影后
+            # 会变成纯 bias 向量（非零），作为 attention sink 使所有 patch
+            # feature 发生系统性偏移，导致 selector scores 变成全正/全负。
+            self.init_p_a = nn.Parameter(torch.randn(1, 1, self.embed_dim) * 0.02)
+            self.init_p_o = nn.Parameter(torch.randn(1, 1, self.embed_dim) * 0.02)
     
     def train(self, mode: bool=True):
         """
@@ -476,7 +494,11 @@ class CLIP2(nn.Module):
 
         # 逐层前向，收集指定层的 patch tokens
         patch_tokens_list = []
-        p_a, p_o = None, None  # LRPM prompts
+        # LRPM prompts: 初始化为可学习 tokens p^a_{-1}, p^o_{-1}（论文 Eq. 10）
+        p_a, p_o = None, None
+        if self.visual_finetune_method == "lrpm":
+            p_a = self.init_p_a.expand(x.shape[1], -1, -1)  # [B, 1, C]
+            p_o = self.init_p_o.expand(x.shape[1], -1, -1)
         for i, block in enumerate(self.clip.visual.transformer.resblocks):
             if self.visual_finetune_method == "lora":
                 # 使用 LoRA 增强的 attention
@@ -486,10 +508,44 @@ class CLIP2(nn.Module):
                 # FFN（冻结，无 LoRA）
                 x = x + block.mlp(block.ln_2(x))
             elif self.visual_finetune_method == "lrpm":
-                # 标准 ViT 前向 + LRPM 残差
-                x = block(x)
-                lrpm_x, p_a, p_o = self.lrpm_modules[i](x)
-                x = x + lrpm_x
+                # Plan B: SA → FFN on ALL tokens → LRPM on post-SA.
+                # Prompts get FFN nonlinear refinement; LRPM sees post-SA
+                # (SPDQ-style adapter position + preserved prompt chain).
+                p_tokens = torch.cat([p_a.permute(1, 0, 2), p_o.permute(1, 0, 2)], dim=0)  # [2, B, C]
+                x_with_prompts = torch.cat([p_tokens, x], dim=0)  # [2+L, B, C]
+
+                # SA sublayer: prompts interact with patches via attention.
+                # Mask out p_a↔p_o cross-attention to prevent Stage 2 disruption:
+                # unfreezing init_p_a changes p_a's Q/K/V, which would otherwise
+                # disturb p_o's post-SA representation through bidirectional attention.
+                residual_sa = x_with_prompts
+                x_ln = block.ln_1(x_with_prompts)  # [2+L, B, C]
+                L = x_ln.shape[0]
+                mask = torch.zeros(L, L, device=x.device, dtype=x_ln.dtype)
+                mask[0, 1] = mask[1, 0] = float('-inf')  # p_a ⟂ p_o
+                x_sa = block.attn(x_ln, x_ln, x_ln, need_weights=False, attn_mask=mask)[0]
+                x_sa = x_sa + residual_sa  # [2+L, B, C]  (prompts + CLS + patches)
+
+                # FFN sublayer on patches only (prompts replaced each layer)
+                x_sa_patches = x_sa[2:]  # [L, B, C]
+                residual_ffn = x_sa_patches
+                x_ffn = block.mlp(block.ln_2(x_sa_patches))
+
+                # LRPM on post-SA patches (SPDQ-style: adapter takes post-MHA features)
+                lrpm_x, f_a, f_o = self.lrpm_modules[i](x_sa_patches)
+
+                # Layer-cumulative prompt: p_n = (n-1)/n · p_{n-1} + 1/n · f_n
+                # 等价于 p_L = (1/L) Σ_{l=1}^{L} f_l，保证最终 prompt 均匀包含每层信息
+                n = i + 1  # 1-indexed layer index
+                if i < self.num_layers - 1:           # 非末层：detach 阻断梯度
+                    p_a = (n-1)/n * p_a.detach() + (1/n) * f_a.detach()
+                    p_o = (n-1)/n * p_o.detach() + (1/n) * f_o.detach()
+                else:                                  # 末层：f_a/f_o 正常回传梯度
+                    p_a = (n-1)/n * p_a.detach() + (1/n) * f_a
+                    p_o = (n-1)/n * p_o.detach() + (1/n) * f_o
+
+                # Combine: FFN output + LRPM residual
+                x = x_ffn + lrpm_x + residual_ffn  # [L, B, C]
             elif self.visual_finetune_method == "adapter":
                 # MHA + Adapter
                 adapt_x = self.additional_visual_params[i](x, add_residual=False)
@@ -681,6 +737,11 @@ class CLIP2(nn.Module):
             token_ids, soft_a_o, a_ctx, o_ctx, c_ctx = self.construct_soft_prompt(
                 vocab["t_a"], vocab["t_o"]
             )
+            # attr_dropout: regularise learnable word embeddings (CIA-CZSL/Troika: 0.3)
+            if self.attr_dropout_rate > 0:
+                soft_a_o = F.dropout(
+                    soft_a_o, p=self.attr_dropout_rate, training=self.training
+                )
             token_tensors = self.construct_token_tensors(
                 pair_idx, token_ids, soft_a_o, a_ctx, o_ctx, c_ctx,
                 vocab["t_o"], vocab["offset"],

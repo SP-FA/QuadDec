@@ -46,7 +46,7 @@ class ConditionalEvidenceBlock(nn.Module):
             nn.Linear(dim, dim)
         )
 
-    def forward(self, patches, o_query, a_query, c_query, return_attention=False):
+    def forward(self, patches, o_query, a_query, c_query):
         x_o, attn_o = self.cross_attn_o(o_query, patches, patches)
         o_query = self.ffn_o(self.add_norm_o(o_query, x_o))
 
@@ -61,17 +61,6 @@ class ConditionalEvidenceBlock(nn.Module):
         x_c, attn_c = self.cross_attn_c(conditioned_c, patches, patches)
         c_query = self.ffn_c(self.add_norm_c(conditioned_c, x_c))
 
-        if return_attention:
-            return (
-                o_query,
-                a_query,
-                c_query,
-                {
-                    "object": attn_o,
-                    "attribute": attn_a,
-                    "interaction": attn_c,
-                },
-            )
         return o_query, a_query, c_query
 
 
@@ -89,7 +78,7 @@ class ConditionalEvidenceDecoder(nn.Module):
         self.layers = clone_layers(block, num_layers)
         self.norm = nn.LayerNorm(dim)
 
-    def forward(self, patches, img_global=None, return_attention=False):
+    def forward(self, patches, img_global=None):
         batch_size = patches.shape[0]
         if img_global is None:
             img_global = patches.mean(dim=1)
@@ -99,20 +88,10 @@ class ConditionalEvidenceDecoder(nn.Module):
         a_query = self.a_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
         c_query = self.c_query.weight.unsqueeze(0).expand(batch_size, -1, -1)
 
-        attention = []
         for layer in self.layers:
-            if return_attention:
-                o_query, a_query, c_query, layer_attention = layer(
-                    patches, o_query, a_query, c_query, return_attention=True
-                )
-                attention.append(layer_attention)
-            else:
-                o_query, a_query, c_query = layer(
-                    patches, o_query, a_query, c_query
-                )
-                
+            o_query, a_query, c_query = layer(
+                patches, o_query, a_query, c_query
+            )
+
         output = torch.cat([a_query, o_query, c_query], dim=1)
-        output = self.norm(output)
-        if return_attention:
-            return output, attention
-        return output
+        return self.norm(output)

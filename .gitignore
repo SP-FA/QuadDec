@@ -10,5 +10,7 @@ paper/
 log/
 experiments/
 docs/
+scripts/
+.claude/
 config/ablation/
 .claude/

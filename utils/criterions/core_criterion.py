@@ -1,17 +1,16 @@
 import torch
-from utils.criterions.criterion import (
-    SetCriterion,
-    classification_loss,
-    counterfactual_loss,
-)
+import torch.nn.functional as F
+
+from utils.criterions.criterion import SetCriterion, classification_loss
+from utils.misc import vocab_logits
 
 
 class CORECriterion(SetCriterion):
     def __init__(self, cfg):
         super().__init__(cfg)
-        self.lambda_diversity = cfg.get("lambda_mask_diversity", .05)
-        self.use_counterfactual = cfg.get("use_counterfactual_loss", False)
-        self.lambda_counterfactual = cfg.get("lambda_counterfactual", 0.1)
+        # "stage1" | "stage2"；由 train.py 在构造后显式设置
+        self.current_stage = "stage2"
+        self.lambda_aux_obj = cfg.get("lambda_aux_obj", 0.1)
 
     def forward(self, res, batch, model):
         d = res["output_v"].device
@@ -20,7 +19,9 @@ class CORECriterion(SetCriterion):
         obj_label = batch["obj_label"].to(d)
         pair_label = batch["pair_label"].to(d)
 
-        # --- 正常分类损失 ---
+        is_stage1 = self.current_stage == "stage1"
+
+        # --- 分类损失（la/lc 在 Stage 1 中不参与 total_loss，仅 lo 有效） ---
         la, lo, lc = classification_loss(
             res["output_v"],
             t_a, t_o, t_c,
@@ -28,32 +29,34 @@ class CORECriterion(SetCriterion):
             self.cfg.temperature,
         )
 
-        # --- mask diversity 损失 ---
-        masks = res["patch_masks"].float()
-        if masks.shape[1] < 2 or self.cfg.get("sparse_patch_mode", "none") == "none":
-            ld = torch.zeros((), device=d)
+        # --- Bank consistency（训练期记忆库的偏置加在 pair logits 上）---
+        # ``mb_bias`` 由 engine 用 GT 标签构建的 bank 在 no_grad 下算出，
+        # 梯度只回传到模型自身 z_c；Stage 1 不使用 lc，跳过。
+        mb_bias = res.get("mb_bias")
+        if mb_bias is not None and not is_stage1:
+            z_c = res["output_v"][:, 2, :]
+            # logits *= (1 + scale·tanh(bias))：bank 通过 sigmoidal gate
+            # 放大/抑制各类 logits，而非线性平移。gate=1 时无影响。
+            gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
+            logits_c = vocab_logits(z_c, t_c, self.cfg.temperature)
+            gate = 1.0 + gate_scale * torch.tanh(mb_bias)
+            lc = F.cross_entropy(logits_c * gate, pair_label)
+
+        # --- Auxiliary object loss（Stage 1 self-consistency on selected patches）---
+        aux_lo = torch.zeros((), device=d)
+        if is_stage1 and "aux_o" in res:
+            aux_logits = vocab_logits(res["aux_o"], t_o, self.cfg.temperature)
+            aux_lo = F.cross_entropy(aux_logits, obj_label)
+
+        if is_stage1:
+            total = lo + self.lambda_aux_obj * aux_lo
         else:
-            normalized = masks / masks.sum(-1, keepdim=True).clamp_min(1.)
-            similarity = normalized @ normalized.transpose(1, 2)
-            ld = (similarity.sum((1, 2)) - similarity.diagonal(dim1=1, dim2=2).sum(1)).mean() / (masks.shape[1] * (masks.shape[1] - 1))
-
-        # --- 反事实损失 ---
-        # perm 已保证每个样本拿到不同类的 o_query（见 CORE.forward），
-        # 因此所有样本都应趋于均匀分布 → KL(Uniform)
-        l_cf = torch.zeros((), device=d)
-        if self.use_counterfactual and "output_v_cf" in res:
-            cf = res["output_v_cf"]
-            l_cf = counterfactual_loss(cf[:, 0, :], self.cfg.temperature)
-
-        total = la + lo + lc + self.lambda_diversity * ld
-        if self.use_counterfactual:
-            total = total + self.lambda_counterfactual * l_cf
+            total = la + lo + lc
 
         return {
-            "loss_attr": la,
+            "loss_attr": la if not is_stage1 else torch.zeros_like(la),
             "loss_obj": lo,
-            "loss_comp": lc,
-            "loss_diversity": ld,
-            "loss_counterfactual": l_cf,
+            "loss_comp": lc if not is_stage1 else torch.zeros_like(lc),
+            "loss_aux_obj": aux_lo,
             "total_loss": total,
         }

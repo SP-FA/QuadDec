@@ -2,6 +2,7 @@ import os
 import re
 
 import torch
+from PIL import Image
 
 from dataset.base_dataset import DatasetLoader
 
@@ -18,7 +19,7 @@ class CGQADataset(DatasetLoader):
             split = meta["set"]
             if split not in ["train", "test", "val"]: continue
             if (a, o) not in self.vocab["all_pair"]["set"]: continue
-            
+
             img_name = meta["image"]
             img_path = os.path.join(self.img_path, img_name)
 
@@ -28,3 +29,19 @@ class CGQADataset(DatasetLoader):
                 "attr": a,
                 "obj": o,
             })
+
+    def __getitem__(self, idx):
+        data = self.data_info[self.split][idx]
+        if data["image"] is None:
+            img = Image.open(data["path"])
+            img = self.transform(img)
+            return {
+                "path": data["path"],
+                "image": img,
+                "attr": data["attr"],
+                "obj": data["obj"],
+            }
+        return data
+
+    def collate_fn(self, datas):
+        return super().collate_fn(datas)

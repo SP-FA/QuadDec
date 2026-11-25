@@ -1,4 +1,3 @@
-from scipy.stats import hmean
 import numpy as np
 
 if hasattr(np, 'trapezoid'): _trapz = np.trapezoid
@@ -30,16 +29,16 @@ class SetEvaluator(nn.Module):
         self.register_buffer("vocab_t_c", t_c, persistent=False)
 
     def final_logits(self, res):
-        if self.cfg.auxiliary_loss: output_v = res["output_v"][-1]
-        else:                       output_v = res["output_v"]
+        output_v = res["output_v"]
 
         a = output_v[:, 0, :]
         o = output_v[:, 1, :]
-        interaction = output_v[:, 2, :]
+        c = output_v[:, 2, :]
 
         z_a = a
         z_o = o
-        z_c = res.get("composition_feature", a + o + interaction)
+        # z_c = res.get("composition_feature", a + o + interaction)
+        z_c = c
 
         # prompt 开启时优先使用模型 forward 里按最新 prompt 重算的词表特征
         t_a = res.get("vocab_t_a", self.vocab_t_a)
@@ -49,25 +48,50 @@ class SetEvaluator(nn.Module):
         logits_a = vocab_logits(z_a, t_a, self.temperature)  # [B, K_a]
         logits_o = vocab_logits(z_o, t_o, self.temperature)  # [B, K_o]
         logits_c = vocab_logits(z_c, t_c, self.temperature)  # [B, K_c]
+        logits_c_head = logits_c.clone()  # 仅用于 Comp Head Acc 诊断
+
+        # CLS image embedding → text pair direct logits (CLIP zero-shot prior).
+        # 参考 CIA-CZSL / CSP: img_cls @ t_pair provides a calibrated baseline
+        # that generalises to unseen compositions.
+        img_cls = res.get("img_cls")
+        cls_weight = self.cfg.get("cls_infer_weight", 0.0)
+        # Always compute logits_pair for cls_head_acc diagnostics;
+        # only combine into the final pair logits when cls_weight != 0.
+        if img_cls is not None:
+            logits_pair = vocab_logits(img_cls, t_c, self.temperature)  # [B, K_c]
+        else:
+            logits_pair = None
+
+        # epsilon head output alone (without a+o), for Comp Head Acc diagnostic
+        # z_eps = output_v[:, 2, :]
+        # logits_c_head = vocab_logits(z_eps, t_c, self.temperature)  # [B, K_c]
 
         pred_a = F.softmax(logits_a, dim=-1)
         pred_o = F.softmax(logits_o, dim=-1)
 
-        for i in range(logits_c.shape[-1]):
-            id_a = self.all_id_pair[i, 0]
-            id_o = self.all_id_pair[i, 1]
-
-            weighted_pred_a = 1 if not self.cfg.a_infer_weight else pred_a[:, id_a] * self.cfg.a_infer_weight
-            weighted_pred_o = 1 if not self.cfg.o_infer_weight else pred_o[:, id_o] * self.cfg.o_infer_weight
-
-            logits_c[:, i] = (
-                logits_c[:, i] * self.cfg.c_infer_weight +
-                weighted_pred_a * weighted_pred_o
-            )
+        # 向量化融合：logits_c[:, i] = logits_c[:, i] * c_w + a_post(o_post)
+        # a/o_infer_weight 为 0 时退化为常数 1（保持原有语义）。
+        w_a = self.cfg.a_infer_weight
+        w_o = self.cfg.o_infer_weight
+        ids_a = self.all_id_pair[:, 0]
+        ids_o = self.all_id_pair[:, 1]
+        if w_a:
+            a_post = pred_a[:, ids_a] * w_a
+        else:
+            a_post = 1
+        if w_o:
+            o_post = pred_o[:, ids_o] * w_o
+        else:
+            o_post = 1
+        logits_c = logits_c * self.cfg.c_infer_weight + a_post * o_post
+        if logits_pair is not None:
+            logits_c = logits_c + logits_pair * cls_weight
         return {
             "pair": logits_c,
             "attr": logits_a,
             "obj": logits_o,
+            "comp_head": logits_c_head,
+            "pair_cls": logits_pair,  # CLS image → text pair zero-shot logits (None if disabled)
         }
     
     def generate_predictions(self, logits, bias=0.0, topk=1):
@@ -230,10 +254,16 @@ class SetEvaluator(nn.Module):
         unseen_accuracy = np.array(unseen_accuracy)
         area = _trapz(seen_accuracy, unseen_accuracy)
 
-        try:
-            harmonic_mean = hmean([seen_accuracy, unseen_accuracy], axis=0)
-        except BaseException:
-            harmonic_mean = 0
+        # hmean needs strictly positive inputs; fall back to the element-wise
+        # harmonic mean with zero denominators treated as zero so the reported
+        # HM stays comparable across runs.
+        with np.errstate(divide="ignore", invalid="ignore"):
+            harmonic_mean = np.where(
+                (seen_accuracy > 0) & (unseen_accuracy > 0),
+                2 * seen_accuracy * unseen_accuracy
+                / (seen_accuracy + unseen_accuracy),
+                0.0,
+            )
 
         return {
             "Unseen": np.max(unseen_accuracy),
@@ -242,7 +272,7 @@ class SetEvaluator(nn.Module):
             "AUC": area,
         }
 
-    def forward(self, logits, all_gt, logits_a=None, logits_o=None):
+    def forward(self, logits, all_gt, logits_a=None, logits_o=None, logits_c=None, logits_c_cls=None):
         """
         Args:
             logits: [B, N], B 是测试样本数量，N 是当前任务的所有测试组合，闭世界任务中 N 为测试集，开世界任务中 N 为属性和对象的笛卡尔积
@@ -253,6 +283,8 @@ class SetEvaluator(nn.Module):
             }
             logits_a: [B, K_a]，可选，属性头的原始 logits，用于计算属性头自身的 top-1 准确率
             logits_o: [B, K_o]，可选，对象头的原始 logits，用于计算对象头自身的 top-1 准确率
+            logits_c: [B, K_c]，可选，组合头 (epsilon) 的原始 logits，用于计算组合头自身的 top-1 准确率
+            logits_c_cls: [B, K_c]，可选，CLS image → text pair 零样本 logits，用于诊断 CLIP 先验贡献
         """
         pred_res = self.score_model(logits, bias=1e3, topk=1)
         a_acc = float(torch.mean(
@@ -271,5 +303,13 @@ class SetEvaluator(nn.Module):
         if logits_o is not None:
             res["o_head_acc"] = float(torch.mean(
                 (logits_o.argmax(dim=-1) == all_gt["o_label"]).float()
+            ))
+        if logits_c is not None:
+            res["c_head_acc"] = float(torch.mean(
+                (logits_c.argmax(dim=-1) == all_gt["c_label"]).float()
+            ))
+        if logits_c_cls is not None:
+            res["cls_head_acc"] = float(torch.mean(
+                (logits_c_cls.argmax(dim=-1) == all_gt["c_label"]).float()
             ))
         return res

@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import math
-
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
@@ -42,7 +40,8 @@ def classification_loss(
     o = out[:, 1, :]
     z_a = a
     z_o = o
-    z_c = out[:, 2, :] if out.shape[1] == 3 else a + o + out[:, 2, :]
+    # z_c = out[:, 2, :] if out.shape[1] == 3 else a + o + out[:, 2, :]
+    z_c = out[:, 2, :]
 
     ce = CrossEntropyLoss()
     l_a = ce(vocab_logits(z_a, t_a, temperature), attr_label)
@@ -98,18 +97,6 @@ def composition_cycle_loss(composition, attr_label, obj_label):
     return torch.stack(losses).mean()
 
 
-def counterfactual_loss(z: torch.Tensor, temperature: float = 0.07) -> torch.Tensor:
-    """KL(softmax(z/τ) || Uniform) — push logits toward a uniform distribution.
-
-    KL(p || u) = −H(p) + log(K),  where K is the number of classes.
-    """
-    log_probs = F.log_softmax(z / temperature, dim=-1)
-    probs = F.softmax(z / temperature, dim=-1)
-    K = z.shape[-1]
-    entropy = -(probs * log_probs).sum(-1).mean()  # mean over batch
-    return math.log(K) - entropy
-
-
 class SetCriterion(nn.Module):
     def __init__(self, cfg):
         super().__init__()
@@ -136,7 +123,6 @@ class SetCriterion(nn.Module):
         )
     
     def forward(self, res, batch, model):
-        if self.cfg.auxiliary_loss: raise NotImplementedError
         D = res["output_v"].device
 
         t_a, t_o, t_c = self._vocab_tensors(res)
@@ -168,7 +154,11 @@ class SetCriterion(nn.Module):
         if self.cfg.get("use_composition_cycle", False) and composition is not None and self.cfg.model_name == "cef":
             l_cycle = composition_cycle_loss(composition, attr_label, obj_label)
 
-        total = l_a + l_o + l_c
+        total = (
+            self.cfg.get("attr_loss_weight", 1.0) * l_a +
+            self.cfg.get("obj_loss_weight", 1.0) * l_o +
+            l_c
+        )
         total = total + self.cfg.get("lambda_primitive_consistency", 0.0) * l_primitive
         total = total + self.cfg.get("lambda_composition_cycle", 0.0) * l_cycle
 
