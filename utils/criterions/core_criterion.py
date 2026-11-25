@@ -39,54 +39,35 @@ class CORECriterion(SetCriterion):
         # ``mb_bias`` 由 engine 用 GT 标签构建的 bank 在 no_grad 下算出，
         # 梯度只回传到模型自身 z_c；Stage 1 不使用 lc，跳过。
         mb_bias = res.get("mb_bias")
-        fusion = self.cfg.get("memory_bank_train_fusion", "add")
         if mb_bias is not None and not is_stage1:
             z_c = res["output_v"][:, 2, :]
-            if fusion == "gate":
-                # logits *= (1 + scale·tanh(bias))：bank 通过 sigmoidal gate
-                # 放大/抑制各类 logits，而非线性平移。gate=1 时无影响。
-                gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
-                logits_c = vocab_logits(z_c, t_c, self.cfg.temperature)
-                gate = 1.0 + gate_scale * torch.tanh(mb_bias)
-                lc = F.cross_entropy(logits_c * gate, pair_label)
-            else:  # "add"
-                lc = F.cross_entropy(
-                    vocab_logits(z_c, t_c, self.cfg.temperature) + mb_bias,
-                    pair_label,
-                )
+            # logits *= (1 + scale·tanh(bias))：bank 通过 sigmoidal gate
+            # 放大/抑制各类 logits，而非线性平移。gate=1 时无影响。
+            gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
+            logits_c = vocab_logits(z_c, t_c, self.cfg.temperature)
+            gate = 1.0 + gate_scale * torch.tanh(mb_bias)
+            lc = F.cross_entropy(logits_c * gate, pair_label)
 
         # --- Attr/obj head bias（fusion 模式与 lc 一致）---
         mb_bias_a = res.get("mb_bias_a")
         if mb_bias_a is not None and not is_stage1:
             z_a = res["output_v"][:, 0, :]
-            if fusion == "gate":
-                gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
-                gate_a = 1.0 + gate_scale * torch.tanh(mb_bias_a)
-                la = F.cross_entropy(
-                    vocab_logits(z_a, t_a, self.cfg.temperature) * gate_a,
-                    attr_label,
-                )
-            else:
-                la = F.cross_entropy(
-                    vocab_logits(z_a, t_a, self.cfg.temperature) + mb_bias_a,
-                    attr_label,
-                )
+            gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
+            gate_a = 1.0 + gate_scale * torch.tanh(mb_bias_a)
+            la = F.cross_entropy(
+                vocab_logits(z_a, t_a, self.cfg.temperature) * gate_a,
+                attr_label,
+            )
 
         mb_bias_o = res.get("mb_bias_o")
         if mb_bias_o is not None and not is_stage1:
             z_o = res["output_v"][:, 1, :]
-            if fusion == "gate":
-                gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
-                gate_o = 1.0 + gate_scale * torch.tanh(mb_bias_o)
-                lo = F.cross_entropy(
-                    vocab_logits(z_o, t_o, self.cfg.temperature) * gate_o,
-                    obj_label,
-                )
-            else:
-                lo = F.cross_entropy(
-                    vocab_logits(z_o, t_o, self.cfg.temperature) + mb_bias_o,
-                    obj_label,
-                )
+            gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
+            gate_o = 1.0 + gate_scale * torch.tanh(mb_bias_o)
+            lo = F.cross_entropy(
+                vocab_logits(z_o, t_o, self.cfg.temperature) * gate_o,
+                obj_label,
+            )
 
         # --- Auxiliary object loss（Stage 1 self-consistency on selected patches）---
         aux_lo = torch.zeros((), device=d)

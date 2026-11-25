@@ -103,7 +103,7 @@ core:
   memory_bank_train_warmup: 200           # 前 N 个 batch 只累积不施加偏置（让协方差先稳定）
   # ---- bank 融合方式 ----
   # "add": logits + α·bias（默认）；"gate": logits * (1 + scale·tanh(bias))
-  memory_bank_train_fusion: "gate"
+  # memory_bank_train_fusion: "gate"
   memory_bank_gate_scale: 0.1            # gate 开度（0 = 等价于无 bank；1 = tanh 满幅）
 
 # CSPQ
@@ -144,7 +144,7 @@ cef:
 
 #########################################################################################
 # training
-B: 64
+B: 64  # batch size
 epochs: 40
 lr: 0.000025  # 0.000025
 weight_decay: 0.00001
@@ -204,27 +204,7 @@ prompt_progress: false  # 在 rank 0 打印 prompt 词表编码的分块进度�
 # loss
 auxiliary_loss: False
 
-# use_orth: True
-# use_recon: True
-# use_invariance: False
-use_cls: True
-# use_denoising: False
-# use_proj_ot: False
-
 temperature: 0.07
-
-lambda_orth: 1.0
-lambda_recon: 1.0
-lambda_invariance: 1.0
-lambda_cls: 1.0
-lambda_dn: 1.0
-lambda_proj: 1.0
-
-ot_eps: 0.05
-ot_rho_row: 1.0
-ot_rho_col: 0.01
-ot_lambda_range: 1.0
-ot_sinkhorn_iter: 64
 
 #########################################################################################
 # eval
