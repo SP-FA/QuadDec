@@ -307,17 +307,15 @@ def _mb_compute_bias(memory_bank, res, logits, all_id_pair, cfg, logits_heads=No
     sel_mask = res.get("patch_masks")
     if sel_mask is not None:
         sel_mask = sel_mask.view(B, L, Np).bool().to(device=device)
-    else:
-        sel_mask = torch.ones(B, L, Np, dtype=torch.bool, device=device)
+        K = min(K, int(sel_mask.sum(dim=-1).min().item()))
+    # 无 mask 时不限制
 
     all_id_pair = all_id_pair.to(device=device, dtype=torch.long)
 
     def _topk(sc):
-        """Top-K (score, patch) pairs, restricted to mask-selected patches."""
-        sc_m = sc.masked_fill(~sel_mask, float("-inf"))      # [B, L, Np]
-        w, idx = sc_m.topk(K, dim=-1)                         # [B, L, K]
+        """Top-K (score, patch) pairs for one bank, per layer."""
+        w, idx = sc.topk(K, dim=-1)                        # [B, L, K]
         idx_e = idx.unsqueeze(-1).expand(-1, -1, -1, D)
-        return w, per_layer_p.gather(2, idx_e)                # [B,L,K], [B,L,K,D]
         return w, per_layer_p.gather(2, idx_e)             # [B,L,K], [B,L,K,D]
 
     attr_topw, attr_p = _topk(attr_sc)
