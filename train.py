@@ -28,6 +28,13 @@ from utils import (
     worker_loader_kwargs,
 )
 from utils.engine import train_one_epoch, evaluate, stage1_evaluate
+from utils.runlog import (
+    get_run_id,
+    get_run_paths,
+    prepare_run_dir,
+    resolve_output_path,
+)
+from utils.run_summary import append_run_summary
 
 from utils.criterions.core_criterion import CORECriterion
 from utils.criterions.cspq_criterion import CSPQCriterion
@@ -37,7 +44,11 @@ from utils.evaluator import EVAL_METRIC_KEYS, SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
 from dataset import make_dataset
 
-logger = get_logger(__name__, "./log", "main.log")
+# 统一运行目录：log/<git 分支>/（或由 QUADDEC_RUN_DIR 指定）。
+# engine 的 logger 在 import 时创建，因此批量脚本必须在解释器启动前设置
+# QUADDEC_RUN_DIR / QUADDEC_RUN_ID 等环境变量。
+RUN_PATHS = prepare_run_dir()
+logger = get_logger(__name__, RUN_PATHS.root, "run.log")
 
 
 def setup(rank, world_size):
@@ -542,6 +553,18 @@ def main(rank, world_size, cfg):
 
     dist.destroy_process_group()
 
+    # 训练结束：从统一日志中提取最佳指标并追加到 summary.log
+    if rank == 0:
+        run_paths = get_run_paths()
+        append_run_summary(
+            run_dir=run_paths.root,
+            log_file=run_paths.run_log,
+            label=os.environ.get("QUADDEC_RUN_LABEL") or cfg.get("_config_path"),
+            status="success",
+            exit_code=0,
+            run_id=get_run_id(),
+        )
+
 
 if __name__ == "__main__":
     import argparse
@@ -551,6 +574,7 @@ if __name__ == "__main__":
 
     path = args.config
     cfg = load_yaml(path)
+    cfg["_config_path"] = path
 
     if cfg.clip_arch == "ViT-B/32": cfg.dim = 512
     else:                           cfg.dim = 768
@@ -559,8 +583,23 @@ if __name__ == "__main__":
     for key, value in model_cfg.items():
         cfg[key] = value
 
-    os.makedirs(cfg.output_dir, exist_ok=True)
+    # 所有产物统一写进 run 目录，不再散落到 ./output
+    run_paths = prepare_run_dir()
+    cfg.output_dir = str(run_paths.output_dir)
+    if cfg.get("resume"):
+        cfg.resume = resolve_output_path(cfg.resume, run_paths)
     os.environ["CUDA_VISIBLE_DEVICES"] = cfg.gpus
+
+    # 固定 run id 并传给 spawn 出来的子进程，保证训练结束时写总结的幂等键一致
+    run_id = get_run_id()
+    os.environ.setdefault("QUADDEC_RUN_ID", run_id)
+
+    logger.info(
+        f"Run directory: {run_paths.root}\n"
+        f"  run id:   {run_id}\n"
+        f"  run log:  {run_paths.run_log}\n"
+        f"  output:   {run_paths.output_dir}"
+    )
 
     # Blackwell (RTX 5090) + P2P kernel patch 导致 NCCL broadcast
     # 在接收方 GPU 上永远无法完成的 bug。禁用 NCCL P2P 强制走 host

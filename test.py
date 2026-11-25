@@ -1,5 +1,9 @@
 import os
 
+# 推理产物单独放到 log/<git 分支>/test/，避免覆盖训练日志。
+# 必须在 import utils.engine 之前设置（engine 的 logger 在 import 时创建）。
+os.environ.setdefault("QUADDEC_RUN_TASK", "test")
+
 import torch
 from torch.utils.data import DataLoader
 import torch.distributed as dist
@@ -14,11 +18,19 @@ from torch.distributed.fsdp import (
 from model import CORE, CSPQ
 from utils import get_logger, load_matching_state_dict, load_yaml, worker_loader_kwargs
 from utils.engine import evaluate
+from utils.runlog import (
+    get_run_id,
+    get_run_paths,
+    prepare_run_dir,
+    resolve_output_path,
+)
+from utils.run_summary import append_run_summary
 from utils.evaluator import SetEvaluator
 from utils.vocab_clip import build_and_sync_vocab_text_embeddings
 from dataset import make_dataset  # CGQADataset, MITStatesDataset, UTZapposDataset  # , Sampler
 
-logger = get_logger(__name__, "./log", "main.log")
+RUN_PATHS = prepare_run_dir()
+logger = get_logger(__name__, RUN_PATHS.root, "run.log")
 
 
 def setup(rank, world_size):
@@ -127,12 +139,26 @@ def main(rank, world_size, cfg):
         cfg=cfg,
         all_id_pair=eval_dataset.vocab["all_id_pair"],
     )
+
     dist.destroy_process_group()
+
+    # 推理结束：从统一日志中提取指标并追加到 summary.log
+    if rank == 0:
+        run_paths = get_run_paths()
+        append_run_summary(
+            run_dir=run_paths.root,
+            log_file=run_paths.run_log,
+            label=os.environ.get("QUADDEC_RUN_LABEL") or cfg.get("_config_path"),
+            status="success",
+            exit_code=0,
+            run_id=get_run_id(),
+        )
 
 
 if __name__ == "__main__":
     path = "./config/default.yaml"
     cfg = load_yaml(path)
+    cfg["_config_path"] = path
 
     # 与 train.py 保持一致：cfg.dim 与 model 专属配置项同样要提升到顶层，
     # 否则 CORE(cfg) 会在 cfg.dim 上 AttributeError。
@@ -142,9 +168,27 @@ if __name__ == "__main__":
     for key, value in model_cfg.items():
         cfg[key] = value
 
-    os.makedirs(cfg.output_dir, exist_ok=True)
+    # 推理产物统一写进 run 目录（默认 log/<branch>/test/）
+    run_paths = prepare_run_dir()
+    cfg.output_dir = str(run_paths.output_dir)
+    if cfg.get("checkpoint"):
+        cfg.checkpoint = resolve_output_path(cfg.checkpoint, run_paths)
+    if cfg.get("memory_bank_ckpt"):
+        cfg["memory_bank_ckpt"] = resolve_output_path(
+            cfg["memory_bank_ckpt"], run_paths)
     os.environ["CUDA_VISIBLE_DEVICES"] = cfg.gpus
     # os.environ.setdefault("NCCL_P2P_DISABLE", "1")
+
+    # 固定 run id 并传给 spawn 出来的子进程，保证写总结的幂等键一致
+    run_id = get_run_id()
+    os.environ.setdefault("QUADDEC_RUN_ID", run_id)
+
+    logger.info(
+        f"Run directory: {run_paths.root}\n"
+        f"  run id:   {run_id}\n"
+        f"  run log:  {run_paths.run_log}\n"
+        f"  output:   {run_paths.output_dir}"
+    )
 
     WORLD_SIZE = torch.cuda.device_count()
     # mp.set_start_method('fork', force=True)   # force=True 覆盖已有设置

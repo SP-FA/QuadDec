@@ -7,10 +7,20 @@ if torch.__version__ >= "2.0.0": from torch.amp import autocast
 else:                            from torch.cuda.amp import autocast
 
 from utils import get_logger, get_viz_path, vocab_logits
+from utils.runlog import get_run_paths
 from utils.vis_sparse import visualize_sparse_patches
 
-logger1 = get_logger(__name__, "./log/engine", "train.log")
-logger2 = get_logger(__name__, "./log/engine", "eval.log")
+# 组件日志 + 聚合日志（run.log）双写。注意两个 logger 必须使用不同名字，
+# 否则 logging.getLogger() 会返回同一个对象，eval 日志会误写进 train.log。
+_RUN_PATHS = get_run_paths()
+logger1 = get_logger(
+    f"{__name__}.train", _RUN_PATHS.engine_dir, "train.log",
+    aggregate_log=_RUN_PATHS.run_log,
+)
+logger2 = get_logger(
+    f"{__name__}.eval", _RUN_PATHS.engine_dir, "eval.log",
+    aggregate_log=_RUN_PATHS.run_log,
+)
 
 
 def train_one_epoch(

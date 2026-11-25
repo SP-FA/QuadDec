@@ -67,6 +67,19 @@ class DistTimeLogger(logging.Logger):
 logging.setLoggerClass(DistTimeLogger)
 
 
+def _add_file_handler(
+    logger: logging.Logger,
+    path: Path,
+    level: int,
+    formatter: logging.Formatter,
+) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    handler = FileHandler(path, encoding="utf-8")
+    handler.setLevel(level)
+    handler.setFormatter(formatter)
+    logger.addHandler(handler)
+
+
 def get_logger(
     name: str,
     log_dir: PathLike,
@@ -75,10 +88,11 @@ def get_logger(
     console: bool = True,
     console_level: int = logging.INFO,
     fmt: str = DEFAULT_FORMAT,
+    aggregate_log: Optional[PathLike] = None,
 ) -> logging.Logger:
-    """为调用模块创建 logger，日志写入 ``log_dir / log_filename``。
+    """为调用模块创建 logger，日志写入 ``log_dir / log_name``。
 
-    典型用法：``get_logger(__name__, LOGS_DIR, log_filename="vero_email.log")``
+    典型用法：``get_logger(__name__, LOGS_DIR, log_name="vero_email.log")``
 
     Args:
         name: 一般传入 ``__name__``，便于区分日志来源
@@ -88,6 +102,9 @@ def get_logger(
         console: 是否同时输出到控制台
         console_level: 控制台最低级别
         fmt: 自定义格式字符串
+        aggregate_log: 可选的聚合日志路径（如 ``<run_dir>/run.log``）。设置后，
+            本 logger 的消息会同时追加到该文件；与主日志路径相同时自动跳过，
+            避免重复写入。
     """
     logger = logging.getLogger(name)
     if logger.handlers: return logger
@@ -100,13 +117,16 @@ def get_logger(
     log_path = log_dir / log_name
 
     formatter = MultilineAlignFormatter(fmt)
-    file_handler = FileHandler(
-        log_path,
-        encoding="utf-8",
-    )
-    file_handler.setLevel(level)
-    file_handler.setFormatter(formatter)
-    logger.addHandler(file_handler)
+    _add_file_handler(logger, log_path, level, formatter)
+
+    if aggregate_log is not None:
+        aggregate_path = Path(aggregate_log)
+        try:
+            same_path = aggregate_path.resolve() == log_path.resolve()
+        except OSError:
+            same_path = aggregate_path.absolute() == log_path.absolute()
+        if not same_path:
+            _add_file_handler(logger, aggregate_path, level, formatter)
 
     if console:
         stream_handler = logging.StreamHandler()

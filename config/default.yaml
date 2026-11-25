@@ -104,6 +104,8 @@ use_amp: False
 gpus: "0,1"  # list of GPU ids to use for training
 print_freq: 100
 save_freq: 100
+# 运行时会被 utils.runlog 统一改写为 log/<git 分支>/output
+# （若设置了 QUADDEC_RUN_DIR，则为该目录下的 output/）
 output_dir: "./output"
 resume:
 
