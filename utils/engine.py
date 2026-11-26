@@ -669,9 +669,18 @@ def evaluate(
             bias_mb = torch.cat(all_bias_mb, dim=0)
             valid_mb = torch.cat(all_valid_mb, dim=0).bool()
 
-            # 融合方式必须与训练期一致：CORECriterion 用
-            #   logits *= 1 + gate_scale * tanh(bias)
-            # 因此这里也扫 gate_scale，而不是另一套加性 alpha。
+            # 融合方式与训练期对齐：CORECriterion 只对 comp 项做 gate
+            #     lc = CE((1 + g·tanh(bias)) · logits_c)
+            # 因此 readout 也只 gate comp 项，而不是整个融合分：
+            #     pair = c_w·(1 + g·tanh(bias))·logits_c
+            #            + (a_post·o_post + cls_w·logits_pair)
+            # c_w = c_infer_weight；rest 由融合分减去 comp 项反解得到，
+            # 这样 cls_infer_weight 非零时也不会漏项。
+            # 主指标 stats 仍然来自未注入 bank 的 all_logits。
+            cw = float(cfg.get("c_infer_weight", 0.1))
+            comp_term = cw * all_logits_c_head
+            rest = all_logits - comp_term
+
             gate_scales = list(cfg.get("memory_bank_gate_scale_sweep",
                                        [0.02, 0.05, 0.1, 0.2, 0.4]))
             primary_scale = float(cfg.get("memory_bank_gate_scale", 0.1))
@@ -681,8 +690,9 @@ def evaluate(
             rows = []
             stats_at = {}
             for g in gate_scales:
+                gate = 1.0 + g * torch.tanh(bias_mb)
                 s_mb = evaluator(
-                    all_logits * (1.0 + g * torch.tanh(bias_mb)), all_gt,
+                    gate * comp_term + rest, all_gt,
                     all_logits_a, all_logits_o,
                     all_logits_c_head, all_logits_pair,
                 )
@@ -717,7 +727,8 @@ def evaluate(
                 return stats_mb[name] - stats[name]
 
             logger2.info(
-                f"--- Memory Bank (parallel readout) ---\n"
+                f"--- Memory Bank (parallel readout, gate on comp term only) ---\n"
+                f"    pair = c_w·gate·logits_c + (a_post·o_post + cls_w·logits_pair)\n"
                 f"    bias |max| (rank0, max over batches): {mb_bias_max:.4f}\n"
                 f"    raw:   AUC {stats['AUC']:.4f}  Seen {stats['Seen']:.4f}  "
                 f"Unseen {stats['Unseen']:.4f}  HM {stats['HM']:.4f}\n"
