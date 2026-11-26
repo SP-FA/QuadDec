@@ -76,7 +76,7 @@ core:
   memory_bank_train_warmup: 200          # 前 N 个 batch 只累积不施加偏置（让协方差先稳定）
   # ---- bank 融合方式 ----
   # logits *= 1 + gate_scale·tanh(bias)；gate_scale=0 等价于无 bank
-  memory_bank_gate_scale: 0.2            # gate 开度（0 = 等价于无 bank；1 = tanh 满幅）
+  memory_bank_gate_scale: 0.1            # gate 开度（0 = 等价于无 bank；1 = tanh 满幅）
   memory_bank_gate_scale_sweep: [0.02, 0.05, 0.1, 0.2, 0.4]  # 并行读数的 gate 扫描
 
 # CSPQ
