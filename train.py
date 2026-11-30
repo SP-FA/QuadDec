@@ -62,7 +62,17 @@ def setup(rank, world_size):
 def setup_optimizer(model, cfg):
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = optim.AdamW(params, lr=float(cfg.lr), weight_decay=float(cfg.weight_decay))
-    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+
+    lr_schedule = cfg.get("lr_schedule", "step")
+    if lr_schedule == "cosine":
+        T_max = cfg.get("cosine_T_max", cfg.epochs)
+        eta_min = cfg.get("cosine_eta_min", cfg.lr * 0.01)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=T_max, eta_min=eta_min)
+    else:
+        scheduler = optim.lr_scheduler.StepLR(
+            optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+
     scaler = GradScaler() if cfg.use_amp else None
     return optimizer, scheduler, scaler
 
@@ -122,8 +132,19 @@ def save_model(
 def setup_stage1_optimizer(model, cfg):
     """Stage 1 optimizer: only trainable params, higher lr from stage1_lr."""
     params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = optim.AdamW(params, lr=float(cfg.stage1_lr), weight_decay=float(cfg.stage1_weight_decay))
-    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+    lr = float(cfg.stage1_lr)
+    optimizer = optim.AdamW(params, lr=lr, weight_decay=float(cfg.stage1_weight_decay))
+
+    lr_schedule = cfg.get("lr_schedule", "step")
+    if lr_schedule == "cosine":
+        T_max = cfg.get("cosine_T_max", cfg.epochs)
+        eta_min = cfg.get("cosine_eta_min", lr * 0.01)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=T_max, eta_min=eta_min)
+    else:
+        scheduler = optim.lr_scheduler.StepLR(
+            optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+
     scaler = GradScaler() if cfg.use_amp else None
     return optimizer, scheduler, scaler
 
@@ -384,6 +405,29 @@ def main(rank, world_size, cfg):
             cfg.attr_type_map,
         ))
     criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
+
+    # Logit-Adjusted CE: compute per-class training frequencies
+    logit_adj_tau = cfg.get("logit_adj_tau", 0.0)
+    if logit_adj_tau > 0 and cfg.model_name == "core":
+        import numpy as np
+        train_labels = train_dataset.label
+        # Object frequencies
+        obj_labels = train_labels.get("obj_label")
+        obj_counts = np.bincount(obj_labels, minlength=len(train_dataset.vocab["obj"]["id2str"]))
+        freq_o = torch.from_numpy(obj_counts.astype(np.float32))
+        freq_o = freq_o / freq_o.sum()
+        # Attribute frequencies
+        attr_labels = train_labels.get("attr_label")
+        attr_counts = np.bincount(attr_labels, minlength=len(train_dataset.vocab["attr"]["id2str"]))
+        freq_a = torch.from_numpy(attr_counts.astype(np.float32))
+        freq_a = freq_a / freq_a.sum()
+        # Composition frequencies
+        pair_labels = train_labels.get("pair_label")
+        pair_counts = np.bincount(pair_labels, minlength=len(train_dataset.vocab["pair"]["id2str"]))
+        freq_c = torch.from_numpy(pair_counts.astype(np.float32))
+        freq_c = freq_c / freq_c.sum()
+        criterion.set_logit_adjustment(freq_a, freq_o, freq_c, tau=logit_adj_tau)
+        logger.info(f"Logit-adjusted CE enabled: tau={logit_adj_tau}")
 
     optimizer, scheduler, scaler = setup_optimizer(fsdp_model, cfg)
 

@@ -11,6 +11,17 @@ class CORECriterion(SetCriterion):
         # "stage1" | "stage2"；由 train.py 在构造后显式设置
         self.current_stage = "stage2"
         self.lambda_aux_obj = cfg.get("lambda_aux_obj", 0.1)
+        # Logit-adjusted CE: set by train.py after computing class frequencies
+        self.logit_adjustment: dict | None = None
+
+    def set_logit_adjustment(self, freq_a, freq_o, freq_c, tau: float = 1.0):
+        """Enable logit-adjusted CE with per-task class frequencies."""
+        self.logit_adjustment = dict(
+            tau=tau,
+            freq_a=freq_a,
+            freq_o=freq_o,
+            freq_c=freq_c,
+        )
 
     def forward(self, res, batch, model):
         d = res["output_v"].device
@@ -21,13 +32,37 @@ class CORECriterion(SetCriterion):
 
         is_stage1 = self.current_stage == "stage1"
 
+        # Build per-task logit adjustment for this forward pass
+        la_adj = None
+        if self.logit_adjustment is not None:
+            la_adj = dict(
+                tau=self.logit_adjustment["tau"],
+                freq=self.logit_adjustment["freq_a"],
+            )
+
         # --- 分类损失（la/lc 在 Stage 1 中不参与 total_loss，仅 lo 有效） ---
         la, lo, lc = classification_loss(
             res["output_v"],
             t_a, t_o, t_c,
             attr_label, obj_label, pair_label,
             self.cfg.temperature,
+            label_smoothing=self.cfg.get("label_smoothing", 0.0),
+            logit_adjustment=la_adj,
         )
+        # Apply logit adjustment to object loss separately
+        if self.logit_adjustment is not None:
+            lo_adj = dict(
+                tau=self.logit_adjustment["tau"],
+                freq=self.logit_adjustment["freq_o"],
+            )
+            # Recompute lo with adjustment by calling classification_loss
+            # with only o-component enabled via a dedicated path.
+            # Simpler: directly compute logit-adjusted CE for o.
+            z_o = res["output_v"][:, 1, :]
+            logits_o = vocab_logits(z_o, t_o, self.cfg.temperature)
+            freq = lo_adj["freq"].to(logits_o.device).clamp_min(1e-8)
+            logits_o = logits_o + lo_adj["tau"] * torch.log(freq)
+            lo = F.cross_entropy(logits_o, obj_label)
 
         # --- Bank consistency（训练期记忆库的偏置加在 pair logits 上）---
         # ``mb_bias`` 由 engine 用 GT 标签构建的 bank 在 no_grad 下算出，

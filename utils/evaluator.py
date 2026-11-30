@@ -88,6 +88,13 @@ class SetEvaluator(nn.Module):
         else:
             o_post = 1
         logits_c = logits_c * self.cfg.c_infer_weight + a_post * o_post
+
+        # WiSE-FT logit interpolation: ensemble model logits with CLIP zero-shot pair logits.
+        # α=1 → pure model; α=0 → pure zero-shot CLIP.
+        wise_ft_alpha = self.cfg.get("wise_ft_alpha", 1.0)
+        if logits_pair is not None and wise_ft_alpha < 1.0:
+            logits_c = wise_ft_alpha * logits_c + (1.0 - wise_ft_alpha) * logits_pair
+
         if logits_pair is not None:
             logits_c = logits_c + logits_pair * cls_weight
         return {
