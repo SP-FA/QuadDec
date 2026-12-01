@@ -158,6 +158,25 @@ class BaseTrainDataset(DatasetSampler):
         super().__init__(root, split, ow)
         self.transform = transform_image("train")
     
+    @property
+    def label(self):
+        """Return integer labels for the full training set as numpy arrays."""
+        import numpy as np
+        data = self.data_info[self.split]
+        obj_label = np.array(
+            [self.vocab["obj"]["str2id"][d["obj"]] for d in data],
+            dtype=np.int64,
+        )
+        attr_label = np.array(
+            [self.vocab["attr"]["str2id"][d["attr"]] for d in data],
+            dtype=np.int64,
+        )
+        pair_label = np.array(
+            [self.vocab["train_pair"]["str2id"][(d["attr"], d["obj"])] for d in data],
+            dtype=np.int64,
+        )
+        return {"obj_label": obj_label, "attr_label": attr_label, "pair_label": pair_label}
+
     def set_vocab_embeddings(self, t_a, t_o, t_c):
         pairs = sorted(self.vocab["train_pair"]["set"])
         new_t_c = []
