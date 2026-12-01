@@ -423,7 +423,7 @@ def main(rank, world_size, cfg):
         freq_a = freq_a / freq_a.sum()
         # Composition frequencies
         pair_labels = train_labels.get("pair_label")
-        pair_counts = np.bincount(pair_labels, minlength=len(train_dataset.vocab["pair"]["id2str"]))
+        pair_counts = np.bincount(pair_labels, minlength=len(train_dataset.vocab["all_pair"]["id2str"]))
         freq_c = torch.from_numpy(pair_counts.astype(np.float32))
         freq_c = freq_c / freq_c.sum()
         criterion.set_logit_adjustment(freq_a, freq_o, freq_c, tau=logit_adj_tau)
