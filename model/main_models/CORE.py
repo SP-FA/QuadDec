@@ -40,6 +40,7 @@ class CORE(nn.Module):
             prompt_amp_dtype=cfg.get("prompt_amp_dtype", "float16"),
             prompt_progress=cfg.get("prompt_progress", True),
             attr_dropout=cfg.get("attr_dropout", 0.0),
+            text_encoder_checkpoint=cfg.get("text_encoder_checkpoint", False),
         )
         num_vit_layers = self.backbone.num_layers
         bad = [i for i in self.layer_indices

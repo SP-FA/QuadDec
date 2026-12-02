@@ -2,6 +2,7 @@ import math
 import time
 
 import torch
+import torch.utils.checkpoint
 from torch import nn
 import torch.nn.functional as F
 from tqdm import tqdm
@@ -271,6 +272,7 @@ class CLIP2(nn.Module):
         prompt_amp_dtype="float16",
         prompt_progress=True,
         attr_dropout=0.0,
+        text_encoder_checkpoint=False,
     ):
         super().__init__()
         self.clip = load_clip(name=clip_arch, context_length=context_length)
@@ -321,6 +323,10 @@ class CLIP2(nn.Module):
         self._eval_vocab_text_cache = None
         self._eval_vocab_text_cache_epoch = None
         self.vocab_text_chunk_size = vocab_text_chunk_size
+        # 训练期文本词表编码是否用梯度 checkpointing：前向不保留文本塔激活，
+        # 反向按分块重算。ViT-L/14 文本塔（768 维）+ 全部 5592 个组合的
+        # autograd 图可达 10+ GB，开启后峰值降到单分块级别。
+        self.text_encoder_checkpoint = bool(text_encoder_checkpoint)
 
         # prompt 词表文本编码专用混合精度：只作用于 encode_vocab_text_features
         # 内部的文本塔前向，不影响视觉 backbone / decoder / 损失计算的 dtype
@@ -750,18 +756,42 @@ class CLIP2(nn.Module):
             t_a = self.encode_text(token_ids[1], token_tensors[1], dtype=prompt_dtype)
             t_o = self.encode_text(token_ids[2], token_tensors[2], dtype=prompt_dtype)
             comp_tensor = token_tensors[0]
+
+            # 训练期文本词表编码的梯度 checkpointing：逐分块前向，只保留分块输入，
+            # 反向时逐块重算激活。否则全部 5592 个组合的文本塔激活会同时驻留，
+            # 在 ViT-L/14 上瞬间撑爆显存。
+            use_ckpt = (
+                self.text_encoder_checkpoint and self.training
+                and torch.is_grad_enabled()
+            )
             chunk_size = self.vocab_text_chunk_size
+            if use_ckpt and (chunk_size is None or chunk_size >= 1024):
+                chunk_size = 512
+
+            def _encode_comp(start, end):
+                ids = token_ids[0]
+                tt = comp_tensor[start:end]
+                if not use_ckpt or not tt.requires_grad:
+                    return self.encode_text(ids, tt, dtype=prompt_dtype)
+                # checkpoint 反向重算发生在 autocast 之外，包裹函数内部重新开启
+                # 相同的 prompt autocast，保证重算与前向 dtype 一致。
+                def _fn(t):
+                    with self._prompt_autocast(enabled=amp_enabled):
+                        return self.encode_text(ids, t, dtype=prompt_dtype)
+                return torch.utils.checkpoint.checkpoint(
+                    _fn, tt, use_reentrant=False,
+                )
+
             if chunk_size is not None and len(pair_idx) > chunk_size:
                 chunk_starts = list(range(0, len(pair_idx), chunk_size))
                 if show_summary:
-                    tqdm.write(f"[prompt] chunks={len(chunk_starts)} chunk_size={chunk_size}")
+                    tqdm.write(
+                        f"[prompt] chunks={len(chunk_starts)} chunk_size={chunk_size} "
+                        f"ckpt={use_ckpt}"
+                    )
                 t_c = torch.cat(
                     [
-                        self.encode_text(
-                            token_ids[0],
-                            comp_tensor[start:start + chunk_size],
-                            dtype=prompt_dtype,
-                        )
+                        _encode_comp(start, start + chunk_size)
                         for start in tqdm(
                             chunk_starts,
                             desc="prompt chunks",
@@ -773,7 +803,7 @@ class CLIP2(nn.Module):
                     dim=0,
                 )
             else:
-                t_c = self.encode_text(token_ids[0], comp_tensor, dtype=prompt_dtype)
+                t_c = _encode_comp(0, len(pair_idx))
         if show_summary:
             tqdm.write(f"[prompt] done | {time.perf_counter() - start_time:.3f}s")
         return t_a, t_o, t_c
