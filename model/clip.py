@@ -767,6 +767,14 @@ class CLIP2(nn.Module):
             chunk_size = self.vocab_text_chunk_size
             if use_ckpt and (chunk_size is None or chunk_size >= 1024):
                 chunk_size = 512
+            if use_ckpt and not getattr(self, "_ckpt_logged", False):
+                self._ckpt_logged = True
+                if self._prompt_progress_enabled():
+                    print(
+                        f"[text_encoder_checkpoint] ACTIVE | pairs={len(pair_idx)} "
+                        f"chunk={chunk_size} training={self.training}",
+                        flush=True,
+                    )
 
             def _encode_comp(start, end):
                 ids = token_ids[0]
