@@ -77,14 +77,22 @@ def train_one_epoch(
 
         # 处理 loss（use_amp 时用 GradScaler 防止 fp16 梯度下溢）
         total = loss_dict["total_loss"]
+        grad_accum_steps = max(1, int(cfg.get("grad_accum_steps", 1)))
+        total = total / grad_accum_steps  # normalize for accumulation
+
         if scaler is not None:
             scaler.scale(total).backward()
-            scaler.step(optimizer)
-            scaler.update()
         else:
             total.backward()
-            optimizer.step()
-        optimizer.zero_grad()
+
+        # Step optimizer only after accumulating enough gradients
+        if (i + 1) % grad_accum_steps == 0 or (i + 1) == num_batches:
+            if scaler is not None:
+                scaler.step(optimizer)
+                scaler.update()
+            else:
+                optimizer.step()
+            optimizer.zero_grad()
 
         with torch.no_grad():
             loss_names = sorted(loss_dict.keys())

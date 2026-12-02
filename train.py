@@ -161,8 +161,13 @@ def _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size):
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
 
 
-def _wrap_fsdp(model, rank):
+def _wrap_fsdp(model, rank, cfg=None):
     """FSDP-wrap a model with standard settings."""
+    # CPU offload: reduces GPU memory at the cost of speed.
+    # Enable via config: fsdp_cpu_offload: true
+    cpu_offload = CPUOffload(
+        offload_params=bool(cfg.get("fsdp_cpu_offload", False)) if cfg else False
+    )
     return FSDP(
         model,
         device_id=rank,
@@ -171,7 +176,7 @@ def _wrap_fsdp(model, rank):
         sync_module_states=True,
         backward_prefetch=BackwardPrefetch.BACKWARD_POST,
         limit_all_gathers=True,
-        cpu_offload=CPUOffload(offload_params=False),
+        cpu_offload=cpu_offload,
     )
 
 
@@ -264,7 +269,7 @@ def main(rank, world_size, cfg):
         model.backbone.text_finetune_method = "none"
 
         # FSDP
-        fsdp_model = _wrap_fsdp(model, rank)
+        fsdp_model = _wrap_fsdp(model, rank, cfg)
         logger.stop_timer(rank, "load model", "Stage 1 model initialized")
 
         # Criterion (stage1: object classification only)
@@ -391,7 +396,7 @@ def main(rank, world_size, cfg):
     _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size)
     logger.stop_timer(rank, "vocab embedding", "Stage 2 vocab embeddings built")
 
-    fsdp_model = _wrap_fsdp(model, rank)
+    fsdp_model = _wrap_fsdp(model, rank, cfg)
     logger.stop_timer(rank, "load model", "Stage 2 model initialized")
 
     if cfg.model_name == "core":
