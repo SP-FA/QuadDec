@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-from utils.criterions.criterion import SetCriterion, classification_loss
+from utils.criterions.criterion import SetCriterion, classification_loss, logit_adjust
 from utils.misc import vocab_logits
 
 
@@ -18,9 +18,7 @@ class CORECriterion(SetCriterion):
         """Enable logit-adjusted CE with per-task class frequencies."""
         self.logit_adjustment = dict(
             tau=tau,
-            freq_a=freq_a,
-            freq_o=freq_o,
-            freq_c=freq_c,
+            freqs=(freq_a, freq_o, freq_c),
         )
 
     def forward(self, res, batch, model):
@@ -32,14 +30,6 @@ class CORECriterion(SetCriterion):
 
         is_stage1 = self.current_stage == "stage1"
 
-        # Build per-task logit adjustment for this forward pass
-        la_adj = None
-        if self.logit_adjustment is not None:
-            la_adj = dict(
-                tau=self.logit_adjustment["tau"],
-                freq=self.logit_adjustment["freq_a"],
-            )
-
         # --- 分类损失（la/lc 在 Stage 1 中不参与 total_loss，仅 lo 有效） ---
         la, lo, lc = classification_loss(
             res["output_v"],
@@ -47,22 +37,8 @@ class CORECriterion(SetCriterion):
             attr_label, obj_label, pair_label,
             self.cfg.temperature,
             label_smoothing=self.cfg.get("label_smoothing", 0.0),
-            logit_adjustment=la_adj,
+            logit_adjustment=self.logit_adjustment,
         )
-        # Apply logit adjustment to object loss separately
-        if self.logit_adjustment is not None:
-            lo_adj = dict(
-                tau=self.logit_adjustment["tau"],
-                freq=self.logit_adjustment["freq_o"],
-            )
-            # Recompute lo with adjustment by calling classification_loss
-            # with only o-component enabled via a dedicated path.
-            # Simpler: directly compute logit-adjusted CE for o.
-            z_o = res["output_v"][:, 1, :]
-            logits_o = vocab_logits(z_o, t_o, self.cfg.temperature)
-            freq = lo_adj["freq"].to(logits_o.device).clamp_min(1e-8)
-            logits_o = logits_o + lo_adj["tau"] * torch.log(freq)
-            lo = F.cross_entropy(logits_o, obj_label)
 
         # --- Bank consistency（训练期记忆库的偏置加在 pair logits 上）---
         # ``mb_bias`` 由 engine 用 GT 标签构建的 bank 在 no_grad 下算出，
@@ -74,6 +50,12 @@ class CORECriterion(SetCriterion):
             # 放大/抑制各类 logits，而非线性平移。gate=1 时无影响。
             gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
             logits_c = vocab_logits(z_c, t_c, self.cfg.temperature)
+            if self.logit_adjustment is not None:
+                logits_c = logit_adjust(
+                    logits_c,
+                    self.logit_adjustment["tau"],
+                    self.logit_adjustment["freqs"][2],
+                )
             gate = 1.0 + gate_scale * torch.tanh(mb_bias)
             lc = F.cross_entropy(logits_c * gate, pair_label)
 

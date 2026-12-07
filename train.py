@@ -428,7 +428,10 @@ def main(rank, world_size, cfg):
         freq_a = freq_a / freq_a.sum()
         # Composition frequencies
         pair_labels = train_labels.get("pair_label")
-        pair_counts = np.bincount(pair_labels, minlength=len(train_dataset.vocab["all_pair"]["id2str"]))
+        # pair_label 是 train_pair 行序（与训练期 t_c = train_id_pair 对齐），
+        # minlength 必须用 train_pair 而非 all_pair，否则 freq_c (7767) 与
+        # logits_c (5592) 维度不匹配。
+        pair_counts = np.bincount(pair_labels, minlength=len(train_dataset.vocab["train_pair"]["id2str"]))
         freq_c = torch.from_numpy(pair_counts.astype(np.float32))
         freq_c = freq_c / freq_c.sum()
         criterion.set_logit_adjustment(freq_a, freq_o, freq_c, tau=logit_adj_tau)
