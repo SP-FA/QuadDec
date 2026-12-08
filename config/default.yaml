@@ -58,6 +58,18 @@ core:
   memory_bank_epsilon: 0.2               # 相对岭系数：cov += eps * mean(diag(cov)) * I (S7)
   memory_bank_l2norm: true               # 入库/查询的 patch 描述子做 L2 归一化 (S8)
   memory_bank_row_zscore: true           # 按行在已观测类上 z-score (S4)
+  # ---- 解耦 + 去图像级干扰（v3）----
+  # 存库/查询前，把 patch 先映射到各分支自己的空间：
+  #   none     : 直接用原始 CLIP patch（v2 旧行为，两个库可能存同一向量）
+  #   value    : 只过分支的 V 投影
+  #   evidence : 过 V + 输出投影 linear(V(.))，即分支证据空间（推荐）
+  memory_bank_decouple_mode: "evidence"
+  # 每张图、每一层减去该层全部 patch 的均值后再入库/查询，
+  # 去掉图像级偏移，避免距离被图像差异而非 obj/attr 语义主导。
+  memory_bank_image_center: true
+  # 协方差口径：branch = attr/obj 各估一份（解耦后推荐）；
+  #            shared = 两库 patch 合并估一份（v2 旧行为，仅用于对照）
+  memory_bank_cov: "branch"
   memory_bank_layer_weight: true         # 按层注意力质量加权，而非等权平均 (S17)
   memory_bank_patch_weight: true         # 按 patch 注意力分数加权，而非等权平均 (S18)
   memory_bank_ckpt: ""                   # 可选统计量文件（会校验 layer_indices）
@@ -74,6 +86,9 @@ core:
   memory_bank_train_refresh_every: 20    # 每 N 个 batch 重算协方差逆/白化均值（训练内）
   memory_bank_train_sync_every: 50       # 多卡 all_reduce 充分统计量的间隔（batch）
   memory_bank_train_warmup: 200          # 前 N 个 batch 只累积不施加偏置（让协方差先稳定）
+  # v3 描述子经过可训练的分支投影，特征空间随训练漂移；True 时每个 epoch
+  # 清空重建，warmup 也按 epoch 内 batch 计。
+  memory_bank_train_reset_each_epoch: true
   # ---- bank 融合方式 ----
   # logits *= 1 + gate_scale·tanh(bias)；gate_scale=0 等价于无 bank
   memory_bank_gate_scale: 0.1            # gate 开度（0 = 等价于无 bank；1 = tanh 满幅）

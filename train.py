@@ -450,7 +450,7 @@ def main(rank, world_size, cfg):
     if (cfg.get("memory_bank_train", False)
             and cfg.get("use_memory_bank", False)
             and cfg.model_name == "core"):
-        from model.memory_bank import PatchMemoryBank
+        from model.memory_bank import PatchMemoryBank, feature_mode_from_cfg
 
         memory_bank = PatchMemoryBank(
             dim=cfg.dim,
@@ -463,6 +463,8 @@ def main(rank, world_size, cfg):
             refresh_every=cfg.get("memory_bank_train_refresh_every", 20),
             l2norm=cfg.get("memory_bank_l2norm", True),
             row_zscore=cfg.get("memory_bank_row_zscore", True),
+            cov_mode=cfg.get("memory_bank_cov", "branch"),
+            feature_mode=feature_mode_from_cfg(cfg),
         )
         train_id_pair = train_dataset.vocab["train_id_pair"]
         if rank == 0:
