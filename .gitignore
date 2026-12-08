@@ -13,4 +13,5 @@ docs/
 scripts/
 .claude/
 config/ablation/
+config/optimize/
 .claude/
