@@ -15,3 +15,6 @@ scripts/
 config/ablation/
 config/optimize/
 .claude/
+
+run_ablation.sh
+run_all_branches.sh
