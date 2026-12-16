@@ -5,6 +5,12 @@ from torch.nn.modules.loss import CrossEntropyLoss
 from utils import vocab_logits
 
 
+def logit_adjust(logits: torch.Tensor, tau: float, freq: torch.Tensor) -> torch.Tensor:
+    """Debias logits by the training prior: logits + tau * log(freq)."""
+    prior = freq.to(logits.device).clamp_min(1e-8)
+    return logits + tau * torch.log(prior)  # + because log(prior) < 0
+
+
 def classification_loss(
     out: torch.Tensor,
     t_a, t_o, t_c: torch.Tensor,
@@ -12,6 +18,8 @@ def classification_loss(
     obj_label: torch.Tensor,
     comp_label: torch.Tensor,
     temperature: float = 0.07,
+    label_smoothing: float = 0.0,
+    logit_adjustment: dict | None = None,
 ) -> torch.Tensor:
     """Full-vocabulary classification: sum of attr / obj / comp cross-entropy.
 
@@ -19,15 +27,33 @@ def classification_loss(
         out: [B, 3, C]  (attr, obj, comp features)
         t_a/t_o/t_c: [K, C]  CLIP text embeddings
         attr_label, obj_label, comp_label: [B] long, aligned with the vocabs
+        label_smoothing: label-smoothing factor (0 = none).  Applied only when
+            logit_adjustment is None (incompatible with manual logit adjustment).
+        logit_adjustment: optional dict with keys 'tau' (float) and 'freqs'
+            (tuple of (freq_a, freq_o, freq_c), each a tensor of per-class
+            training frequencies).  When set, logits are debiased as
+            logits + tau * log(freq) per task before CE (Menon et al., 2021).
     """
     z_a = out[:, 0, :]
     z_o = out[:, 1, :]
     z_c = out[:, 2, :]
 
-    ce = CrossEntropyLoss()
-    l_a = ce(vocab_logits(z_a, t_a, temperature), attr_label)
-    l_o = ce(vocab_logits(z_o, t_o, temperature), obj_label)
-    l_c = ce(vocab_logits(z_c, t_c, temperature), comp_label)
+    def _ce(logits, targets, freq=None):
+        if logit_adjustment is not None:
+            tau = logit_adjustment["tau"]
+            # Clip freq to avoid log(0)
+            prior = freq.to(logits.device).clamp_min(1e-8)
+            logits = logits + tau * torch.log(prior)  # + because log(prior) < 0
+        return CrossEntropyLoss(label_smoothing=label_smoothing)(logits, targets)
+
+    if logit_adjustment is not None:
+        freq_a, freq_o, freq_c = logit_adjustment["freqs"]
+    else:
+        freq_a = freq_o = freq_c = None
+
+    l_a = _ce(vocab_logits(z_a, t_a, temperature), attr_label, freq_a)
+    l_o = _ce(vocab_logits(z_o, t_o, temperature), obj_label, freq_o)
+    l_c = _ce(vocab_logits(z_c, t_c, temperature), comp_label, freq_c)
     return l_a, l_o, l_c
 
 

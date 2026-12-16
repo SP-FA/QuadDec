@@ -14,14 +14,14 @@ clip_arch: "ViT-B/32"  # "ViT-L/14" | "ViT-B/32"
 # CLIP 多尺度特征提取：指定需要提取特征的 transformer 层索引
 # 负数表示从最后一层倒数，例如 [-1] = 仅最后一层
 # ViT-B/32 共 12 层，索引 0~11，ViT-L/14 共 24 层
-layer_indices: [4, 5, 6, 7, 8, 9, 10, 11]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11] | [1, 2, 3, -3, -2, -1]
+layer_indices: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]  # [-1] | [3, 7, 11] | [1, 5, 9, 11] | [1, 3, 5, 7, 9, 11] | [1, 2, 3, -3, -2, -1]
 
 # dim: 768
 dropout: 0.1
 n_heads: 8
 
 # 预测头（a_head / o_head）
-head_hidden_mult: 2     # 隐藏层宽度 = dim * mult
+head_hidden_mult: 2  # 隐藏层宽度 = dim * mult
 head_dropout: 0.2
 
 model_name: "core"  # "core" | "cspq"
@@ -39,42 +39,56 @@ core:
   # c_head: z_c = c_head([a, o]) 组合残差
   c_head_hidden_mult: 4
   c_head_dropout: 0.2
-  # Two-stage GQA bbox training (Scheme 3)
+  # Two-stage GQA training
   # Set stage1_epochs > 0 to enable automatic Stage 1 → Stage 2 training.
-  stage1_epochs: 20                # 0 = disabled
-  stage1_lr: 0.0001               # Stage 1 learning rate (o_attn/o_head/o_query from scratch)
+  stage1_epochs: 20             # 0 = disabled
+  stage1_lr: 0.0001             # Stage 1 learning rate
   stage1_weight_decay: 0.00001
-  lambda_aux_obj: 0.1              # Stage 1 中 aux_o（选中 patch 上的物体自洽损失）权重
+  lambda_aux_obj: 0.1           # Stage 1 中 aux_o 权重
   # Regularization for learnable prompt embeddings (CIA-CZSL/Troika: 0.3)
   attr_dropout: 0.3
 
-  # ---- Patch Memory Bank (separate attr / obj) ----
-  # 评估期在线累积的 PaDiM 式 patch 记忆库：每层一个共享协方差 + 每类均值。
+  # ---- Patch Memory Bank ----
+  # 评估期在线累积的记忆库
   # v2：bank 不再改动主指标的 logits，而是与 raw logits 并行输出一份读数
-  #（S2/S3），因此无论 bank 好坏都不会污染 AUC。本实验分支默认开启；
-  # 想跑纯基线把它设成 false 即可（行为与之前完全一致）。
+  #（S2/S3），因此无论 bank 好坏都不会污染 AUC
+  # 想跑纯基线把它设成 false 即可
   use_memory_bank: true
-  memory_bank_topk: 10                    # 每层按分数取 top-K patch
-  memory_bank_epsilon: 0.2                # 相对岭系数：cov += eps * mean(diag(cov)) * I (S7)
-  memory_bank_l2norm: true                # 入库/查询的 patch 描述子做 L2 归一化 (S8)
-  memory_bank_row_zscore: true            # 按行在已观测类上 z-score (S4)
-  memory_bank_layer_weight: true          # 按层注意力质量加权，而非等权平均 (S17)
-  memory_bank_patch_weight: true          # 按 patch 注意力分数加权，而非等权平均 (S18)
-  memory_bank_ckpt: ""                    # 可选统计量文件（会校验 layer_indices）
-  memory_bank_refresh_every: 1            # 每 N 个 batch 重算协方差逆/白化均值
-  memory_bank_query_before_update: true   # 先查询后累积，避免自污染
-  memory_bank_sync_ranks: true            # all_reduce 各 rank 的充分统计量（增量式，S12）
-  memory_bank_sync_every: 10              # 开启同步时的间隔（batch）
+  memory_bank_topk: 10                   # 每层按分数取 top-K patch
+  memory_bank_epsilon: 0.2               # 相对岭系数：cov += eps * mean(diag(cov)) * I (S7)
+  memory_bank_l2norm: true               # 入库/查询的 patch 描述子做 L2 归一化 (S8)
+  memory_bank_row_zscore: true           # 按行在已观测类上 z-score (S4)
+  # ---- 解耦 + 去图像级干扰（v3）----
+  # 存库/查询前，把 patch 先映射到各分支自己的空间：
+  #   none     : 直接用原始 CLIP patch（v2 旧行为，两个库可能存同一向量）
+  #   value    : 只过分支的 V 投影
+  #   evidence : 过 V + 输出投影 linear(V(.))，即分支证据空间（推荐）
+  memory_bank_decouple_mode: "evidence"
+  # 每张图、每一层减去该层全部 patch 的均值后再入库/查询，
+  # 去掉图像级偏移，避免距离被图像差异而非 obj/attr 语义主导。
+  memory_bank_image_center: true
+  # 协方差口径：branch = attr/obj 各估一份（解耦后推荐）；
+  #            shared = 两库 patch 合并估一份（v2 旧行为，仅用于对照）
+  memory_bank_cov: "branch"
+  memory_bank_layer_weight: true         # 按层注意力质量加权，而非等权平均 (S17)
+  memory_bank_patch_weight: true         # 按 patch 注意力分数加权，而非等权平均 (S18)
+  memory_bank_ckpt: ""                   # 可选统计量文件（会校验 layer_indices）
+  memory_bank_refresh_every: 1           # 每 N 个 batch 重算协方差逆/白化均值
+  memory_bank_query_before_update: true  # 先查询后累积，避免自污染
+  memory_bank_sync_ranks: true           # all_reduce 各 rank 的充分统计量（增量式，S12）
+  memory_bank_sync_every: 10             # 开启同步时的间隔（batch）
 
-  # ---- Training-time memory bank（协同训练）----
-  # true 时 bank 在训练集上用 **GT 标签**在线累积（query-before-update），
+  # ---- Training-time memory bank ----
+  # true 时 bank 在训练集上用 GT 标签在线累积，
   # 每个 batch 把 bank 偏置经 gate 缩放后加回 pair logits 一起算 CE；
   # 偏置在 no_grad 下计算，梯度只回传到模型自身的 z_c。eval 直接复用训练
-  # 统计量（只查询、不再累积）。需要 use_memory_bank: true 才会生效。
   memory_bank_train: true
-  memory_bank_train_refresh_every: 20     # 每 N 个 batch 重算协方差逆/白化均值（训练内）
-  memory_bank_train_sync_every: 50        # 多卡 all_reduce 充分统计量的间隔（batch）
-  memory_bank_train_warmup: 200           # 前 N 个 batch 只累积不施加偏置（让协方差先稳定）
+  memory_bank_train_refresh_every: 20    # 每 N 个 batch 重算协方差逆/白化均值（训练内）
+  memory_bank_train_sync_every: 50       # 多卡 all_reduce 充分统计量的间隔（batch）
+  memory_bank_train_warmup: 200          # 前 N 个 batch 只累积不施加偏置（让协方差先稳定）
+  # v3 描述子经过可训练的分支投影，特征空间随训练漂移；True 时每个 epoch
+  # 清空重建，warmup 也按 epoch 内 batch 计。
+  memory_bank_train_reset_each_epoch: true
   # ---- bank 融合方式 ----
   # logits *= 1 + gate_scale·tanh(bias)；gate_scale=0 等价于无 bank
   memory_bank_gate_scale: 0.1            # gate 开度（0 = 等价于无 bank；1 = tanh 满幅）
@@ -95,7 +109,7 @@ cspq:
 # training
 B: 64  # batch size
 epochs: 40
-lr: 0.000025  # 0.000025
+lr: 0.00005  # 0.000025
 weight_decay: 0.00001
 step_size: 5
 gamma: 0.5
@@ -151,4 +165,4 @@ o_infer_weight: 1.0   # pair logits 中物体后验 pred_o 的权重（0 = 退�
 c_infer_weight: 0.1   # pair logits 中组合头 logits_c 的权重
 cls_infer_weight: 0.0  # CLS→text pair 零样本 logits 的权重（0 = 仅用于 cls_head_acc 诊断）
 
-checkpoint: "./output/checkpoint/C-GQA/close_world/checkpoint_epoch_39.pth"
+checkpoint: ""  # "./output/checkpoint/C-GQA/close_world/checkpoint_epoch_39.pth"

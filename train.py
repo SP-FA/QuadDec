@@ -62,7 +62,17 @@ def setup(rank, world_size):
 def setup_optimizer(model, cfg):
     params = [p for p in model.parameters() if p.requires_grad]
     optimizer = optim.AdamW(params, lr=float(cfg.lr), weight_decay=float(cfg.weight_decay))
-    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+
+    lr_schedule = cfg.get("lr_schedule", "step")
+    if lr_schedule == "cosine":
+        T_max = cfg.get("cosine_T_max", cfg.epochs)
+        eta_min = cfg.get("cosine_eta_min", cfg.lr * 0.01)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=T_max, eta_min=eta_min)
+    else:
+        scheduler = optim.lr_scheduler.StepLR(
+            optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+
     scaler = GradScaler() if cfg.use_amp else None
     return optimizer, scheduler, scaler
 
@@ -122,8 +132,19 @@ def save_model(
 def setup_stage1_optimizer(model, cfg):
     """Stage 1 optimizer: only trainable params, higher lr from stage1_lr."""
     params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = optim.AdamW(params, lr=float(cfg.stage1_lr), weight_decay=float(cfg.stage1_weight_decay))
-    scheduler = optim.lr_scheduler.StepLR(optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+    lr = float(cfg.stage1_lr)
+    optimizer = optim.AdamW(params, lr=lr, weight_decay=float(cfg.stage1_weight_decay))
+
+    lr_schedule = cfg.get("lr_schedule", "step")
+    if lr_schedule == "cosine":
+        T_max = cfg.get("cosine_T_max", cfg.epochs)
+        eta_min = cfg.get("cosine_eta_min", lr * 0.01)
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=T_max, eta_min=eta_min)
+    else:
+        scheduler = optim.lr_scheduler.StepLR(
+            optimizer, step_size=cfg.step_size, gamma=cfg.gamma)
+
     scaler = GradScaler() if cfg.use_amp else None
     return optimizer, scheduler, scaler
 
@@ -140,8 +161,13 @@ def _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size):
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
 
 
-def _wrap_fsdp(model, rank):
+def _wrap_fsdp(model, rank, cfg=None):
     """FSDP-wrap a model with standard settings."""
+    # CPU offload: reduces GPU memory at the cost of speed.
+    # Enable via config: fsdp_cpu_offload: true
+    cpu_offload = CPUOffload(
+        offload_params=bool(cfg.get("fsdp_cpu_offload", False)) if cfg else False
+    )
     return FSDP(
         model,
         device_id=rank,
@@ -150,7 +176,7 @@ def _wrap_fsdp(model, rank):
         sync_module_states=True,
         backward_prefetch=BackwardPrefetch.BACKWARD_POST,
         limit_all_gathers=True,
-        cpu_offload=CPUOffload(offload_params=False),
+        cpu_offload=cpu_offload,
     )
 
 
@@ -243,7 +269,7 @@ def main(rank, world_size, cfg):
         model.backbone.text_finetune_method = "none"
 
         # FSDP
-        fsdp_model = _wrap_fsdp(model, rank)
+        fsdp_model = _wrap_fsdp(model, rank, cfg)
         logger.stop_timer(rank, "load model", "Stage 1 model initialized")
 
         # Criterion (stage1: object classification only)
@@ -370,7 +396,7 @@ def main(rank, world_size, cfg):
     _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size)
     logger.stop_timer(rank, "vocab embedding", "Stage 2 vocab embeddings built")
 
-    fsdp_model = _wrap_fsdp(model, rank)
+    fsdp_model = _wrap_fsdp(model, rank, cfg)
     logger.stop_timer(rank, "load model", "Stage 2 model initialized")
 
     if cfg.model_name == "core":
@@ -385,6 +411,32 @@ def main(rank, world_size, cfg):
         ))
     criterion.set_vocab_embeddings(train_dataset.vocab_embed["train"])
 
+    # Logit-Adjusted CE: compute per-class training frequencies
+    logit_adj_tau = cfg.get("logit_adj_tau", 0.0)
+    if logit_adj_tau > 0 and cfg.model_name == "core":
+        import numpy as np
+        train_labels = train_dataset.label
+        # Object frequencies
+        obj_labels = train_labels.get("obj_label")
+        obj_counts = np.bincount(obj_labels, minlength=len(train_dataset.vocab["obj"]["id2str"]))
+        freq_o = torch.from_numpy(obj_counts.astype(np.float32))
+        freq_o = freq_o / freq_o.sum()
+        # Attribute frequencies
+        attr_labels = train_labels.get("attr_label")
+        attr_counts = np.bincount(attr_labels, minlength=len(train_dataset.vocab["attr"]["id2str"]))
+        freq_a = torch.from_numpy(attr_counts.astype(np.float32))
+        freq_a = freq_a / freq_a.sum()
+        # Composition frequencies
+        pair_labels = train_labels.get("pair_label")
+        # pair_label 是 train_pair 行序（与训练期 t_c = train_id_pair 对齐），
+        # minlength 必须用 train_pair 而非 all_pair，否则 freq_c (7767) 与
+        # logits_c (5592) 维度不匹配。
+        pair_counts = np.bincount(pair_labels, minlength=len(train_dataset.vocab["train_pair"]["id2str"]))
+        freq_c = torch.from_numpy(pair_counts.astype(np.float32))
+        freq_c = freq_c / freq_c.sum()
+        criterion.set_logit_adjustment(freq_a, freq_o, freq_c, tau=logit_adj_tau)
+        logger.info(f"Logit-adjusted CE enabled: tau={logit_adj_tau}")
+
     optimizer, scheduler, scaler = setup_optimizer(fsdp_model, cfg)
 
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
@@ -398,7 +450,7 @@ def main(rank, world_size, cfg):
     if (cfg.get("memory_bank_train", False)
             and cfg.get("use_memory_bank", False)
             and cfg.model_name == "core"):
-        from model.memory_bank import PatchMemoryBank
+        from model.memory_bank import PatchMemoryBank, feature_mode_from_cfg
 
         memory_bank = PatchMemoryBank(
             dim=cfg.dim,
@@ -411,6 +463,8 @@ def main(rank, world_size, cfg):
             refresh_every=cfg.get("memory_bank_train_refresh_every", 20),
             l2norm=cfg.get("memory_bank_l2norm", True),
             row_zscore=cfg.get("memory_bank_row_zscore", True),
+            cov_mode=cfg.get("memory_bank_cov", "branch"),
+            feature_mode=feature_mode_from_cfg(cfg),
         )
         train_id_pair = train_dataset.vocab["train_id_pair"]
         if rank == 0:

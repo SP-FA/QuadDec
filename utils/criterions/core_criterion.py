@@ -1,7 +1,7 @@
 import torch
 import torch.nn.functional as F
 
-from utils.criterions.criterion import SetCriterion, classification_loss
+from utils.criterions.criterion import SetCriterion, classification_loss, logit_adjust
 from utils.misc import vocab_logits
 
 
@@ -11,6 +11,15 @@ class CORECriterion(SetCriterion):
         # "stage1" | "stage2"；由 train.py 在构造后显式设置
         self.current_stage = "stage2"
         self.lambda_aux_obj = cfg.get("lambda_aux_obj", 0.1)
+        # Logit-adjusted CE: set by train.py after computing class frequencies
+        self.logit_adjustment: dict | None = None
+
+    def set_logit_adjustment(self, freq_a, freq_o, freq_c, tau: float = 1.0):
+        """Enable logit-adjusted CE with per-task class frequencies."""
+        self.logit_adjustment = dict(
+            tau=tau,
+            freqs=(freq_a, freq_o, freq_c),
+        )
 
     def forward(self, res, batch, model):
         d = res["output_v"].device
@@ -27,6 +36,8 @@ class CORECriterion(SetCriterion):
             t_a, t_o, t_c,
             attr_label, obj_label, pair_label,
             self.cfg.temperature,
+            label_smoothing=self.cfg.get("label_smoothing", 0.0),
+            logit_adjustment=self.logit_adjustment,
         )
 
         # --- Bank consistency（训练期记忆库的偏置加在 pair logits 上）---
@@ -39,6 +50,12 @@ class CORECriterion(SetCriterion):
             # 放大/抑制各类 logits，而非线性平移。gate=1 时无影响。
             gate_scale = self.cfg.get("memory_bank_gate_scale", 0.1)
             logits_c = vocab_logits(z_c, t_c, self.cfg.temperature)
+            if self.logit_adjustment is not None:
+                logits_c = logit_adjust(
+                    logits_c,
+                    self.logit_adjustment["tau"],
+                    self.logit_adjustment["freqs"][2],
+                )
             gate = 1.0 + gate_scale * torch.tanh(mb_bias)
             lc = F.cross_entropy(logits_c * gate, pair_label)
 

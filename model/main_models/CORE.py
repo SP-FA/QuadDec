@@ -40,6 +40,7 @@ class CORE(nn.Module):
             prompt_amp_dtype=cfg.get("prompt_amp_dtype", "float16"),
             prompt_progress=cfg.get("prompt_progress", True),
             attr_dropout=cfg.get("attr_dropout", 0.0),
+            text_encoder_checkpoint=cfg.get("text_encoder_checkpoint", False),
         )
         num_vit_layers = self.backbone.num_layers
         bad = [i for i in self.layer_indices
@@ -67,6 +68,20 @@ class CORE(nn.Module):
         self.threshold_k_min = cfg.get("threshold_k_min", 5)
         self.threshold_k_max_ratio = cfg.get("threshold_k_max_ratio", 0.5)
         self.threshold_degenerate_eps = cfg.get("threshold_degenerate_eps", 1e-3)
+
+        # 记忆库描述子：
+        # - decouple_mode: patch 存库前先过对应分支自己的 value/output 投影，
+        #   使同一 patch 在 attr / obj 两个库里是不同向量（解耦）；
+        #   "none" 保持旧行为，"value" 只用 V，"evidence" 用 linear(V(.))。
+        # - image_center: 每张图、每一层减去该层全部 patch 的均值，去掉
+        #   图像级偏移，使 bank 距离不被图像差异主导。
+        self.mb_decouple_mode = cfg.get("memory_bank_decouple_mode", "evidence")
+        if self.mb_decouple_mode not in ("none", "value", "evidence"):
+            raise ValueError(
+                "memory_bank_decouple_mode must be none|value|evidence, "
+                f"got {self.mb_decouple_mode!r}"
+            )
+        self.mb_image_center = bool(cfg.get("memory_bank_image_center", True))
 
         self.a_head = PredictHead(
             self.dim,
@@ -143,6 +158,78 @@ class CORE(nn.Module):
         epsilon = self.c_head(c_feat)
         return torch.stack([a, o, epsilon], 1)
 
+    def _branch_value(self, attn: MultiHeadAttention,
+                      patches: torch.Tensor) -> torch.Tensor:
+        """Per-token branch value projection ``V(x)`` (no head split needed)."""
+        return patches @ attn.V.weight.t() + attn.V.bias
+
+    def _branch_evidence(self, attn: MultiHeadAttention,
+                         patches: torch.Tensor) -> torch.Tensor:
+        """Per-token branch evidence: ``linear(V(x))`` (value + output proj).
+
+        ``MultiHeadAttention`` computes ``linear(V(x))``; the head split is a
+        permutation and the output ``linear`` acts token-wise, so this map is
+        exactly the space a branch's attention-pooled feature lives in:
+        ``sum_i alpha_i · linear(V(x_i)) == linear(sum_i alpha_i · V(x_i))``.
+        """
+        return attn.linear(self._branch_value(attn, patches))
+
+    def _decouple_patches(self, patches: torch.Tensor) -> tuple:
+        """Map raw patch tokens into the two branch descriptor spaces.
+
+        Args:
+            patches: [B, L*N, D]  CLIP patch tokens stacked over layers.
+
+        Returns:
+            (attr_desc, obj_desc): [B, L*N, D] each.  The same patch becomes two
+            different vectors, because the projections belong to two branches
+            trained by two different losses.
+        """
+        if self.mb_decouple_mode == "none":
+            return patches, patches
+        if self.mb_decouple_mode == "value":
+            return (self._branch_value(self.a_attn, patches),
+                    self._branch_value(self.o_attn, patches))
+        return (self._branch_evidence(self.a_attn, patches),
+                self._branch_evidence(self.o_attn, patches))
+
+    def _center_per_layer(self, desc: torch.Tensor) -> torch.Tensor:
+        """Subtract the per-image, per-layer patch mean (image nuisance).
+
+        A per-image appearance offset (lighting / scene / style) is shared by
+        every patch of that image, so it survives global whitening and makes
+        the bank distance track image difference instead of semantics.  The
+        mean here is taken over *all* patch tokens of the layer (not only the
+        selected ones) and is a fixed, permutation-invariant quantity, so the
+        top-K selection is unchanged by it.
+        """
+        B = desc.shape[0]
+        x = desc.view(B, self.n_layers, -1, desc.shape[-1])
+        x = x - x.mean(dim=2, keepdim=True)
+        return x.view(desc.shape)
+
+    def memory_bank_descriptors(self, img_feat: torch.Tensor) -> tuple:
+        """Build the descriptors stored in / queried against the memory banks.
+
+        Called under ``no_grad`` by the engine.  The pipeline is shared by the
+        write and the query path, so the bank always compares like with like:
+
+            raw patch -> branch projection -> per-image layer centering
+
+        Returns:
+            (attr_desc, obj_desc): [B, L*N, D], float32（AMP 下 img_feat 可能是
+            fp16，逐图中心化的残差量级小，先升精度再减均值；同时关掉 autocast，
+            防止分支投影的 matmul 被压回 fp16 引入量化损失）。
+        """
+        # no_grad + autocast-off：描述子只供 bank 统计，不需要梯度/半精度。
+        with torch.autocast(device_type="cuda", enabled=False), torch.no_grad():
+            img_feat = img_feat.float()
+            attr_desc, obj_desc = self._decouple_patches(img_feat)
+            if self.mb_image_center:
+                attr_desc = self._center_per_layer(attr_desc)
+                obj_desc = self._center_per_layer(obj_desc)
+        return attr_desc, obj_desc
+
     def forward(self, batch, return_mb_data=False):
         image = batch["image"].to(next(self.parameters()).device)
         img_cls, img_feat, p_a, p_o = self.backbone.encode_image(
@@ -217,13 +304,23 @@ class CORE(nn.Module):
                 # 物体分数：o_attn 的全图权重，上面的 scores 就是它
                 obj_scores = scores
                 D = img_feat.shape[-1]
+                # 描述子：先解耦到各分支空间，再逐图逐层中心化。
+                # 同一 patch 因此以两个不同向量分别进入两个 bank。
+                attr_desc, obj_desc = self.memory_bank_descriptors(img_feat)
                 result["per_layer_attr_scores"] = attr_scores.view(
                     B, self.n_layers, n_per_layer
                 )
                 result["per_layer_obj_scores"] = obj_scores.view(
                     B, self.n_layers, n_per_layer
                 )
+                # 原始 patch（保持旧语义，供兼容/诊断）；两个分支描述子分开。
                 result["per_layer_patches"] = img_feat.view(
+                    B, self.n_layers, n_per_layer, D
+                )
+                result["per_layer_attr_patches"] = attr_desc.view(
+                    B, self.n_layers, n_per_layer, D
+                )
+                result["per_layer_obj_patches"] = obj_desc.view(
                     B, self.n_layers, n_per_layer, D
                 )
 
