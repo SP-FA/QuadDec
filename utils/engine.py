@@ -46,6 +46,14 @@ def train_one_epoch(
     use_bank = memory_bank is not None and train_id_pair is not None
     bank_warmup = max(0, int(cfg.get("memory_bank_train_warmup", 0)))
     bank_sync_every = max(1, int(cfg.get("memory_bank_train_sync_every", 50)))
+    # v3 描述子经过可训练的 a_attn / o_attn 投影（V + linear），其特征空间随
+    # 训练漂移。跨 epoch 累积的充分统计量不属于同一空间，因此在每个 epoch
+    # 起点清空重建，让库始终反映当前模型。
+    bank_reset_each_epoch = bool(
+        cfg.get("memory_bank_train_reset_each_epoch", True)
+    )
+    if use_bank and bank_reset_each_epoch and E > 0:
+        memory_bank.reset()
 
     num_batches = len(data_loader)
     epoch_loss_meters = {}
@@ -67,7 +75,10 @@ def train_one_epoch(
                     gt_labels=(batch["attr_label"], batch["obj_label"]),
                     update=True,
                 )
-                if bank_warmup <= 0 or (E * num_batches + i + 1) > bank_warmup:
+                if bank_warmup <= 0 or (
+                    (i + 1) > bank_warmup if bank_reset_each_epoch
+                    else (E * num_batches + i + 1) > bank_warmup
+                ):
                     res["mb_bias"] = bias_mb
         loss_dict = criterion(res, batch, model)
 
@@ -275,6 +286,10 @@ def _mb_compute_bias(memory_bank, res, all_id_pair, cfg, logits_heads=None,
     obj_sc = res.get("per_layer_obj_scores")
     if per_layer_p is None or attr_sc is None or obj_sc is None:
         return None, None
+    # 解耦后的两个分支描述子（CORE 在导出前已做分支投影 + 逐图中心化）。
+    # 旧模型没有这些 key，退回同一条 patch（保持兼容）。
+    attr_p_all = res.get("per_layer_attr_patches", per_layer_p)
+    obj_p_all = res.get("per_layer_obj_patches", per_layer_p)
 
     device = per_layer_p.device
     B, L, Np, D = per_layer_p.shape
@@ -293,7 +308,7 @@ def _mb_compute_bias(memory_bank, res, all_id_pair, cfg, logits_heads=None,
 
     all_id_pair = all_id_pair.to(device=device, dtype=torch.long)
 
-    def _topk(sc):
+    def _topk(sc, p_all):
         """Top-K (score, patch) pairs, restricted to mask-selected patches.
 
         Returns (scores, patches, valid_mask):
@@ -306,13 +321,14 @@ def _mb_compute_bias(memory_bank, res, all_id_pair, cfg, logits_heads=None,
         w, idx = sc.topk(K, dim=-1)                        # [B, L, K]
         valid = w.isfinite()
         idx_e = idx.unsqueeze(-1).expand(-1, -1, -1, D)
-        patches = per_layer_p.gather(2, idx_e)              # [B, L, K, D]
+        # attr / obj 各自从自己的描述子空间取 patch，而不是同一条 raw feat。
+        patches = p_all.gather(2, idx_e)                    # [B, L, K, D]
         # Zero out dummy patches so they don't affect bank sums
         patches = patches * valid.to(patches.dtype).unsqueeze(-1)
         return w, patches, valid
 
-    attr_topw, attr_p, attr_vm = _topk(attr_sc)
-    obj_topw, obj_p, obj_vm = _topk(obj_sc)
+    attr_topw, attr_p, attr_vm = _topk(attr_sc, attr_p_all)
+    obj_topw, obj_p, obj_vm = _topk(obj_sc, obj_p_all)
 
     attr_lw = _mb_layer_weights(attr_sc) if use_layer_w else None
     obj_lw = _mb_layer_weights(obj_sc) if use_layer_w else None
@@ -393,7 +409,7 @@ def evaluate(
             logger2.info("Memory bank: using training-time statistics (query only)")
             logger2.info(memory_bank.summary())
     elif use_mb:
-        from model.memory_bank import PatchMemoryBank
+        from model.memory_bank import PatchMemoryBank, feature_mode_from_cfg
 
         n_attrs = int(all_id_pair[:, 0].max().item()) + 1
         n_objs = int(all_id_pair[:, 1].max().item()) + 1
@@ -408,6 +424,8 @@ def evaluate(
             refresh_every=cfg.get("memory_bank_refresh_every", 1),
             l2norm=cfg.get("memory_bank_l2norm", True),
             row_zscore=cfg.get("memory_bank_row_zscore", True),
+            cov_mode=cfg.get("memory_bank_cov", "branch"),
+            feature_mode=feature_mode_from_cfg(cfg),
         )
         memory_bank = PatchMemoryBank(**bank_kwargs)
 
@@ -432,6 +450,8 @@ def evaluate(
                 f"eps={bank_kwargs['epsilon']} "
                 f"l2norm={bank_kwargs['l2norm']} "
                 f"row_zscore={bank_kwargs['row_zscore']} "
+                f"cov={bank_kwargs['cov_mode']} "
+                f"feature={bank_kwargs['feature_mode']} "
                 f"layer_weight={cfg.get('memory_bank_layer_weight', True)} "
                 f"patch_weight={cfg.get('memory_bank_patch_weight', True)} "
                 f"query_before_update="
