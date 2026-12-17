@@ -4,7 +4,7 @@ from torch import nn
 from model.clip import CLIP2
 from model.attention import MultiHeadAttention
 from model.sparse_patch import last_layer_threshold_mask
-from model.FFN import PredictHead
+from model.FFN import PredictHead, SafeBatchNorm1d
 
 
 class CORE(nn.Module):
@@ -96,7 +96,7 @@ class CORE(nn.Module):
         c_hidden = self.dim * cfg.get("c_head_hidden_mult", 4)
         self.c_head = nn.Sequential(
             nn.Linear(self.dim * 2, c_hidden),
-            nn.BatchNorm1d(c_hidden),
+            SafeBatchNorm1d(c_hidden),
             nn.ReLU(),
             nn.Dropout(p=cfg.get("c_head_dropout", 0.2)),
             nn.Linear(c_hidden, self.dim),
@@ -160,8 +160,13 @@ class CORE(nn.Module):
 
     def _branch_value(self, attn: MultiHeadAttention,
                       patches: torch.Tensor) -> torch.Tensor:
-        """Per-token branch value projection ``V(x)`` (no head split needed)."""
-        return patches @ attn.V.weight.t() + attn.V.bias
+        """Per-token branch value projection ``V(x)`` (no head split needed).
+
+        Goes through the ``nn.Linear`` module itself so the descriptor path can
+        never diverge from the parameterisation the branch actually trains
+        (e.g. if ``V`` later gains a LoRA / adapter wrapper).
+        """
+        return attn.V(patches)
 
     def _branch_evidence(self, attn: MultiHeadAttention,
                          patches: torch.Tensor) -> torch.Tensor:
@@ -171,6 +176,12 @@ class CORE(nn.Module):
         permutation and the output ``linear`` acts token-wise, so this map is
         exactly the space a branch's attention-pooled feature lives in:
         ``sum_i alpha_i · linear(V(x_i)) == linear(sum_i alpha_i · V(x_i))``.
+
+        ``V`` and ``linear`` are trained by the branch's own classification
+        loss (``la`` for ``a_attn``, ``lo`` for ``o_attn``) through the pooled
+        ``evidence`` / ``o_feat`` path.  The descriptor export below runs under
+        ``no_grad``, i.e. it only *reads* those parameters; it must not and
+        does not need to add a second gradient path.
         """
         return attn.linear(self._branch_value(attn, patches))
 
@@ -202,11 +213,22 @@ class CORE(nn.Module):
         mean here is taken over *all* patch tokens of the layer (not only the
         selected ones) and is a fixed, permutation-invariant quantity, so the
         top-K selection is unchanged by it.
+
+        Numerics / device safety:
+          * ``reshape`` (not ``view``) so a non-contiguous slice of the
+            backbone output (e.g. single-layer ``x_nld[:, 1:, :]``) can never
+            fail on a different memory layout / device.
+          * The subtraction is done in float32: under AMP the descriptors can
+            be fp16/bf16, where the residual after subtracting a ~O(1) mean is
+            small and loses most of its mantissa ("device-dependent" results).
+          * The mean is strictly per-image and per-layer, so it does not
+            depend on the batch size — a batch of 1 gives the exact same
+            descriptor as the same image inside a larger batch.
         """
-        B = desc.shape[0]
-        x = desc.view(B, self.n_layers, -1, desc.shape[-1])
-        x = x - x.mean(dim=2, keepdim=True)
-        return x.view(desc.shape)
+        B, T, D = desc.shape
+        x = desc.reshape(B, self.n_layers, -1, D).to(torch.float32)
+        x = x - x.mean(dim=2, keepdim=True, dtype=torch.float32)
+        return x.reshape(B, T, D).contiguous()
 
     def memory_bank_descriptors(self, img_feat: torch.Tensor) -> tuple:
         """Build the descriptors stored in / queried against the memory banks.
@@ -218,13 +240,24 @@ class CORE(nn.Module):
 
         Returns:
             (attr_desc, obj_desc): [B, L*N, D], float32（AMP 下 img_feat 可能是
-            fp16，逐图中心化的残差量级小，先升精度再减均值；同时关掉 autocast，
-            防止分支投影的 matmul 被压回 fp16 引入量化损失）。
+            fp16，逐图中心化的残差量级小，先升精度再减均值；同时关掉当前设备
+            的 autocast，防止分支投影的 matmul 被压回 fp16/bf16 引入量化损失）。
+            autocast 按 ``img_feat.device.type`` 关闭，而不是写死 "cuda"：
+            在 CPU / 其它设备上调试时同一段代码也必须得到 fp32 描述子。
         """
+        device_type = img_feat.device.type
+        if device_type in ("cuda", "cpu", "xpu"):
+            autocast_ctx = torch.autocast(device_type=device_type, enabled=False)
+        else:
+            autocast_ctx = torch.autocast(device_type="cuda", enabled=False)
         # no_grad + autocast-off：描述子只供 bank 统计，不需要梯度/半精度。
-        with torch.autocast(device_type="cuda", enabled=False), torch.no_grad():
-            img_feat = img_feat.float()
+        with autocast_ctx, torch.no_grad():
+            img_feat = img_feat.to(torch.float32)
             attr_desc, obj_desc = self._decouple_patches(img_feat)
+            # 分支投影若仍在低精度（例如设备不支持 autocast 关闭），这里
+            # 再强制升回 fp32 再做中心化。
+            attr_desc = attr_desc.to(torch.float32)
+            obj_desc = obj_desc.to(torch.float32)
             if self.mb_image_center:
                 attr_desc = self._center_per_layer(attr_desc)
                 obj_desc = self._center_per_layer(obj_desc)
@@ -259,7 +292,8 @@ class CORE(nn.Module):
             degenerate_eps=self.threshold_degenerate_eps,
         )
 
-        # 选择仅通过 key mask 生效：非选中 patch 的 attn 分数置 -1e9，
+        # 选择仅通过 key mask 生效：非选中 patch 的 attn 分数置为 dtype 下界
+        # （Attention 内部按 scores.dtype 取 finfo.min），
         # 数学上等价于 gather 出被选 patch 后再 attend（且变长 k 无需 padding）
         key_mask = mask.unsqueeze(1)  # [B, 1, N] → MHA 内广播为 [B,1,1,N]
         evidence, attn_a = self.a_attn(a_query, img_feat, img_feat, mask=key_mask)
@@ -299,7 +333,7 @@ class CORE(nn.Module):
                 # 属性分数：直接复用主前向那次已加 key mask 的 a_attn。
                 # 旧实现重跑一次不加 mask 的 a_attn，入库的 patch 与模型
                 # 实际用于判别的 patch 不是同一批（S15）。mask 外位置在
-                # softmax 里被置 -1e9，权重精确为 0，不会污染 top-K。
+                # softmax 里被置为 dtype 下界，权重精确为 0，不会污染 top-K。
                 attr_scores = attn_a.mean(1).squeeze(1)  # [B, N]
                 # 物体分数：o_attn 的全图权重，上面的 scores 就是它
                 obj_scores = scores

@@ -28,7 +28,11 @@ class Attention(nn.Module):
         else:          scores = torch.matmul(q, k.transpose(-2, -1)) / math.sqrt(C)
 
         if mask is not None:
-            scores = scores.masked_fill(mask == 0, -1e9)
+            # dtype-aware sentinel: -1e9 overflows fp16 (max magnitude 65504)
+            # under AMP autocast; finfo.min works for fp16/bf16/fp32 and
+            # underflows to exactly 0 after softmax.
+            neg = torch.finfo(scores.dtype).min
+            scores = scores.masked_fill(mask == 0, neg)
 
         if bias is not None:
             scores = scores + bias

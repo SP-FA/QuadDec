@@ -265,8 +265,9 @@ def _mb_compute_bias(memory_bank, res, all_id_pair, cfg, logits_heads=None,
     """Compute the separate memory-bank bias for the pair logits.
 
     Order matters: the bias is computed from the statistics of the *previous*
-    batches, then the current batch is accumulated (``query_before_update``),
-    so a sample never votes for its own label.
+    batches, then the current batch is accumulated (query before update), so a
+    sample never votes for its own label.  This order is mandatory and not
+    configurable.
 
     Args:
         gt_labels: optional ``(attr_label, obj_label)``.  When given, the bank
@@ -294,7 +295,6 @@ def _mb_compute_bias(memory_bank, res, all_id_pair, cfg, logits_heads=None,
     device = per_layer_p.device
     B, L, Np, D = per_layer_p.shape
     K = min(memory_bank.topk, Np)
-    query_first = cfg.get("memory_bank_query_before_update", True)
     use_layer_w = bool(cfg.get("memory_bank_layer_weight", True))
     use_patch_w = bool(cfg.get("memory_bank_patch_weight", True))
 
@@ -371,12 +371,10 @@ def _mb_compute_bias(memory_bank, res, all_id_pair, cfg, logits_heads=None,
 
     if not update:
         return _bias()
-    if query_first:
-        result = _bias()
-        _update()
-    else:
-        _update()
-        result = _bias()
+    # 先查询后累积（固定行为，不可配置）：本 batch 的 patch 尚未入库，
+    # 避免样本用自己的标签投票。
+    result = _bias()
+    _update()
     return result
 
 
@@ -454,9 +452,8 @@ def evaluate(
                 f"feature={bank_kwargs['feature_mode']} "
                 f"layer_weight={cfg.get('memory_bank_layer_weight', True)} "
                 f"patch_weight={cfg.get('memory_bank_patch_weight', True)} "
-                f"query_before_update="
-                f"{cfg.get('memory_bank_query_before_update', True)} "
-                f"sync_ranks={cfg.get('memory_bank_sync_ranks', True)}"
+                f"query_before_update=True "
+                f"sync_ranks=True"
             )
 
     num_batches = len(data_loader)
@@ -505,8 +502,9 @@ def evaluate(
                     pair_valid = pair_valid.unsqueeze(0).expand(
                         bias_mb.shape[0], -1).float()
                 sync_every = int(cfg.get("memory_bank_sync_every", 10))
-                if (update_bank and cfg.get("memory_bank_sync_ranks", True)
-                        and (i + 1) % max(1, sync_every) == 0):
+                # 跨 rank 同步固定开启（不可配置）：各 rank 只看到自己 shard 的
+                # 样本，不同步会让同一输入在不同卡上得到不同的 bank 偏置。
+                if update_bank and (i + 1) % max(1, sync_every) == 0:
                     memory_bank.sync_stats()
                 if rank == 0 and bias_mb is not None:
                     # 只用来看偏差量级，不参与任何指标（P1 诊断）。

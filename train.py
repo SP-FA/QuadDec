@@ -114,13 +114,20 @@ def save_model(
     with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
         cpu_state = model.state_dict()
 
+    # FSDP 下 optimizer.state_dict() 只含本 rank 持有的参数分片（以及少数
+    # 未分片的小参数），直接保存会丢掉其余 rank 的 Adam 动量，checkpoint 里
+    # 也就看不到 a_attn / o_attn 等分片参数的 optimizer state。必须用
+    # FSDP.optim_state_dict() 聚合为以参数名为 key 的完整状态；这是集合操作，
+    # 所有 rank 都要调用。
+    opt_state = FSDP.optim_state_dict(model, optimizer)
+
     if rank == 0:
         checkpoint_path = _checkpoint_path(cfg, name)
         os.makedirs(os.path.dirname(checkpoint_path), exist_ok=True)
         torch.save({
             "epoch": E,
             "model_state_dict": cpu_state,
-            "optimizer_state_dict": optimizer.state_dict(),
+            "optimizer_state_dict": opt_state,
             "scheduler_state_dict": scheduler.state_dict(),
             "loss": history,
             "best_metric": best_metric,
@@ -340,13 +347,21 @@ def main(rank, world_size, cfg):
                         f"    total_loss:   {avg_loss.get('total_loss', 0):.4f}"
                     )
 
-                    # Save best Stage 1 checkpoint by o_head_acc (primary Stage 1 metric)
+                # Save best Stage 1 checkpoint by o_head_acc.
+                # FSDP state_dict / optim_state_dict are collective, so the
+                # rank-0 improvement decision is broadcast and all ranks call
+                # save_model together.
+                improve_s1 = torch.zeros(1, device=rank)
+                if rank == 0 and stats is not None:
                     o_head = stats.get('o_head_acc', 0)
                     if not best_s1_metric or o_head > best_s1_metric.get('o_head_acc', -1):
                         best_s1_metric = copy.deepcopy(stats)
                         best_s1_metric['stage1_epoch'] = E
-                        save_model(E, rank, fsdp_model, s1_optimizer, s1_scheduler,
-                                   stage1_history, best_s1_metric, "stage1_best.pth", cfg)
+                        improve_s1[0] = 1.0
+                dist.broadcast(improve_s1, src=0)
+                if improve_s1.item() > 0:
+                    save_model(E, rank, fsdp_model, s1_optimizer, s1_scheduler,
+                               stage1_history, best_s1_metric, "stage1_best.pth", cfg)
 
         stage1_ckpt_path = _checkpoint_path(cfg, "stage1_best.pth")
         if rank == 0:
@@ -497,12 +512,24 @@ def main(rank, world_size, cfg):
             )
 
         # optimizer
-        opt_state_dict = FSDP.optim_state_dict_to_load(
-            model=fsdp_model,
-            optim=optimizer,
-            optim_state_dict=checkpoint["optimizer_state_dict"],
-        )
-        optimizer.load_state_dict(opt_state_dict)
+        opt_state = checkpoint.get("optimizer_state_dict")
+        if opt_state and opt_state.get("state") and all(
+                isinstance(k, str) for k in opt_state["state"].keys()):
+            opt_state_dict = FSDP.optim_state_dict_to_load(
+                model=fsdp_model,
+                optim=optimizer,
+                optim_state_dict=opt_state,
+            )
+            optimizer.load_state_dict(opt_state_dict)
+        elif opt_state:
+            # 旧 checkpoint：FSDP 下直接存了 optimizer.state_dict()，只有
+            # rank0 未分片参数的 int-id 局部状态，无法还原各 rank 动量。
+            # 跳过 optimizer 状态（Adam 重新起步），避免加载崩溃。
+            if rank == 0:
+                logger.info(
+                    "Resume: legacy rank-local optimizer state detected "
+                    "(not FSDP-aggregated); skipping optimizer state load"
+                )
 
         # scheduler
         if "scheduler_state_dict" in checkpoint:
