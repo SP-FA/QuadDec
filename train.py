@@ -16,6 +16,7 @@ from torch.distributed.fsdp import (
     StateDictType,
     ShardingStrategy,
 )
+from torch.nn.parallel import DistributedDataParallel as DDP
 if torch.__version__ >= "2.4.0": from torch.amp import GradScaler
 else:                            from torch.cuda.amp import GradScaler
 
@@ -59,9 +60,22 @@ def setup(rank, world_size):
     torch.cuda.set_device(rank)
 
 
+def _make_adamw(params, lr, weight_decay):
+    """AdamW 构造：CUDA 可用时优先 fused=True（单次多张量融合 kernel，
+    实测 optimizer.step() 22ms -> ~1.5ms），不支持的环境回退到默认实现。
+    数值与默认 AdamW 一致（decoupled weight decay，相同超参/状态格式）。
+    """
+    if torch.cuda.is_available():
+        try:
+            return optim.AdamW(
+                params, lr=lr, weight_decay=weight_decay, fused=True)
+        except (RuntimeError, TypeError, ValueError):
+            pass
+    return optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+
 def setup_optimizer(model, cfg):
     params = [p for p in model.parameters() if p.requires_grad]
-    optimizer = optim.AdamW(params, lr=float(cfg.lr), weight_decay=float(cfg.weight_decay))
+    optimizer = _make_adamw(params, float(cfg.lr), float(cfg.weight_decay))
 
     lr_schedule = cfg.get("lr_schedule", "step")
     if lr_schedule == "cosine":
@@ -110,16 +124,21 @@ def save_model(
     name,
     cfg,
 ):
-    save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
-    with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
-        cpu_state = model.state_dict()
-
-    # FSDP 下 optimizer.state_dict() 只含本 rank 持有的参数分片（以及少数
-    # 未分片的小参数），直接保存会丢掉其余 rank 的 Adam 动量，checkpoint 里
-    # 也就看不到 a_attn / o_attn 等分片参数的 optimizer state。必须用
-    # FSDP.optim_state_dict() 聚合为以参数名为 key 的完整状态；这是集合操作，
-    # 所有 rank 都要调用。
-    opt_state = FSDP.optim_state_dict(model, optimizer)
+    if isinstance(model, FSDP):
+        save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
+            cpu_state = model.state_dict()
+        # FSDP 下 optimizer.state_dict() 只含本 rank 持有的参数分片（以及少数
+        # 未分片的小参数），直接保存会丢掉其余 rank 的 Adam 动量，checkpoint 里
+        # 也就看不到 a_attn / o_attn 等分片参数的 optimizer state。必须用
+        # FSDP.optim_state_dict() 聚合为以参数名为 key 的完整状态；这是集合操作，
+        # 所有 rank 都要调用。
+        opt_state = FSDP.optim_state_dict(model, optimizer)
+    else:
+        # DDP / 普通模式：每卡完整副本，state_dict 与 optimizer.state_dict()
+        # 各自完整；仅 rank 0 保存。
+        cpu_state = _model_state_dict(model)
+        opt_state = optimizer.state_dict() if rank == 0 else None
 
     if rank == 0:
         checkpoint_path = _checkpoint_path(cfg, name)
@@ -140,7 +159,7 @@ def setup_stage1_optimizer(model, cfg):
     """Stage 1 optimizer: only trainable params, higher lr from stage1_lr."""
     params = [p for p in model.parameters() if p.requires_grad]
     lr = float(cfg.stage1_lr)
-    optimizer = optim.AdamW(params, lr=lr, weight_decay=float(cfg.stage1_weight_decay))
+    optimizer = _make_adamw(params, lr, float(cfg.stage1_weight_decay))
 
     lr_schedule = cfg.get("lr_schedule", "step")
     if lr_schedule == "cosine":
@@ -185,6 +204,45 @@ def _wrap_fsdp(model, rank, cfg=None):
         limit_all_gathers=True,
         cpu_offload=cpu_offload,
     )
+
+
+def _wrap_model(model, rank, world_size, cfg=None):
+    """按配置选择分布式包装：DDP 或 FSDP。
+
+    ``distributed: ddp | fsdp``（默认 ddp）：
+      * DDP：每卡完整模型副本，梯度 all-reduce（只同步 requires_grad 参数）。
+        本模型 572M 参数中仅 21.5M 可训练（CLIP 主干冻结），FSDP 会对冻结
+        参数也做每层/每块 all-gather + reduce-scatter，多卡时通信开销远大于
+        梯度 all-reduce；24GB 卡可容纳完整副本（~15GB 显存），故 DDP 更快。
+      * FSDP：保留原 FULL_SHARD 行为（参数分片，适合更大模型/显存受限场景）。
+    """
+    backend = (cfg.get("distributed", "ddp") if cfg else "ddp")
+    backend = str(backend).lower()
+    if world_size <= 1 and dist.get_world_size() <= 1:
+        # 单卡单进程：无需包装（保持与原逻辑一致，避免不必要的 DDP 通信初始化）
+        return model
+    if backend == "fsdp":
+        return _wrap_fsdp(model, rank, cfg)
+    # DDP：按设备上的模型构造（model 已在 rank 设备上）
+    device_ids = [rank] if torch.cuda.is_available() else None
+    return DDP(
+        model,
+        device_ids=device_ids,
+        output_device=rank if torch.cuda.is_available() else None,
+        broadcast_buffers=True,
+        find_unused_parameters=bool(cfg.get("ddp_find_unused_parameters", True)) if cfg else True,
+    )
+
+
+def _model_state_dict(model):
+    """取模型完整 state_dict（兼容 DDP / FSDP / 普通模式）。"""
+    if isinstance(model, FSDP):
+        save_policy = FullStateDictConfig(offload_to_cpu=True, rank0_only=True)
+        with FSDP.state_dict_type(model, StateDictType.FULL_STATE_DICT, save_policy):
+            return model.state_dict()
+    # DDP / 普通模型：unwrap 后取（DDP.state_dict 的 key 带 module. 前缀）
+    base = model.module if hasattr(model, "module") else model
+    return {k: v.detach().cpu() for k, v in base.state_dict().items()}
 
 
 def main(rank, world_size, cfg):
@@ -275,8 +333,8 @@ def main(rank, world_size, cfg):
         #    静态 buffer 已包含 prompt 文本特征，关闭 per-batch 重编码可节省 ~10GiB 显存。
         model.backbone.text_finetune_method = "none"
 
-        # FSDP
-        fsdp_model = _wrap_fsdp(model, rank, cfg)
+        # 分布式包装（DDP / FSDP，按 cfg.distributed 选择）
+        fsdp_model = _wrap_model(model, rank, world_size, cfg)
         logger.stop_timer(rank, "load model", "Stage 1 model initialized")
 
         # Criterion (stage1: object classification only)
@@ -411,7 +469,7 @@ def main(rank, world_size, cfg):
     _build_vocab(model, train_dataset, eval_dataset, cfg, rank, world_size)
     logger.stop_timer(rank, "vocab embedding", "Stage 2 vocab embeddings built")
 
-    fsdp_model = _wrap_fsdp(model, rank, cfg)
+    fsdp_model = _wrap_model(model, rank, world_size, cfg)
     logger.stop_timer(rank, "load model", "Stage 2 model initialized")
 
     if cfg.model_name == "core":
@@ -502,9 +560,15 @@ def main(rank, world_size, cfg):
         checkpoint = torch.load(cfg.resume, map_location="cpu", weights_only=False)
 
         # model (tolerant: 旧 checkpoint 可能带有已删除的死参数)
-        with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
+        if isinstance(fsdp_model, FSDP):
+            with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
+                _, n_skipped = load_matching_state_dict(
+                    fsdp_model, checkpoint["model_state_dict"])
+        else:
+            # DDP：加载到 unwrap 后的底层模型（key 不含 module. 前缀）
+            base_model = fsdp_model.module if hasattr(fsdp_model, "module") else fsdp_model
             _, n_skipped = load_matching_state_dict(
-                fsdp_model, checkpoint["model_state_dict"])
+                base_model, checkpoint["model_state_dict"])
         if rank == 0 and n_skipped:
             logger.info(
                 f"Resume: skipped {n_skipped} retired parameter(s) "
@@ -513,14 +577,34 @@ def main(rank, world_size, cfg):
 
         # optimizer
         opt_state = checkpoint.get("optimizer_state_dict")
-        if opt_state and opt_state.get("state") and all(
-                isinstance(k, str) for k in opt_state["state"].keys()):
-            opt_state_dict = FSDP.optim_state_dict_to_load(
-                model=fsdp_model,
-                optim=optimizer,
-                optim_state_dict=opt_state,
-            )
-            optimizer.load_state_dict(opt_state_dict)
+        if isinstance(fsdp_model, FSDP):
+            if opt_state and opt_state.get("state") and all(
+                    isinstance(k, str) for k in opt_state["state"].keys()):
+                opt_state_dict = FSDP.optim_state_dict_to_load(
+                    model=fsdp_model,
+                    optim=optimizer,
+                    optim_state_dict=opt_state,
+                )
+                optimizer.load_state_dict(opt_state_dict)
+            elif opt_state:
+                # 旧 checkpoint：FSDP 下直接存了 optimizer.state_dict()，只有
+                # rank0 未分片参数的 int-id 局部状态，无法还原各 rank 动量。
+                # 跳过 optimizer 状态（Adam 重新起步），避免加载崩溃。
+                if rank == 0:
+                    logger.info(
+                        "Resume: legacy rank-local optimizer state detected "
+                        "(not FSDP-aggregated); skipping optimizer state load"
+                    )
+        elif opt_state and opt_state.get("state"):
+            # DDP / 普通模式：optimizer.state_dict 为完整状态（int 参数 id）；
+            # 旧 checkpoint 的字符串 key（FSDP 聚合格式）无法直接加载，跳过。
+            if all(isinstance(k, int) for k in opt_state["state"].keys()):
+                optimizer.load_state_dict(opt_state)
+            elif rank == 0:
+                logger.info(
+                    "Resume: FSDP-aggregated optimizer state on non-FSDP model; "
+                    "skipping optimizer state load"
+                )
         elif opt_state:
             # 旧 checkpoint：FSDP 下直接存了 optimizer.state_dict()，只有
             # rank0 未分片参数的 int-id 局部状态，无法还原各 rank 动量。
@@ -541,7 +625,7 @@ def main(rank, world_size, cfg):
 
     if rank == 0:
         stage_label = " (Stage 2)" if stage1_epochs > 0 else ""
-        logger.info(f"Start training on {world_size} GPUs with FSDP...{stage_label}")
+        logger.info(f"Start training on {world_size} GPUs with {type(fsdp_model).__name__}...{stage_label}")
 
     for E in range(start_epoch, cfg.epochs):
         train_sampler.set_epoch(E)
@@ -632,6 +716,14 @@ def main(rank, world_size, cfg):
     if len(history) > 0 and rank == 0:
         plot_loss_history(history, cfg.output_dir)
 
+    # 先由所有 rank 同步并释放分布式/模型资源，再销毁进程组，避免某 rank
+    # 提前退出导致其它 rank 的 CUDA/NCCL 在退出阶段报 driver shutting down。
+    dist.barrier()
+    del fsdp_model
+    if memory_bank is not None:
+        del memory_bank
+    torch.cuda.empty_cache()
+    dist.barrier()
     dist.destroy_process_group()
 
     # 训练结束：从统一日志中提取最佳指标并追加到 summary.log

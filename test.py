@@ -14,6 +14,7 @@ from torch.distributed.fsdp import (
     StateDictType,
     ShardingStrategy,
 )
+from torch.nn.parallel import DistributedDataParallel as DDP
 
 from model import CORE, CSPQ
 from utils import get_logger, load_matching_state_dict, load_yaml, worker_loader_kwargs
@@ -95,13 +96,25 @@ def main(rank, world_size, cfg):
     eval_dataset.set_vocab_embeddings(t_a, t_o, t_c)
     logger.stop_timer(rank, "vocab embedding", "Vocabulary CLIP text embeddings built")
 
-    fsdp_model = FSDP(
-        model,
-        device_id=rank,
-        sharding_strategy=ShardingStrategy.FULL_SHARD,
-        use_orig_params=True,
-        sync_module_states=True,
-    )
+    # 分布式包装：遵循 cfg.distributed（ddp | fsdp，默认 ddp）
+    backend = str(cfg.get("distributed", "ddp")).lower()
+    if world_size <= 1:
+        fsdp_model = model
+    elif backend == "fsdp":
+        fsdp_model = FSDP(
+            model,
+            device_id=rank,
+            sharding_strategy=ShardingStrategy.FULL_SHARD,
+            use_orig_params=True,
+            sync_module_states=True,
+        )
+    else:
+        fsdp_model = DDP(
+            model,
+            device_ids=[rank] if torch.cuda.is_available() else None,
+            output_device=rank if torch.cuda.is_available() else None,
+            broadcast_buffers=True,
+        )
     logger.stop_timer(rank, "load model", "Model architecture initialized")
 
     evaluator = SetEvaluator(eval_dataset, cfg).to(rank)
@@ -111,9 +124,14 @@ def main(rank, world_size, cfg):
     checkpoint = torch.load(cfg.checkpoint, map_location="cpu", weights_only=False)
 
     # model (tolerant: 旧 checkpoint 可能带有已删除的死参数)
-    with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
+    if isinstance(fsdp_model, FSDP):
+        with FSDP.state_dict_type(fsdp_model, StateDictType.FULL_STATE_DICT):
+            _, n_skipped = load_matching_state_dict(
+                fsdp_model, checkpoint["model_state_dict"])
+    else:
+        base_model = fsdp_model.module if hasattr(fsdp_model, "module") else fsdp_model
         _, n_skipped = load_matching_state_dict(
-            fsdp_model, checkpoint["model_state_dict"])
+            base_model, checkpoint["model_state_dict"])
     if rank == 0 and n_skipped:
         logger.info(
             f"Checkpoint: skipped {n_skipped} retired parameter(s) "

@@ -18,3 +18,9 @@ config/optimize/
 
 run_ablation.sh
 run_all_branches.sh
+
+# C++ build artifacts
+cpp/build/
+*.o
+*.a
+*.so

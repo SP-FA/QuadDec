@@ -58,13 +58,24 @@ def train_one_epoch(
     num_batches = len(data_loader)
     epoch_loss_meters = {}
 
-    # 动态 k 统计累计（跨 epoch 平均用）
-    k_epoch_sum, k_epoch_cnt = 0.0, 0
-    k_epoch_min, k_epoch_max = float("inf"), -1
-
     logger1.start_timer(rank, "train time")
+    # 延迟统计：loss 与动态 k 在设备上累加，仅在打印步 / epoch 末做跨卡归约
+    # 与 host 同步（原实现每步对 5 个 loss + 4 个标量做 all_reduce 和 .item()）。
+    _dev = (
+        torch.device("cuda", torch.cuda.current_device())
+        if torch.cuda.is_available() else torch.device("cpu")
+    )
+    loss_cum = None
+    has_k_stats = False
+    k_sum_t = torch.zeros((), device=_dev, dtype=torch.float64)
+    k_cnt_t = torch.zeros((), device=_dev, dtype=torch.float64)
+    k_min_t = torch.full((), float("inf"), device=_dev, dtype=torch.float64)
+    k_max_t = torch.full((), float("-inf"), device=_dev, dtype=torch.float64)
+    loss_names = None
+
     for i, batch in enumerate(data_loader):
         logger1.start_timer(rank, "batch time")
+        as_print = (i % cfg.print_freq == 0) or (i == num_batches - 1)
         with autocast(device_type="cuda", enabled=cfg.use_amp):
             res = model(batch, return_mb_data=True) if use_bank else model(batch)
             if use_bank:
@@ -105,38 +116,64 @@ def train_one_epoch(
                 optimizer.step()
             optimizer.zero_grad()
 
+        # --- 每步仅做设备侧累加，不做 all_reduce / .item() ---
         with torch.no_grad():
-            loss_names = sorted(loss_dict.keys())
-            all_losses_tensor = torch.stack([loss_dict[k].detach() for k in loss_names])
-            dist.all_reduce(all_losses_tensor, op=dist.ReduceOp.SUM)
-            all_losses_tensor /= dist.get_world_size()
-            reduced_loss_dict = {name: all_losses_tensor[i].item() for i, name in enumerate(loss_names)}
+            if loss_names is None:
+                loss_names = sorted(loss_dict.keys())
+            step_losses = torch.stack(
+                [loss_dict[k].detach().float() for k in loss_names]
+            )
+            if loss_cum is None:
+                loss_cum = torch.zeros_like(step_losses)
+            loss_cum += step_losses
 
-            # --- 动态 k 统计：每步累计，打印步做跨卡 all-reduce ---
+            k_stats = res.get("k_stats", None)
+            if k_stats is not None:
+                has_k_stats = True
+                k_stats = k_stats.detach().float()
+                bs = float(batch["image"].shape[0])
+                k_sum_t += k_stats[0].double() * bs
+                k_cnt_t += bs
+                k_min_t = torch.minimum(k_min_t, k_stats[1].double())
+                k_max_t = torch.maximum(k_max_t, k_stats[2].double())
+
+            # 打印步：一次性做本步 loss 跨卡平均与动态 k 归约，并提取诊断值
+            reduced_loss_dict = None
             dyn_k = None
-            _gs = res.get("gate_stats", None)
-            if _gs and "k_mean" in _gs[0]:
-                _g0 = _gs[0]
-                _bs = batch["image"].shape[0]
-                k_epoch_sum += _g0["k_mean"] * _bs
-                k_epoch_cnt += _bs
-                k_epoch_min = min(k_epoch_min, _g0["k_min"])
-                k_epoch_max = max(k_epoch_max, _g0["k_max"])
-                if i % cfg.print_freq == 0 or i == num_batches - 1:
-                    _dev = all_losses_tensor.device
-                    _t = torch.tensor([_g0["k_mean"], _g0["degen"]], device=_dev)
-                    dist.all_reduce(_t, op=dist.ReduceOp.SUM)
-                    _t /= dist.get_world_size()
-                    _tmin = torch.tensor([float(_g0["k_min"])], device=_dev)
-                    _tmax = torch.tensor([float(_g0["k_max"])], device=_dev)
-                    dist.all_reduce(_tmin, op=dist.ReduceOp.MIN)
-                    dist.all_reduce(_tmax, op=dist.ReduceOp.MAX)
-                    dyn_k = dict(
-                        mean=_t[0].item(),
-                        min=int(_tmin[0].item()),
-                        max=int(_tmax[0].item()),
-                        degen=_t[1].item(),
-                    )
+            layer_rows = None
+            if as_print:
+                step_red = step_losses.clone()
+                if dist.is_available() and dist.is_initialized():
+                    dist.all_reduce(step_red, op=dist.ReduceOp.SUM)
+                    step_red /= dist.get_world_size()
+                red_cpu = step_red.cpu().tolist()
+                reduced_loss_dict = {name: red_cpu[j] for j, name in enumerate(loss_names)}
+
+                if k_stats is not None:
+                    k_red = k_stats.clone()
+                    if dist.is_available() and dist.is_initialized():
+                        dist.all_reduce(k_red, op=dist.ReduceOp.SUM)
+                        k_red /= dist.get_world_size()
+                        k_min_r = k_stats[1:2].clone()
+                        k_max_r = k_stats[2:3].clone()
+                        dist.all_reduce(k_min_r, op=dist.ReduceOp.MIN)
+                        dist.all_reduce(k_max_r, op=dist.ReduceOp.MAX)
+                        dyn_k = dict(
+                            mean=k_red[0].item(),
+                            min=int(round(k_min_r[0].item())),
+                            max=int(round(k_max_r[0].item())),
+                            degen=k_red[3].item(),
+                        )
+                    else:
+                        dyn_k = dict(
+                            mean=k_red[0].item(),
+                            min=int(round(k_stats[1].item())),
+                            max=int(round(k_stats[2].item())),
+                            degen=k_red[3].item(),
+                        )
+                ls = res.get("layer_stats", None)
+                if ls is not None:
+                    layer_rows = ls.detach().float().cpu().tolist()
 
         elapsed = logger1.stop_timer(rank, "batch time") 
         if rank == 0:
@@ -145,33 +182,26 @@ def train_one_epoch(
                 for k in loss_dict.keys():
                     epoch_loss_meters[k] = 0.0
             
-            for k, v in reduced_loss_dict.items():
-                epoch_loss_meters[k] += v
-            
-            if i % cfg.print_freq == 0 or i == num_batches - 1:
+            if as_print and reduced_loss_dict is not None:
                 loss_str = f"loss: {reduced_loss_dict['total_loss']:.4f} ("
                 for k, v in reduced_loss_dict.items():
                     loss_str += f"{k}: {v:.3f} "
                 loss_str += ")"
 
                 gate_info = ""
-                gs = res.get("gate_stats", None)
-                if gs is not None and len(gs) >= 1:
-                    g0 = gs[0]
-                    # Per-layer score distribution
-                    n_layers = sum(1 for k in g0 if k.startswith("L") and k.endswith("_mean"))
-                    if n_layers >= 2:
-                        means = [f"{g0[f'L{li}_mean']:.3f}" for li in range(n_layers)]
-                        kfracs = [f"{g0[f'L{li}_k%']:.2f}" for li in range(n_layers)]
-                        focus  = [f"{g0[f'L{li}_foc']:.3f}" for li in range(n_layers)]
-                        gate_info += f" layer_μ=[{','.join(means)}] layer_k%=[{','.join(kfracs)}] layer_foc=[{','.join(focus)}]"
-                    # 末层阈值动态 k 统计（跨卡平均）
-                    if dyn_k is not None:
-                        gate_info += (
-                            f" dyn_k=[μ:{dyn_k['mean']:.2f} "
-                            f"min:{dyn_k['min']} max:{dyn_k['max']} "
-                            f"degen:{dyn_k['degen']:.2f}]"
-                        )
+                if layer_rows is not None and len(layer_rows[0]) >= 2:
+                    means, _stds, kfracs, focus = layer_rows
+                    gate_info += (
+                        f" layer_μ=[{','.join(f'{v:.3f}' for v in means)}]"
+                        f" layer_k%=[{','.join(f'{v:.2f}' for v in kfracs)}]"
+                        f" layer_foc=[{','.join(f'{v:.3f}' for v in focus)}]"
+                    )
+                if dyn_k is not None:
+                    gate_info += (
+                        f" dyn_k=[μ:{dyn_k['mean']:.2f} "
+                        f"min:{dyn_k['min']} max:{dyn_k['max']} "
+                        f"degen:{dyn_k['degen']:.2f}]"
+                    )
 
                 logger1.info(
                     f"E: [{E}] [{i}/{num_batches - 1}] "
@@ -180,26 +210,34 @@ def train_one_epoch(
                     f"lr: {optimizer.param_groups[0]['lr']:.6f} "
                     f"{gate_info}"
                 )
+    # --- epoch 末：一次性跨卡归约累计 loss 与动态 k 统计 ---
+    # loss_cum 是各 rank 本地逐 batch loss 之和；先跨卡平均再除以 batch 数，
+    # 得到全局（跨 rank、跨 batch）平均 loss，与原实现每步 all_reduce 的
+    # epoch 均值一致。
+    if loss_cum is not None:
+        if dist.is_available() and dist.is_initialized():
+            loss_cum = loss_cum.clone()
+            dist.all_reduce(loss_cum, op=dist.ReduceOp.SUM)
+            loss_cum /= dist.get_world_size()
+        loss_cum_cpu = loss_cum.cpu().tolist()
+        if rank == 0:
+            for name, v in zip(loss_names, loss_cum_cpu):
+                epoch_loss_meters[name] = v
     elapsed = logger1.stop_timer(rank, "train time")
 
-    # --- 动态 k：epoch 平均（跨卡） ---
+    # --- 动态 k：epoch 平均（跨卡，单次归约） ---
     avg_k_info = ""
-    if k_epoch_cnt > 0:
-        _dev = (
-            torch.device("cuda", torch.cuda.current_device())
-            if torch.cuda.is_available() else torch.device("cpu")
-        )
-        _t = torch.tensor([k_epoch_sum, float(k_epoch_cnt)], device=_dev, dtype=torch.float64)
-        dist.all_reduce(_t, op=dist.ReduceOp.SUM)
-        _tmin = torch.tensor([float(k_epoch_min)], device=_dev, dtype=torch.float64)
-        _tmax = torch.tensor([float(k_epoch_max)], device=_dev, dtype=torch.float64)
-        dist.all_reduce(_tmin, op=dist.ReduceOp.MIN)
-        dist.all_reduce(_tmax, op=dist.ReduceOp.MAX)
-        avg_k_info = (
-            f"    Avg k: {_t[0].item() / _t[1].item():.2f} "
-            f"(min: {int(_tmin[0].item())}, max: {int(_tmax[0].item())})\n"
-        )
-
+    if has_k_stats and bool(k_cnt_t.item() > 0):
+        if dist.is_available() and dist.is_initialized():
+            for t in (k_sum_t, k_cnt_t):
+                dist.all_reduce(t, op=dist.ReduceOp.SUM)
+            dist.all_reduce(k_min_t, op=dist.ReduceOp.MIN)
+            dist.all_reduce(k_max_t, op=dist.ReduceOp.MAX)
+        if k_cnt_t.item() > 0:
+            avg_k_info = (
+                f"    Avg k: {k_sum_t.item() / k_cnt_t.item():.2f} "
+                f"(min: {int(round(k_min_t.item()))}, max: {int(round(k_max_t.item()))})\n"
+            )
     avg_loss = 0
     if rank == 0:
         avg_loss = {k: v / num_batches for k, v in epoch_loss_meters.items()}
@@ -232,9 +270,9 @@ def _mb_layer_weights(scores):
     total = mass.sum(dim=-1, keepdim=True)
     w = mass / total.clamp_min(1e-6)
     degenerate = total.squeeze(-1) <= 1e-6
-    if bool(degenerate.any()):
-        uniform = torch.full_like(w, 1.0 / max(1, w.shape[-1]))
-        w = torch.where(degenerate.unsqueeze(-1), uniform, w)
+    # 无条件 where（避免 degenerate.any() 的 host 同步；结果与条件分支一致）
+    uniform = torch.full_like(w, 1.0 / max(1, w.shape[-1]))
+    w = torch.where(degenerate.unsqueeze(-1), uniform, w)
     return w
 
 
@@ -254,9 +292,8 @@ def _mb_patch_weights(scores):
     total = w.sum(dim=-1, keepdim=True)
     w = w / total.clamp_min(1e-6)
     degenerate = total.squeeze(-1) <= 1e-6
-    if bool(degenerate.any()):
-        uniform = torch.full_like(w, 1.0 / max(1, w.shape[-1]))
-        w = torch.where(degenerate.unsqueeze(-1), uniform, w)
+    uniform = torch.full_like(w, 1.0 / max(1, w.shape[-1]))
+    w = torch.where(degenerate.unsqueeze(-1), uniform, w)
     return w
 
 

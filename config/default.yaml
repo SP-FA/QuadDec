@@ -101,6 +101,9 @@ gamma: 0.5
 use_amp: False
 
 gpus: "0,1"
+# 分布式包装方式：ddp（默认，每卡完整副本 + 梯度 all-reduce，冻结参数不参与通信，
+# 适合本模型 572M 参数/21.5M 可训练、单卡可容纳的场景）| fsdp（参数分片）
+distributed: "ddp"
 print_freq: 100
 save_freq: 100
 

@@ -125,28 +125,24 @@ class CORE(nn.Module):
         self.current_epoch = epoch_id
 
     def _perlayer_score_stats(self, scores, mask):
-        """Compute per-layer score statistics for diagnostics."""
+        """Per-layer score statistics as a **device tensor** (no host sync).
+
+        Returns: [4, L] float32 = (mean, std, k_frac, focus).
+        Returned as a device tensor; the engine calls ``.cpu().tolist()`` only
+        on logging steps — avoids ~4*L ``.item()`` GPU->host syncs per step.
+        """
         n_patches_per_layer = mask.shape[1] // self.n_layers  # 49 for ViT-B/32
-        scores_l = scores.detach().view(-1, self.n_layers, n_patches_per_layer)
-        layer_mean = scores_l.mean(-1)  # [B, L]
-        layer_std = scores_l.std(-1)    # [B, L]
+        scores_l = scores.detach().float().view(-1, self.n_layers, n_patches_per_layer)
+        layer_mean = scores_l.mean(-1).mean(0)          # [L]
+        layer_std = scores_l.std(-1).mean(0)            # [L]
         # mask 是「末层 n 维平铺到所有层」，各层选中数相同；分母应为每层 patch 数，
         # 用 mask 总和会得到恒定的 1/L。
         layer_k = mask.float().view(-1, self.n_layers, n_patches_per_layer).sum(-1)
-        layer_k_frac = layer_k / float(n_patches_per_layer)
-
+        layer_k_frac = (layer_k / float(n_patches_per_layer)).mean(0)
         # Cross-layer normalized score mass: softmax over layers
         # → shows which layer the model focuses on (sums to 1 across layers)
-        layer_score_mass = scores_l.sum(-1)  # [B, L]
-        layer_focus = layer_score_mass.softmax(-1).mean(0)  # [L]
-
-        stats = {}
-        for li in range(self.n_layers):
-            stats[f"L{li}_mean"] = round(layer_mean[:, li].mean().item(), 4)
-            stats[f"L{li}_std"]  = round(layer_std[:, li].mean().item(), 4)
-            stats[f"L{li}_k%"]   = round(layer_k_frac[:, li].mean().item(), 3)
-            stats[f"L{li}_foc"]  = round(layer_focus[li].item(), 4)
-        return stats
+        layer_focus = scores_l.sum(-1).softmax(-1).mean(0)  # [L]
+        return torch.stack([layer_mean, layer_std, layer_k_frac, layer_focus], 0)
 
     def _build_output(self, evidence, o_feat):
         """Build the [B, 3, C] output tensor from evidence / object features."""
@@ -299,20 +295,23 @@ class CORE(nn.Module):
         evidence, attn_a = self.a_attn(a_query, img_feat, img_feat, mask=key_mask)
         evidence = evidence.squeeze(1)  # [B, C]
 
-        gs = {}
+        # 诊断统计：保留为设备张量，不在 forward 内做 .item()（每步 40+ 次
+        # GPU->host 同步），仅在日志步由引擎一次性提取。
+        #   layer_stats: [4, L] float32 (mean, std, k_frac, focus) 或 None
+        #   k_stats:     [4]    float32 (k_mean, k_min, k_max, degen)
+        layer_stats = None
         if self.n_layers > 1:
-            gs.update(self._perlayer_score_stats(scores, mask))
-        gs.update(dict(
-            k_mean=round(k_sel.float().mean().item(), 2),
-            k_min=int(k_sel.min().item()),
-            k_max=int(k_sel.max().item()),
-            degen=round(degenerate.float().mean().item(), 3),
-        ))
+            layer_stats = self._perlayer_score_stats(scores, mask)
+        kf = k_sel.float()
+        k_stats = torch.stack([
+            kf.mean(), kf.min(), kf.max(), degenerate.float().mean(),
+        ])
 
         result = {
             "output_v": self._build_output(evidence, o_feat),
             "patch_masks": mask.unsqueeze(1),   # [B, 1, N]
-            "gate_stats": [gs],
+            "layer_stats": layer_stats,
+            "k_stats": k_stats,
             "img_cls": img_cls,
             "selector_scores": scores,
             "attn_a": attn_a,

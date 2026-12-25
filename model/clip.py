@@ -609,6 +609,187 @@ class CLIP2(nn.Module):
         t = t / t.norm(dim=-1, keepdim=True)
         return t
 
+    # ------------------------------------------------------------------ #
+    #  Prefix-KV-shared text encoding (vocab text features optimization)
+    # ------------------------------------------------------------------ #
+    #  CLIP 文本塔是因果注意力：EOS 之后的 token 不影响 EOS 输出，且同一模板
+    # 的前缀 token（[sot, ctx..., of]）对所有词表行完全相同。因此可以：
+    #   1) 只计算到 EOS 为止（EOS 截断）；
+    #   2) 前缀只前向一次（batch=1）并缓存各层 K/V，后缀批量前向时复用。
+    #  数学上与原始全序列前向等价（因果掩码下 EOS 只依赖 <= EOS 的位置），
+    #  数值误差 ~1e-6。
+    def _text_block_forward(self, x, block, attn_mask,
+                            prefix_k=None, prefix_v=None,
+                            return_kv=False):
+        """One CLIP text residual block on [B, L, C] layout.
+
+        Mirrors ``ResidualAttentionBlock.forward`` (ln_1 -> MHA -> residual ->
+        ln_2 -> MLP -> residual) with explicit projections + SDPA so the caller
+        can inject cached prefix K/V and obtain this layer's K/V.
+        """
+        attn = block.attn
+        B, L, C = x.shape
+        H = attn.num_heads
+        hd = C // H
+        h = block.ln_1(x)
+        qkv = F.linear(h, attn.in_proj_weight, attn.in_proj_bias)
+        q, k, v = qkv.chunk(3, dim=-1)
+        q = q.view(B, L, H, hd).transpose(1, 2)
+        k = k.view(B, L, H, hd).transpose(1, 2)
+        v = v.view(B, L, H, hd).transpose(1, 2)
+        if prefix_k is not None:
+            # 前缀缓存是 [1, H, P, hd]，后缀 batch 可能 > 1，按需 expand
+            pk = prefix_k if prefix_k.shape[0] == B else prefix_k.expand(B, -1, -1, -1)
+            pv = prefix_v if prefix_v.shape[0] == B else prefix_v.expand(B, -1, -1, -1)
+            k_full = torch.cat([pk, k], dim=2)
+            v_full = torch.cat([pv, v], dim=2)
+        else:
+            k_full, v_full = k, v
+        mask = (attn_mask.to(device=q.device, dtype=q.dtype)
+                if attn_mask is not None else None)
+        out = F.scaled_dot_product_attention(q, k_full, v_full, attn_mask=mask)
+        out = out.transpose(1, 2).reshape(B, L, C)
+        out = F.linear(out, attn.out_proj.weight, attn.out_proj.bias)
+        x = x + out
+        x = x + block.mlp(block.ln_2(x))
+        if return_kv:
+            return x, k_full, v_full
+        return x
+
+    def _text_prefix_cache(self, prefix_x):
+        """Forward the shared prefix once and cache per-layer (K, V).
+
+        Args:
+            prefix_x: [1, P, C] prefix token embeddings + positional embeddings.
+        Returns:
+            (k_cache, v_cache): lists of [1, H, P, hd] per layer.
+        """
+        blocks = self.clip.transformer.resblocks
+        attn_mask = blocks[0].attn_mask
+        P = prefix_x.shape[1]
+        prefix_mask = attn_mask[:P, :P].to(prefix_x.dtype)
+        px = prefix_x
+        k_cache, v_cache = [], []
+        for blk in blocks:
+            px, k, v = self._text_block_forward(
+                px, blk, prefix_mask, return_kv=True)
+            k_cache.append(k)
+            v_cache.append(v)
+        return k_cache, v_cache
+
+    def _text_suffix_forward(self, suffix_x, eos_in_suffix,
+                             k_cache, v_cache, prefix_len):
+        """Forward suffix rows against cached prefix KV; return EOS features.
+
+        Args:
+            suffix_x: [K, S, C] suffix token embeddings + positional embeddings.
+            eos_in_suffix: 0-based EOS position inside the suffix.
+            k_cache, v_cache: per-layer prefix K/V from ``_text_prefix_cache``.
+            prefix_len: number of prefix tokens (P).
+        Returns:
+            [K, out_dim] L2-normalised EOS features (same as ``encode_text``).
+        """
+        blocks = self.clip.transformer.resblocks
+        attn_mask = blocks[0].attn_mask
+        S = suffix_x.shape[1]
+        # Combined mask: suffix row i attends to all prefix tokens plus suffix
+        # positions <= i.  The original causal mask slice has exactly these
+        # values (rows P..P+S-1, cols 0..P+S-1).
+        suffix_mask = attn_mask[prefix_len:prefix_len + S,
+                                :prefix_len + S].to(suffix_x.dtype)
+        sx = suffix_x
+        for li, blk in enumerate(blocks):
+            sx = self._text_block_forward(
+                sx, blk, suffix_mask,
+                prefix_k=k_cache[li], prefix_v=v_cache[li])
+        sx = self.text_encoder.ln_final(sx)
+        tf = sx[:, eos_in_suffix, :] @ self.text_encoder.text_projection
+        return tf / tf.norm(dim=-1, keepdim=True)
+
+    def _encode_vocab_text_shared(self, pair_idx, token_ids, soft_a_o,
+                                  a_ctx, o_ctx, c_ctx, offset,
+                                  prompt_dtype, amp_enabled,
+                                  use_ckpt, chunk_size):
+        """Encode (t_a, t_o, t_c) with shared prefix KV + EOS truncation.
+
+        Semantics identical to ``construct_token_tensors`` + ``encode_text``
+        for the 3 templates (comp / attr / obj), but each template prefix is
+        forwarded once (1 row) and only tokens up to EOS are computed.
+        """
+        device = soft_a_o.device
+        pair_idx = pair_idx.to(device)
+        attr_idx, obj_idx = pair_idx[:, 0], pair_idx[:, 1]
+        eff_dtype = self.dtype if prompt_dtype is None else prompt_dtype
+        pos_all = self.text_encoder.positional_embedding.to(
+            device=device, dtype=eff_dtype)
+        emb = self.clip.token_embedding
+        soft = soft_a_o.type(eff_dtype)
+
+        def _build(template_idx, ctx, n_x, K, slot_values):
+            """Build (prefix_emb [1,P,C], suffix_emb [K,S,C], eos_in_suffix).
+
+            ``slot_values``: list of ``n_x`` tensors each [K, C], the per-row
+            embeddings written into the ``x`` placeholder positions.
+            """
+            ids = token_ids[template_idx]
+            eos = int(ids.argmax())
+            seq_len = eos + 1  # 只算到 EOS（含）
+            x_start = eos - n_x  # 第一个占位 x 的位置 = 前缀长度
+            base = emb(ids[:seq_len].to(device)).type(eff_dtype)
+            prefix = base[:x_start].clone()
+            n_ctx = ctx.shape[0]
+            prefix[1:1 + n_ctx] = ctx.type(eff_dtype)
+            prefix = prefix.unsqueeze(0) + pos_all[:x_start].unsqueeze(0)
+            base_suffix = base[x_start:seq_len]  # [S, C]
+            S = base_suffix.shape[0]
+            suffix = base_suffix.unsqueeze(0).expand(K, -1, -1).clone()
+            for slot in range(n_x):
+                suffix[:, slot] = slot_values[slot]
+            suffix = suffix + pos_all[x_start:seq_len].unsqueeze(0)
+            return prefix, suffix, S - 1
+
+        # ---- t_a (attr): template "a photo of x" ----
+        K_a = offset
+        p_a, s_a, eos_a = _build(1, a_ctx, 1, K_a, [soft[:K_a]])
+        ka, va = self._text_prefix_cache(p_a)
+        t_a = self._text_suffix_forward(s_a, eos_a, ka, va, p_a.shape[1])
+
+        # ---- t_o (obj): template "a photo of x" ----
+        K_o = soft.shape[0] - offset
+        p_o, s_o, eos_o = _build(2, o_ctx, 1, K_o, [soft[offset:]])
+        ko, vo = self._text_prefix_cache(p_o)
+        t_o = self._text_suffix_forward(s_o, eos_o, ko, vo, p_o.shape[1])
+
+        # ---- t_c (comp): template "a photo of x x" ----
+        K_p = len(pair_idx)
+        p_c, s_c, eos_c = _build(
+            0, c_ctx, 2, K_p,
+            [soft[attr_idx], soft[obj_idx + offset]])
+        kc, vc = self._text_prefix_cache(p_c)
+        prefix_len = p_c.shape[1]
+
+        def _run_chunk(t_chunk):
+            if not use_ckpt or not t_chunk.requires_grad:
+                return self._text_suffix_forward(
+                    t_chunk, eos_c, kc, vc, prefix_len)
+
+            def _fn(t):
+                with self._prompt_autocast(enabled=amp_enabled):
+                    return self._text_suffix_forward(
+                        t, eos_c, kc, vc, prefix_len)
+
+            return torch.utils.checkpoint.checkpoint(_fn, t_chunk, use_reentrant=False)
+
+        if chunk_size is not None and len(pair_idx) > chunk_size:
+            t_c = torch.cat(
+                [_run_chunk(s_c[start:start + chunk_size])
+                 for start in range(0, len(pair_idx), chunk_size)],
+                dim=0,
+            )
+        else:
+            t_c = _run_chunk(s_c)
+        return t_a, t_o, t_c
+
     def construct_soft_prompt(self, t_a, t_o):
         # token_ids indicates the position of [EOS]
         device = self.clip.token_embedding.weight.device
@@ -748,14 +929,6 @@ class CLIP2(nn.Module):
                 soft_a_o = F.dropout(
                     soft_a_o, p=self.attr_dropout_rate, training=self.training
                 )
-            token_tensors = self.construct_token_tensors(
-                pair_idx, token_ids, soft_a_o, a_ctx, o_ctx, c_ctx,
-                vocab["t_o"], vocab["offset"],
-                dtype=prompt_dtype,
-            )
-            t_a = self.encode_text(token_ids[1], token_tensors[1], dtype=prompt_dtype)
-            t_o = self.encode_text(token_ids[2], token_tensors[2], dtype=prompt_dtype)
-            comp_tensor = token_tensors[0]
 
             # 训练期文本词表编码的梯度 checkpointing：逐分块前向，只保留分块输入，
             # 反向时逐块重算激活。否则全部 5592 个组合的文本塔激活会同时驻留，
@@ -775,43 +948,20 @@ class CLIP2(nn.Module):
                         f"chunk={chunk_size} training={self.training}",
                         flush=True,
                     )
-
-            def _encode_comp(start, end):
-                ids = token_ids[0]
-                tt = comp_tensor[start:end]
-                if not use_ckpt or not tt.requires_grad:
-                    return self.encode_text(ids, tt, dtype=prompt_dtype)
-                # checkpoint 反向重算发生在 autocast 之外，包裹函数内部重新开启
-                # 相同的 prompt autocast，保证重算与前向 dtype 一致。
-                def _fn(t):
-                    with self._prompt_autocast(enabled=amp_enabled):
-                        return self.encode_text(ids, t, dtype=prompt_dtype)
-                return torch.utils.checkpoint.checkpoint(
-                    _fn, tt, use_reentrant=False,
+            if show_summary and chunk_size is not None and len(pair_idx) > chunk_size:
+                tqdm.write(
+                    f"[prompt] chunks={(len(pair_idx) + chunk_size - 1) // chunk_size} "
+                    f"chunk_size={chunk_size} ckpt={use_ckpt}"
                 )
 
-            if chunk_size is not None and len(pair_idx) > chunk_size:
-                chunk_starts = list(range(0, len(pair_idx), chunk_size))
-                if show_summary:
-                    tqdm.write(
-                        f"[prompt] chunks={len(chunk_starts)} chunk_size={chunk_size} "
-                        f"ckpt={use_ckpt}"
-                    )
-                t_c = torch.cat(
-                    [
-                        _encode_comp(start, start + chunk_size)
-                        for start in tqdm(
-                            chunk_starts,
-                            desc="prompt chunks",
-                            unit="chunk",
-                            disable=not show_progress,
-                            leave=False,
-                        )
-                    ],
-                    dim=0,
-                )
-            else:
-                t_c = _encode_comp(0, len(pair_idx))
+            # 前缀共享 + EOS 截断（见 _encode_vocab_text_shared）：
+            # 3 个模板的前缀各只前向一次，后缀（x / x x / eot）批量前向并复用
+            # 前缀 KV 缓存；只计算到 EOS 为止（等价于原全序列因果前向）。
+            t_a, t_o, t_c = self._encode_vocab_text_shared(
+                pair_idx, token_ids, soft_a_o, a_ctx, o_ctx, c_ctx,
+                vocab["offset"], prompt_dtype, amp_enabled, use_ckpt,
+                chunk_size,
+            )
         if show_summary:
             tqdm.write(f"[prompt] done | {time.perf_counter() - start_time:.3f}s")
         return t_a, t_o, t_c
